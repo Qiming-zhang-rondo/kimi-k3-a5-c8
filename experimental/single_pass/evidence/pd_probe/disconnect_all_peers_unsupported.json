@@ -1,0 +1,17 @@
+{
+  "date": "2026-11-30 10:35",
+  "status": "DISCONNECT_ALL_PEERS_NOT_AVAILABLE_IN_INSTALLED_ENGINE",
+  "error": "RuntimeError: RECENT128_PD_CLIENT_REFRESH_UNSUPPORTED: installed TransferEngine must expose disconnect_all_peers; no fallback was attempted",
+  "location": "pd_client_refresh.py:35 refresh_client()",
+
+  "installed_engine_context": {
+    "import_path": "from mooncake.engine import TransferEngine (used by vllm_ascend kv_p2p connectors)",
+    "mooncake_wheel_source": "/home/ma-user/AscendCloud/Mooncake/mooncake-wheel/mooncake/ (no TransferEngine in Python files, engine is C++ binding)",
+    "mooncake_package_init": "only exports BufferPool, RegisteredBufferPool",
+    "transfer_engine": "C++ extension loaded via mooncake.engine module",
+    "conclusion": "The installed mooncake TransferEngine (C++ binding) does NOT expose disconnect_all_peers method"
+  },
+
+  "question": "The installed TransferEngine doesn't have disconnect_all_peers. What alternative approach can refresh the client registration after BF16 arena registration? Options: (1) find equivalent API in installed engine, (2) avoid the need for refresh by registering BF16 arena BEFORE first connection, (3) use a different mechanism to update the client memory list.",
+  "note": "Your root-cause analysis was correct (client memory list copied at Connect time, RegisterMem after doesn't update existing clients). We just need an approach that works with the INSTALLED engine API."
+}
