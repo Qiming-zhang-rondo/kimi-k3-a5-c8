@@ -1,0 +1,20 @@
+{
+  "date": "2026-11-30 10:00",
+  "status": "SERVER_FIX_WORKED_NOW_CLIENT_SIDE_FAILS",
+  "summary": "Your fix (0cf1337) WORKED for server-side registration! Error moved from SERVER to CLIENT. Now D-side (client) destination buffer is not registered.",
+
+  "progress_proof": {
+    "before_fix": "SERVER memory verification failed, server_addr:0x402f8ce00000 — P-side arena not registered",
+    "after_fix": "CLIENT memory verification failed, client_addr:0x4028e0c00000 — D-side destination not registered",
+    "code_confirmed_new": "pd_mooncake.py line 292 -> line 366 (new code deployed and running)",
+    "conclusion": "P-side registration now works. D-side destination buffer registration has the same issue."
+  },
+
+  "current_error": {
+    "error": "Client memory verification failed, memory is not registered, idx:0, client_addr:0x4028e0c00000, buf_len:23552 bytes",
+    "location": "pd_mooncake.py:366 finish_receive -> _require(result == 0, 'BF16 registered-arena RDMA read failed')",
+    "meaning": "D-side tries to RDMA read INTO local destination at 0x4028e0c00000 (23552 bytes), but this D-side local buffer is not registered with the transfer engine"
+  },
+
+  "request": "Fix the D-side (client) destination arena registration the same way you fixed the P-side (server) source registration. The D-side destination buffer must be registered with the transfer engine before the RDMA read. Same pattern as C4: C4 registers its destination buffers on D-side (which is why C4 reads work). BF16 arena destination needs the same registration."
+}
