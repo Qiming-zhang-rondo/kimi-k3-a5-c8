@@ -1,3 +1,13 @@
+# 当前并行排查：P 压测首错，D 地址顺序修复验收
+
+用户补充：短单curl成功，但性能测试打挂P；max_num_batched_tokens=8192。内网 agent 先执行 [P_PERF_FAILURE_TASK](framework_integration/P_PERF_FAILURE_TASK.md)，从同一轮已有P日志一次收齐首个致命异常、有效配置和已记录形状。当前没有这轮P首错证据，不直接断言OOM或chunk超限。
+
+默认max_query_chunk=1024，总budget8192不能替代per-request chunk上限；DSACP写环仍处理全局token，不能按TP除。直接放大Q会放大ring显存，因此先取证，不盲改参数/关功能/重跑整轮压测。本次仅文档任务，不需更新或重启P服务。
+
+D的READ地址顺序修复仍沿 [PD_TAIL_INTEGRATION_TASK](framework_integration/PD_TAIL_INTEGRATION_TASK.md) 验证真实READ ret0+tail imported；P压测故障与D传输错误分别定位，不互相替代。
+
+---
+
 # 当前任务：已确认并修正 Hot128 RDMA READ 参数顺序
 
 内网 agent 只执行 [PD_TAIL_INTEGRATION_TASK](framework_integration/PD_TAIL_INTEGRATION_TASK.md)。已对照Mooncake C++绑定及原生C4：batch_transfer_sync_read必须先传本地D接收地址，再传远端P源地址。旧Hot128路径写反，连host复制fake也沿用了错误约定；本轮两个读取入口和测试均已修正。
