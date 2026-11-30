@@ -1,0 +1,28 @@
+{
+  "date": "2026-11-30 11:16",
+  "status": "ROOT_CAUSE_FOUND_BY_MENTOR_EXPERIENCE",
+  "root_cause": "batch_transfer_sync_read parameter order is WRONG in pd_tail.py",
+
+  "details": {
+    "engine_signature": "batch_transfer_sync_read(session, local, peer, lengths) - FIRST list is LOCAL process buffers, SECOND is PEER",
+    "our_bug": "pd_tail.py:368 passed (descriptor buffers = P-side, local tensors = D-side) - WRONG ORDER",
+    "consequence": "Engine validated P-side pointer 0x4028e0c00000 against D-side local registry - not registered - error",
+    "fix": "Swapped to (local tensors, descriptor buffers) - deployed to both nodes",
+    "why_address_never_changed": "0x4028e0c00000 is a P-side descriptor pointer, always validated as local - always fails regardless of arena registration fixes"
+  },
+
+  "mentor_experience_reference": {
+    "source": "User's mentor solved the exact same problem class",
+    "quote": "batch_transfer_sync_read(session, local, peer, lengths) - first list is local process buffer, second is peer. I passed (remote, local) by pull semantics, engine validated D's own address against P's registry",
+    "mentor_fix": "Changed to (local, peer)"
+  },
+
+  "additional_mentor_lessons_also_relevant": [
+    "2.1: GlobalTE.register_buffer has one-time switch - after main KV registers, subsequent registrations silently dropped. Our arena code correctly bypasses this by calling engine.register_memory directly.",
+    "2.3: Ring must be copied in whole slot_stride blocks, not just valid_tokens rows (slot addressing is position % storage)",
+    "2.4: Slot ownership must be in scheduler (adler32 hash collisions + P/D different max_num_seqs)",
+    "2.5: remote_slot (P write) and local_slot (D read) must be independent - transfer moves P-slot to D-slot"
+  ],
+
+  "request": "Please fix pd_tail.py batch_transfer_sync_read call order in your source. Also review the other mentor lessons (2.3-2.5) for correctness of our ring transfer logic."
+}
