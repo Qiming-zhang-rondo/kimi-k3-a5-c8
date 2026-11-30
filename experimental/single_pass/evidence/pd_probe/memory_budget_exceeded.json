@@ -1,0 +1,35 @@
+{
+  "date": "2026-11-30 12:15",
+  "status": "MEMORY_BUDGET_EXCEEDED_BY_RING_PLUS_ARENAS",
+  "error": "ValueError: No available memory for the cache blocks. Available KV cache memory: -3.96 GiB",
+
+  "memory_breakdown": {
+    "npu_total": "91.75 GiB per NPU (P node TP8)",
+    "gpu_memory_utilization": "0.85 -> budget ~78GB",
+    "model_weights": "~87GB reported allocated during loading (includes per-layer ring allocations during process_weights_after_loading)",
+    "ring_buffers": "4 pools x align128(128+maxQ-1) x 1152 bytes x ~80 layers",
+    "new_pd_arenas": "Codex's pre-registered persistent BF16 PD arenas added ~4GB (estimated from delta between working and failing configs)",
+    "result": "KV cache available = -3.96 GiB -> startup fails"
+  },
+
+  "config_history_today": {
+    "worked_0955": "maxQ=1024, 32 pools, ring 3.4GB, NO arenas (old overlay before arena code)",
+    "failed_oom_1137": "maxQ=32000, 32 pools, ring 96GB -> NPU OOM during model load",
+    "failed_kv_1210": "maxQ=8192, 4 pools, ring 3.1GB + arenas ~4GB -> KV cache -3.96GB",
+    "current_workaround": "maxQ=4096, 4 pools, ring 1.55GB, gpu_mem 0.90 -> estimated KV +2.2GB (untested)"
+  },
+
+  "fundamental_problem": {
+    "ring_formula": "capacity = align128(128 + maxQ - 1), memory = pools * capacity * 1152B * num_layers(~80)",
+    "issue": "80 layers multiply everything. Even moderate chunks (8192) need 3.1GB. GPQA prompts are 13516+ tokens needing large scheduler chunks for reasonable prefill speed.",
+    "arena_addition": "PD arenas (your 92d8de8) add ~4GB more on top of rings",
+    "tension": "large chunk (fast prefill) vs ring memory (80x multiplier) vs KV cache (needed for serving) vs arenas (4GB)"
+  },
+
+  "questions_for_codex": [
+    "1. Ring design: can the ring be shared across layers, lazily allocated per active request, or use wrap-around addressing (position % capacity already exists) so capacity doesn't need 128+maxQ?",
+    "2. Arena size: how large are the persistent PD arenas? Can they be smaller on P (P only exports tails, 128 tokens per request)?",
+    "3. Config guidance: what is the recommended (pools, maxQ, gpu_memory_utilization) combination for P node (TP8, 91.75GB/NPU, 80 layers) that leaves adequate KV cache?",
+    "4. Should max_query_chunk auto-derive from the real scheduler chunk (MAX_NUM_BATCHED_TOKENS) instead of manual matching? We hit repeated mismatch errors (1024 vs 32000 actual from launch chain override)."
+  ]
+}
