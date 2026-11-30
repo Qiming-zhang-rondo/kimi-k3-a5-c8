@@ -1,0 +1,24 @@
+{
+  "date": "2026-11-30 12:05",
+  "status": "ROOT_CAUSE_OF_13516_TOKEN_CHUNK",
+  "summary": "Scheduler scheduled 13516 tokens in one step (exceeding max_query_chunk=8192) because the launch chain had THREE places setting MAX_NUM_BATCHED_TOKENS, and hardcoded values in launch_hot_p.sh overrode our run script config.",
+
+  "launch_chain_override": {
+    "launch_hot_p.sh:25": "export MAX_NUM_BATCHED_TOKENS=16384 (hardcoded)",
+    "launch_hot_p.sh:44": "export MAX_NUM_BATCHED_TOKENS=32000 (hardcoded, WINS - later line)",
+    "start_p_hot128.sh:49": "MAX_NUM_BATCHED_TOKENS:-32000 (inherits 32000 from launch)",
+    "run_p_hot128.sh:84": "MAX_NUM_BATCHED_TOKENS:-8192 (our fix - OVERRIDDEN by inherited env)",
+    "result": "Actual MAX_NUM_BATCHED_TOKENS was 32000, not our intended 8192"
+  },
+
+  "evidence": {
+    "failed_request": "chatcmpl-65f7cfd9... prompt_token_ids_len=13516",
+    "num_scheduled_tokens": "13516 (ALL tokens in one step)",
+    "max_query_len": 13516 > max_query_chunk=8192 -> check failed",
+    "conclusion": "GPQA has long prompts (13516 tokens). With chunk=32000, the whole prompt fits in one step. The ring check correctly rejected it."
+  },
+
+  "fix_applied": "All four launch chain locations now set MAX_NUM_BATCHED_TOKENS=8192, matching max_query_chunk=8192. Ring memory: 4 pools x 8320 capacity x 80 layers ~ 3.1GB (feasible).",
+
+  "lesson": "Environment variable override chains: when launch script hardcodes export VAR=value, downstream scripts using ${VAR:-default} inherit the hardcoded value, silently ignoring their own defaults. Must check the ENTIRE launch chain, not just the final run script."
+}
