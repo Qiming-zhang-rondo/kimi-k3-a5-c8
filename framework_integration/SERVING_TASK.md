@@ -1,5 +1,10 @@
 # 直接修复 a1ad5cd 的生产接入
 
+## 当前入口：83a34e4 D client 注册失败，6affc06 P日志已核对
+
+执行 [PD_TAIL_INTEGRATION_TASK 顶部](PD_TAIL_INTEGRATION_TASK.md)。P的buffer/segment size0是Store自身配置，不是BF16arena0。此次修D在全部KV注册结束后、准入前一次刷新旧客户端连接，并核验实际native接收引擎和设备。
+先运行只读 `check_pd_client_capability.py`；缺公开API则不停止当前服务、不启动大模型，回传capability即可。支持时只更新/启动D候选，P保留当前进程。直接PD需READ ret0+tail imported，重算兜底不算通过。
+
 ## 当前入口：15b5ec7 后将注册前移到 Store 构造前，真实同 peer 校验
 
 执行 [PD_TAIL_INTEGRATION_TASK 顶部](PD_TAIL_INTEGRATION_TASK.md)。已确认C4和arena使用同一个注册API；本轮修Multi/Store初始化时序，并对源注册引擎/控制回包/所选native peer端口做一致性检查。

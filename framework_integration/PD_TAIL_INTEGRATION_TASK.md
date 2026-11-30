@@ -1,5 +1,32 @@
 # 当前任务：识别真实 Mooncake 通道，接通 P→D BF16 recent128
 
+## 最新 83a34e4 / 6affc06：修 D 客户端本地注册清单，P 保持当前进程
+
+最新错误是 `Client memory verification failed`，第0项D目标地址未通过校验。匹配错误字符串的HIXL实现先检查该项remote/server，再检查local/client，因此这次第0项P源范围已过，尚不能宣布所有层/所有源buffer都通过。
+
+新P日志两行 `Local buffer size is 0` / `Global segment size is 0` 是Mooncake Store的自身缓冲区/存储段初始化分支；不是arena长度为0，也不会禁用其他显式register_memory调用。C4与BF16仍用同一显式注册API，保持原size配置。
+
+**已改代码：**HIXL的RegisterMem会更新server及mem_map，但既有peer客户端可以继续使用首次连接时拷贝的本地内存清单。本轮在最外层Multi全部子连接器KV注册成功后、请求准入前，仅对D的实际native接收引擎执行一次 `disconnect_all_peers()`，下次正常连接携带完整的C4+arena登记。嵌套Multi不提前执行，P/OFF不执行，不逐请求重连。D读取改用native `thread.engine`，校验arena/worker/receiver/globalTE同一引擎及native KV/arena/当前executor同一NPU，保留native executor上下文。
+
+内网 agent 直接执行一次：
+
+1. **先在D原Python环境做只读能力检查，不重启服务、不加载模型、不创建传输引擎：**
+
+   ```bash
+   python framework_integration/check_pd_client_capability.py \
+     --output "$NEW_RUN/pd-client-capability.json"
+   ```
+
+   需要 `SUPPORTED_NOT_EXECUTED`。实际wheel必须暴露公开方法`disconnect_all_peers`；若缺失，先停止本次部署，不停止当前服务、不再花时间加载模型，也不猜`disconnect/initialize`替代接口。仅推小型capability报告（含真实可用方法名）回来，后续按实际wheel适配；本轮没有升级或替换Mooncake/CANN包。
+2. 支持该方法时，只沿原manifest流程更新D候选runtime，原参数启动新D worker；P保留当前进程（现有v2控制协议兼容，不要求重启P）。保持Graph/MTP/APC/并发/量化/Store及算子库配置。
+3. D ready之前应有 `RECENT128_PD_CLIENT_REFRESH_DONE ... calls=1 ret=0`；这行必须位于所有native+Store KV注册之后。用下方原PD curl完成一条短请求，再不同前缀短请求验证连接复用。
+4. D需 `READ_BEGIN ... refreshed=True`，本地client_rpc/engine/executor_device与native接收侧一致，随后 `READ_END ret=0` 和 `tail imported`。`successful_reads/completed_imports`增加、`failed_reads=0`、`client_refresh_count=1`。KV-load-failure后的重算输出不能当PD成功；不可用APC/Graph关闭规避。
+5. 若仍错，新增 `RECENT128_PD_CLIENT_ENGINE_MISMATCH` / `_CLIENT_DEVICE_MISMATCH` / `_CLIENT_CONTEXT_MISMATCH` 能区分D引擎或设备绑定；`_CLIENT_NOT_FINALIZED` 表示外层注册边界未执行；`_CLIENT_REFRESH_UNSUPPORTED` / `_FAILED` 是公开能力或native返回失败。只回传实际PID、capability、刷新次数/返回、READ与import计数、首错标签和本地产物目录；指针/nonce/私有源/大日志留内网。
+
+HIXL机制依据：[RegisterMem及连接时内存清单](https://github.com/hicann/hixl/blob/ce906d5d31399f90f4cd30513a9ec8d032df1c46/src/hixl/engine/hixl_engine.cc)、[既有client复用](https://github.com/hicann/hixl/blob/ce906d5d31399f90f4cd30513a9ec8d032df1c46/src/hixl/engine/client_manager.cc)、[server/client独立校验](https://github.com/hicann/hixl/blob/ce906d5d31399f90f4cd30513a9ec8d032df1c46/src/hixl/cs/hixl_mem_store.cc)。这是匹配公开实现的修复依据，部署wheel版本和A5效果仍以预检/本轮真实请求为准。
+
+宿主检查：224项框架检查通过，1项本地source fixture检查跳过；另23项arena/传输检查通过。只增加启动边界的一次客户端刷新，不在attention/Graph replay加入重连；A5精度和性能尚未验收。下面旧章节是历史，不覆盖本节“先D能力检查、P不重启”的当前步骤。
+
 ## 最新 15b5ec7：注册前移到 Store 初始化之前，并绑定同一个真实 peer
 
 本轮明确核对了精确c09公开源码：C4的 `global_te.register_buffer()` 也是循环调用同一个 `register_memory()`，不存在另一套批量注册API，不能单独调用它消耗原C4的一次性注册标记。之前“位于register_kv_caches前”仍可能晚于Multi的Store兄弟对象初始化共享引擎/建立连接。

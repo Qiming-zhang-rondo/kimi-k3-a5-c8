@@ -4,6 +4,7 @@ The composite and its Store sibling are untouched. Source snapshots are pinned
 before finished-bank release; destination import precedes native receive-done.
 This is an A5 candidate: host protocol tests do not validate the NPU transport.
 """
+from contextvars import ContextVar
 from functools import wraps
 import importlib
 import inspect
@@ -21,6 +22,7 @@ from .pd_worker import WorkerTailRegistry, validate_tail
 from .serving_state import TailSnapshot
 
 _BRIDGES = {}
+_REGISTRATION_DEPTH = ContextVar("recent128_pd_registration_depth", default=0)
 _EXT = "recent128_tail_v2"
 _FIELDS = ("latent", "rope", "position_tags", "epoch_tags")
 _LOGGER = logging.getLogger(__name__)
@@ -85,6 +87,8 @@ class LegacyTailBridge:
         self.completed = set()
         self.successful_reads = 0
         self.failed_reads = 0
+        self.client_registration_finalized = False
+        self.client_refresh_count = 0
 
     def diagnostics(self):
         extent = self.arena.registered_extent if self.arena is not None else {}
@@ -92,7 +96,59 @@ class LegacyTailBridge:
             arena_bytes=extent.get("nbytes"), arena_slots=extent.get("slots"),
             arena_layers=extent.get("layers"), pending_sources=len(self.pending),
             successful_reads=self.successful_reads, failed_reads=self.failed_reads,
-            completed_imports=len(self.completed))
+            completed_imports=len(self.completed),
+            client_registration_finalized=self.client_registration_finalized,
+            client_refresh_count=self.client_refresh_count)
+
+    def receiver_identity(self, thread, state, *, check_current=True):
+        identity = self.source_identity()  # The same local engine/registration contract applies to D.
+        _require(thread is not None and thread.engine is self.worker.engine,
+                 "RECENT128_PD_CLIENT_ENGINE_MISMATCH native receiver and arena engines differ")
+        caches = getattr(thread, "kv_caches", {})
+        _require(bool(caches), "RECENT128_PD_CLIENT_DEVICE_MISSING native receiver has no KV tensors")
+        first = next(iter(caches.values()))
+        native_device = first[0].device
+        t = state.torch
+        current = int(t.npu.current_device())
+        def index(value):
+            name = str(t.device(value))
+            _require(name.startswith(("npu", "privateuseone")),
+                     "RECENT128_PD_CLIENT_DEVICE_MISMATCH expected NPU memory")
+            return int(name.rsplit(":", 1)[1]) if ":" in name else current
+        native_index = index(native_device)
+        _require(all(index(value) == native_index for value in
+                     (self.device, state.device, self.arena.device)),
+                 f"RECENT128_PD_CLIENT_DEVICE_MISMATCH native={native_device} "
+                 f"state={state.device} arena={self.arena.device}")
+        _require(not check_current or current == native_index,
+                 f"RECENT128_PD_CLIENT_CONTEXT_MISMATCH executor_device={current} native_device={native_index}")
+        identity.update(native_cache_device=str(native_device), executor_device=current,
+                        client_registration_finalized=self.client_registration_finalized)
+        return identity
+
+    def finalize_client_registration(self):
+        """Close startup-only client snapshots after ALL native/Store registrations.
+
+        HIXL registers new buffers on its server immediately. An existing
+        client connection can retain the pre-registration local-memory list;
+        retire those outbound connections once, before admitting requests.
+        The next native transfer reconnects with the complete stable arena.
+        """
+        if self.worker.kv_role != "kv_consumer":
+            return
+        with self.lock:
+            if self.client_registration_finalized:
+                return
+            from .pd_client_refresh import refresh_client
+            state = self.state()
+            thread = self.worker.kv_recv_thread
+            identity = self.receiver_identity(thread, state, check_current=False)
+            with state.torch.npu.device(state.device):
+                refresh_client(thread.engine)
+            self.client_refresh_count += 1
+            self.client_registration_finalized = True
+            _LOGGER.info("RECENT128_PD_CLIENT_REFRESH_DONE pid=%d device=%s local_rpc=%d calls=%d ret=0",
+                os.getpid(), state.device, identity["live_rpc_port"], self.client_refresh_count)
 
     def source_identity(self):
         worker = self.worker
@@ -344,9 +400,14 @@ class LegacyTailBridge:
             remote_handshake = peer["remote_handshake_port"]
             source_identity = peer["recent128_source_identity"]
             _require(self.arena is not None, "Destination BF16 arena was not registered at startup")
+            local_identity = self.receiver_identity(thread, state)
+            _require(self.client_registration_finalized,
+                     "RECENT128_PD_CLIENT_NOT_FINALIZED all native registrations must finish before request admission")
             _require(descriptor.layer_keys == frozenset(state.layers), "BF16 source must cover every local layer")
             slot_key = (request_id, descriptor.nonce)
-            with state.torch.npu.device(state.device):
+            # Keep the already-bound native C4 executor context. Do not select
+            # another local ADXL/HIXL engine by switching devices here.
+            with self.lock:
                 layers = self.arena.acquire(slot_key, descriptor.end - descriptor.start)
                 arrays = [getattr(layers[buffer.layer], buffer.field) for buffer in descriptor.buffers]
                 _require(all(self.arena.contains(tensor.data_ptr(), buffer.nbytes)
@@ -354,12 +415,15 @@ class LegacyTailBridge:
                          "Destination payload escaped startup registration")
                 try:
                     _LOGGER.info("RECENT128_PD_READ_BEGIN pid=%d device=%s remote=%s handshake=%d native_rpc=%d "
-                        "source_pid=%d source_tp=%d source_rpc=%d src0=%#x dst0=%#x bytes0=%d buffers=%d",
+                        "source_pid=%d source_tp=%d source_rpc=%d src0=%#x dst0=%#x bytes0=%d buffers=%d "
+                        "client_rpc=%d client_engine=%d executor_device=%d refreshed=%s",
                         os.getpid(), state.device, session, remote_handshake, native_rpc,
                         source_identity["pid"], source_identity["tp_rank"], source_identity["live_rpc_port"],
                         descriptor.buffers[0].pointer, arrays[0].data_ptr(),
-                        descriptor.buffers[0].nbytes, len(arrays))
-                    result = self.worker.engine.batch_transfer_sync_read(session,
+                        descriptor.buffers[0].nbytes, len(arrays), local_identity["live_rpc_port"],
+                        local_identity["engine_object"], local_identity["executor_device"],
+                        self.client_registration_finalized)
+                    result = thread.engine.batch_transfer_sync_read(session,
                         [buffer.pointer for buffer in descriptor.buffers],
                         [tensor.data_ptr() for tensor in arrays],
                         [buffer.nbytes for buffer in descriptor.buffers])
@@ -407,6 +471,7 @@ def pin_finished_tails(group, metadata):
 
 
 def install_worker_hooks(module=None):
+    default_module = module is None
     module = module or importlib.import_module(LEGACY_MODULE)
     worker_cls = module.MooncakeConnectorWorker
     if getattr(worker_cls, "_recent128_tail_transport", False):
@@ -457,6 +522,15 @@ def install_worker_hooks(module=None):
         facade_cls.__init__ = facade_init
 
     original_register = worker_cls.register_kv_caches
+
+    def finalize_consumer(worker):
+        if (worker is None or getattr(worker, "kv_role", None) != "kv_consumer"
+                or not is_serving_config(worker.vllm_config)):
+            return
+        bridge = getattr(worker, "_recent128_tail_bridge", None)
+        _require(bridge is not None, "BF16 consumer registration lacks its worker bridge")
+        bridge.finalize_client_registration()
+
     @wraps(original_register)
     def register(worker, *args, **kwargs):
         # init_ascend_config can install us from inside the original worker
@@ -467,8 +541,42 @@ def install_worker_hooks(module=None):
                 bridge = worker._recent128_tail_bridge = LegacyTailBridge(worker)
             _BRIDGES[id(worker.vllm_config)] = bridge
             bridge.prepare_arena()
-        return original_register(worker, *args, **kwargs)
+        result = original_register(worker, *args, **kwargs)
+        if _REGISTRATION_DEPTH.get() == 0:
+            finalize_consumer(worker)
+        return result
     worker_cls.register_kv_caches = register
+
+    # AscendMultiConnector inherits this exact base implementation. Its Store
+    # sibling may add local registrations after Mooncake's child has returned;
+    # refresh consumer links only after the complete outer traversal succeeds.
+    multi_cls = getattr(module, "MultiConnector", None)
+    if default_module:
+        multi_cls = importlib.import_module(
+            "vllm.distributed.kv_transfer.kv_connector.v1.multi_connector").MultiConnector
+    if multi_cls is not None:
+        original_multi_register = multi_cls.register_kv_caches
+        if not getattr(original_multi_register, "_recent128_registration_finalize", False):
+            @wraps(original_multi_register)
+            def multi_register(connector, *args, **kwargs):
+                depth = _REGISTRATION_DEPTH.get()
+                token = _REGISTRATION_DEPTH.set(depth + 1)
+                try:
+                    result = original_multi_register(connector, *args, **kwargs)
+                finally:
+                    _REGISTRATION_DEPTH.reset(token)
+                if depth == 0:
+                    seen = set()
+                    for child, _ in iter_legacy_connectors(connector):
+                        worker = getattr(child, "connector_worker", None)
+                        bridge = getattr(worker, "_recent128_tail_bridge", None)
+                        if bridge is not None and id(bridge) not in seen:
+                            seen.add(id(bridge))
+                            finalize_consumer(worker)
+                return result
+
+            multi_register._recent128_registration_finalize = True
+            multi_cls.register_kv_caches = multi_register
 
     for cls in (module.KVCacheSendingThread, module.KVCacheRecvingThread):
         def wrap_constructor(original):
