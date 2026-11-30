@@ -1,0 +1,23 @@
+{
+  "date": "2026-11-30 14:50",
+  "status": "MAJOR_PROGRESS_RUNTIME_BF16_PIN_PATH_REACHED",
+  "progress": "P node starts successfully, serves inference, and the BF16 tail pin path executes! Startup/config/memory issues all resolved. Now: arena slot pool exhausted.",
+
+  "error": "RuntimeError: PD arena slot pool exhausted; complete outstanding transfers",
+  "location": "pd_arena.py:90 acquire(), via pd_mooncake.py:235 pin <- pin_finished_tails",
+
+  "context": {
+    "config": "max_num_seqs=1, max_query_chunk=16384, chunk=16384, single-pool ring 1.52GB, gpu_mem 0.90",
+    "startup": "SUCCESS (model loaded, ring allocated, service up)",
+    "first_request": "P processed request and called pin_finished_tails (BF16 tail pin path executed!)",
+    "failure": "arena.acquire exhausts: with max_num_seqs=1, arena has very few slots. First request pins tail, slot held. Second request: pool exhausted."
+  },
+
+  "root_cause_hypothesis": "Arena slot lifecycle: pin holds a slot until D receives+ACKs. Testing P-only (curl directly to P, no D receiving) means slots never get released. With 1 slot (max_num_seqs=1), second request exhausts pool. Even with D, slot release requires full P->D transfer+ACK completion.",
+
+  "questions": [
+    "1. How are arena slots sized? Tied to max_num_seqs? Can it be larger than 1 for P-only testing?",
+    "2. When is a pinned slot released? D ACK? Timeout? Request cleanup? P-only (no D) requests should release slots at request completion, not hold forever.",
+    "3. Is there a way to test P-only without exhausting the arena (e.g., skip pin when no D connected, or release after request_finished)?"
+  ]
+}
