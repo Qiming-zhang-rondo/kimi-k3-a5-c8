@@ -1,0 +1,30 @@
+{
+  "date": "2026-11-30 15:15",
+  "status": "ARENA_SLOTS_NEVER_RELEASED_EVEN_WITH_D_CONNECTED",
+  "error": "RuntimeError: PD arena slot pool exhausted; complete outstanding transfers",
+  "location": "pd_arena.py:90 acquire <- pd_mooncake.py:235 pin <- pin_finished_tails (serving_runner.py:181)",
+
+  "critical_new_evidence_from_dump": {
+    "failing_request": "chatcmpl-probe-infer-req-recover-decode_172_18_73_170_8667-1796022069-9945feb4-ae9512c3",
+    "request_source": "D node probe (172.18.73.170:8667 = D's address) - D WAS CONNECTED AND SENDING!",
+    "recent128_sends": "MooncakeConnectorMetadata shows recent128_sends={request: 13} - BF16 send data was being tracked (13 tokens)",
+    "finished_req_ids": "The request FINISHED - pin happens at request finish",
+    "conclusion": "Even with D connected and sending probe requests, arena slots are never released. The D-ACK release path is not working."
+  },
+
+  "lifecycle_analysis": {
+    "pin": "pin_finished_tails called on request finish -> bridge.pin -> arena.acquire",
+    "arena_capacity": "1 slot (max_num_seqs=1)",
+    "first_request": "pinned tail, slot held",
+    "release_path": "SHOULD be D ACK after transfer completion, but never happens",
+    "second_request": "D's probe arrives, first request's pin still holding slot -> exhausted -> CRASH (no recovery)",
+    "crash_note": "This error is FATAL - engine dies (EngineDeadError), not graceful. Service cannot continue serving."
+  },
+
+  "questions": [
+    "1. What releases an arena slot? D ACK? Which code path? Is it wired?",
+    "2. Why is this error FATAL (engine dies) instead of recoverable like other KV transfer failures?",
+    "3. With max_num_seqs=1, ONE pinned-but-unreleased slot kills the service on the next request. Even if release works, sequential requests need release-before-next-pin.",
+    "4. P-only requests (no D) also pin tails - should they skip pinning when no D consumer, or release at request cleanup?"
+  ]
+}
