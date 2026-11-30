@@ -1,0 +1,22 @@
+{
+  "date": "2026-11-30 11:05",
+  "status": "SAME_CLIENT_ADDRESS_STILL_FAILING",
+  "error": "Client memory verification failed, memory is not registered, client_addr:0x4028e0c00000, buf_len:23552 bytes",
+  "location": "pd_mooncake.py:440 finish_receive (new code confirmed, line numbers changed)",
+
+  "critical_observation": {
+    "failing_address": "0x4028e0c00000, buf_len:23552",
+    "same_address_across_fixes": "This EXACT address 0x4028e0c00000 appears in EVERY error since the client-side issue started, across multiple different fixes (1b1bb12, 92d8de8)",
+    "hypothesis": "The failing address is NOT the registered arena. It is likely a PER-REQUEST or PER-READ destination buffer that is allocated separately from the persistent arena. The arena registration fixes work correctly (arena IS registered), but the actual RDMA read writes to a DIFFERENT buffer (0x4028e0c00000) that is never registered.",
+    "question": "Is the RDMA read destination the registered arena, or is it a separate buffer? If the read uses a separate destination buffer, it must either use the arena as destination OR register the destination buffer before reading."
+  },
+
+  "evidence": {
+    "line_numbers_changed": "pd_mooncake.py:366 -> :440 (new code deployed and running)",
+    "address_unchanged": "0x4028e0c00000 (exact same across fixes)",
+    "c4_works": "C4 RDMA reads succeed with different (registered) destination buffers",
+    "bf16_fails": "BF16 read destination 0x4028e0c00000 is never registered regardless of arena registration timing"
+  },
+
+  "request": "Check where the RDMA read destination buffer comes from in finish_receive. If it's allocated per-request or per-read (not from the registered arena), either: (1) make the read write directly into the registered arena memory, or (2) register the destination buffer before each read, or (3) use the C4 pattern where destination buffers are pre-registered."
+}
