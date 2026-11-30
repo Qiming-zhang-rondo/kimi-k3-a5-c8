@@ -1,5 +1,10 @@
 # 直接修复 a1ad5cd 的生产接入
 
+## 当前入口：修正 e8bae97 暴露的 RDMA READ 地址顺序错误
+
+只执行 [PD_TAIL_INTEGRATION_TASK](PD_TAIL_INTEGRATION_TASK.md)。已对照C++绑定和原生C4确认：read调用第一组是本地D地址，第二组是远端P地址；旧Hot128写反。真实服务及通用接收器已共享具名helper修正，测试fake也已纠正。
+只D同步两个runtime文件并原参数重启，P保留进程。不要继续调注册或分配另一临时buffer。真实curl须READ ret0+tail imported且无重算fallback；下面注册/刷新旧章节的归因与方案不再是执行入口。
+
 ## 当前入口：0b14765 旧 wheel 无刷新接口，使用 pre-connect 注册
 
 只执行 [PD_TAIL_INTEGRATION_TASK](PD_TAIL_INTEGRATION_TASK.md) 的当前步骤。新候选不需要disconnect_all_peers，不换包；在外层Multi解析真实计划，再在原引擎getter返回给Store/native调用者之前注册arena。保留原调用者/参数/环境及子连接器顺序。

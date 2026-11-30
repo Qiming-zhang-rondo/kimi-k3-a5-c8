@@ -57,6 +57,23 @@ def _result(value, operation):
     _check(type(value) is int and value == 0, operation + " failed: " + repr(value))
 
 
+def read_registered(engine, remote_session_id, *, local_buffers, remote_sources, lengths):
+    """Read remote bytes into local buffers using Mooncake's local-first ABI.
+
+    The Python binding names the arguments ``buffers`` (local) followed by
+    ``peer_buffer_addresses`` (remote), for READ as well as WRITE. Its READ
+    request sets ``source`` to the LOCAL buffer and ``target_offset`` to the
+    remote address; these names do not describe the direction bytes flow.
+
+    Primary contracts: Mooncake 486b6c6e transfer_engine_py.cpp:667-673,
+    1298-1308, 2107-2111; VA c09d3e20 mooncake_connector.py:992-1017,1042
+    builds its first list from local KV and second list from remote KV.
+    Keyword-only names keep every sidecar caller on that same native ABI.
+    """
+    return engine.batch_transfer_sync_read(
+        remote_session_id, local_buffers, remote_sources, lengths)
+
+
 def _wait(completion):
     _check(completion is not None and callable(getattr(completion, "wait", None)),
            "An actual stream-ordering completion with wait() is required")
@@ -365,10 +382,10 @@ class PDSidecarReceiver:
             for tensor, buffer in zip(arrays, descriptor.buffers):
                 _result(self.engine.register_memory(tensor.data_ptr(), buffer.nbytes), "register_memory")
                 registered.append(tensor.data_ptr())
-            _result(self.engine.batch_transfer_sync_read(self.remote_session_id,
-                    [buffer.pointer for buffer in descriptor.buffers],
-                    [tensor.data_ptr() for tensor in arrays],
-                    [buffer.nbytes for buffer in descriptor.buffers]), "batch_transfer_sync_read")
+            _result(read_registered(self.engine, self.remote_session_id,
+                    local_buffers=[tensor.data_ptr() for tensor in arrays],
+                    remote_sources=[buffer.pointer for buffer in descriptor.buffers],
+                    lengths=[buffer.nbytes for buffer in descriptor.buffers]), "batch_transfer_sync_read")
             completion = self.completion_factory(descriptor, snapshot)
             _wait(completion)
             snapshot = TailSnapshot(descriptor.start, descriptor.end, descriptor.source_epoch, layers, completion)

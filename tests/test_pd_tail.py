@@ -98,14 +98,15 @@ class Engine:
         del self.registered[pointer]
         return 0
 
-    def batch_transfer_sync_read(self, session, sources, destinations, lengths):
-        self.reads.append((session, sources, destinations, lengths))
+    def batch_transfer_sync_read(self, session, local_buffers, remote_sources, lengths):
+        # Match the native binding: local buffers FIRST, peer addresses SECOND.
+        self.reads.append((session, local_buffers, remote_sources, lengths))
         if self.read_rc:
             return self.read_rc
-        for source, destination, length in zip(sources, destinations, lengths):
-            assert self.registered[source] == length
-            assert self.registered[destination] == length
-            ctypes.memmove(destination, source, length)
+        for local, remote, length in zip(local_buffers, remote_sources, lengths):
+            assert self.registered[local] == length
+            assert self.registered[remote] == length
+            ctypes.memmove(local, remote, length)
         return 0
 
 
@@ -189,6 +190,12 @@ class PDTailTests(unittest.TestCase):
         descriptor = self.publish(original)
         self.assertEqual(TailDescriptor.from_dict(descriptor.to_dict()), descriptor)
         result = self.receiver.receive(descriptor, state=self.state, expected_source_epoch=7)
+        session, local_buffers, remote_sources, lengths = self.engine.reads[0]
+        self.assertEqual(session, "source")
+        self.assertEqual(local_buffers, [getattr(result.layers[buffer.layer], buffer.field).data_ptr()
+                                         for buffer in descriptor.buffers])
+        self.assertEqual(remote_sources, [buffer.pointer for buffer in descriptor.buffers])
+        self.assertEqual(lengths, [buffer.nbytes for buffer in descriptor.buffers])
         for layer in original.layers:
             for field in ("latent", "rope", "position_tags", "epoch_tags"):
                 source = getattr(original.layers[layer], field)

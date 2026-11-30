@@ -17,7 +17,7 @@ import time
 from .pd_connector import LEGACY_MODULE, is_serving_config, iter_legacy_connectors
 from .pd_arena import Arena
 from .pd_lifetime import PublicationTracker
-from .pd_tail import PD_TAIL_VERSION, TensorDescriptor, TailDescriptor
+from .pd_tail import PD_TAIL_VERSION, TensorDescriptor, TailDescriptor, read_registered
 from .pd_worker import WorkerTailRegistry, validate_tail
 from .serving_state import TailSnapshot
 
@@ -433,10 +433,10 @@ class LegacyTailBridge:
                         descriptor.buffers[0].nbytes, len(arrays), local_identity["live_rpc_port"],
                         local_identity["engine_object"], local_identity["executor_device"],
                         self.client_registration_finalized)
-                    result = thread.engine.batch_transfer_sync_read(session,
-                        [buffer.pointer for buffer in descriptor.buffers],
-                        [tensor.data_ptr() for tensor in arrays],
-                        [buffer.nbytes for buffer in descriptor.buffers])
+                    result = read_registered(thread.engine, session,
+                        local_buffers=[tensor.data_ptr() for tensor in arrays],
+                        remote_sources=[buffer.pointer for buffer in descriptor.buffers],
+                        lengths=[buffer.nbytes for buffer in descriptor.buffers])
                     _require(type(result) is int and result == 0, "BF16 registered-arena RDMA read failed: " + repr(result))
                     _LOGGER.info("RECENT128_PD_READ_END pid=%d remote=%s ret=%d", os.getpid(), session, result)
                 except BaseException:

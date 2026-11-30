@@ -1,32 +1,38 @@
-# 当前执行任务：旧 Mooncake wheel 的 D 端 pre-connect 注册
+# 当前任务：修正 Hot128 RDMA READ 的本地/远端参数顺序
 
-只更新 D，保留现有 P 服务。控制协议仍为 recent128_tail_v2，attention/C4布局/量化参数和原服务配置保持不变。
+仅更新 D runtime，保留 P 当前进程。无需更换包、改CANN或重编attention。
 
-## 当前事实与修复
+## 已确认的错误
 
-- C4主缓存可传输，BF16尾窗在D报 `Client memory verification failed`；框架重算兜底能返回输出，这不算真实BF16尾窗传输成功。
-- 当前wheel没有 `disconnect_all_peers`。新候选不需要它；旧刷新方案不再是执行入口。
-- P的 `Local buffer size is 0` / `Global segment size is 0` 是Store自身缓冲/segment配置，不会禁用独立arena注册，保持原配置。
-- 匹配报错的HIXL实现对每项先验证server/source、再验证client/local。第0项client失败说明该项源范围检查通过，不代表全部P层已验收。
+Mooncake `batch_transfer_sync_read(session, buffers, peer_buffer_addresses, lengths)` 的第一组地址是本地D接收buffer，第二组是远端P源地址。
+原生C4代码也是先传local KV地址、再传remote KV地址。旧Hot128路径反过来传参，后端会把P虚拟地址作为本地client地址检查、把D虚拟地址作为远端server地址检查。
 
-新代码在最外层Multi构造开始时解析实际子连接器配置并登记真实ServingState计划，不创建子对象或另一套引擎。
-它包装实际 `global_te.get_transfer_engine`：原调用者以原参数、原环境创建/取得引擎，包装器在把该引擎返回给调用者之前注册arena。
-因此Store-first和Mooncake-first两种顺序都先登记arena、后允许该调用者建client；原首个引擎调用者、QoS、timeout、环境、子连接器顺序和Store选路都保留。
-实际Mooncake worker随后按state_key、state身份、引擎、device和冻结layer集合采用同一arena，不重复注册、不临时重连。
+因此此前SERVER/CLIENT错误变化并不能证明正确P源或D目标已通过全部校验；之前注册时序的归因未被实证钉死。
+本次直接修正这个明确的接口错误，不再根据固定虚拟地址推断“另分配了临时buffer”。
 
-## 内网 agent 一次执行
+当前实际目的buffer本来就来自arena.acquire，调用前有contains范围检查。跨进程/重启出现相同NPU虚拟地址不是另分配内存的证明。
 
-1. 拉取 `sfa-framework-recent128`。在D原Python环境可先做只读依赖检查：
+修复后的两个入口共享具名参数helper：
 
-   ```bash
-   python framework_integration/check_pd_client_capability.py \
-     --output "$NEW_RUN/pd-client-capability.json"
-   ```
+```python
+read_registered(
+    engine, session,
+    local_buffers=D_arena_addresses,
+    remote_sources=P_descriptor_addresses,
+    lengths=lengths,
+)
+# native: engine.batch_transfer_sync_read(session, local_buffers, remote_sources, lengths)
+```
 
-   新版预期 `SUPPORTED_PRECONNECT_REGISTRATION`。`disconnect_all_peers:false` 是允许的；所需接口只有已有的register_memory、batch_transfer_sync_read、get_rpc_port。
-   检查不创建引擎、不加载模型、不调用网络操作。不要再按旧任务要求安装刷新接口。
+已改：
+- `sfa_recent128/pd_mooncake.py`：真实服务读取。
+- `sfa_recent128/pd_tail.py`：共享helper与通用接收器。
 
-2. 沿原manifest流程备份并更新D runtime，沿用上次成功安装的source profile或expected哈希选项。实际路径与profile自行从原安装记录/manifest核对，不让用户转述，不猜新默认值：
+两文件必须一起更新。之前的字节复制测试fake也沿用了错误顺序；本次同步纠正，并增加本地/远端分开注册域的回归，旧顺序会在真实字节复制前被拒绝。
+
+## 内网 agent 直接执行
+
+1. 拉取本分支。P保持现有进程与v2控制协议；只沿原manifest流程备份更新D runtime，使用上次成功的source profile/expected哈希，不覆盖无法匹配的私有source：
 
    ```bash
    python framework_integration/install_overlay.py \
@@ -36,16 +42,8 @@
      --output "$NEW_EXTERNAL_BACKUP"
    ```
 
-   保持原三处MXLLM source patch与manifest检查，不强制覆盖无法匹配的私有源码。P保持现有进程；不重编算子、不换CANN/Mooncake包。
-
-3. 使用原启动命令启动新D worker，保留Graph/MTP/APC/并发/QLI和量化参数。启动日志应依次包含：
-
-   - `RECENT128_PD_PRECONNECT_REGISTER ... before_getter_return=1 ... ret=0`
-   - `RECENT128_PD_CLIENT_READY ... strategy=before_multi_children reconnect_calls=0`
-
-   第一行必须发生在对应Store/native调用者建连接之前。记录 `engine_preexisting`：若为true，原生引擎在本轮外层Multi构造前已存在，不据此自动宣称它从未建过客户端。
-
-4. 用原真实PD代理和原请求JSON运行一条短curl，再用不同前缀短请求验证连接/槽位复用：
+2. 原参数启动新D worker。保留既有arena/preconnect机制、Graph/MTP/APC/并发、QLI及量化设置。无需新增注册、刷新接口或调整Store buffer/segment size；本轮传输只修改地址参数顺序。
+3. 用原请求JSON与真实P→D入口执行同一条短curl，再用不同前缀短请求验证复用：
 
    ```bash
    curl --fail-with-body -sS --connect-timeout 15 --max-time 180 \
@@ -54,24 +52,15 @@
      --data-binary "@$ACTUAL_SMOKE_REQUEST_JSON"
    ```
 
-   直接传输通过的必要日志：P `SOURCE_READY register_ret=0`；D `READ_END ret=0`；D `Recent128 BF16 PD tail imported`。
-   实际worker计数successful_reads/completed_imports增加、failed_reads=0、client_registration_strategy=before_multi_children、client_refresh_count=0。
-   不应出现KV-load-failure重算；有输出或服务没崩不算本轮通过。
+4. 必须有D `RECENT128_PD_READ_END ... ret=0`、`Recent128 BF16 PD tail imported`、正常输出以及零sticky faults。
+   successful_reads/completed_imports增加、failed_reads=0；没有KV-load-failure重算。只输出成功或fallback重算成功不算PD通过。
+5. 若仍错，保留同一请求的PRECONNECT_REGISTER、READ_BEGIN(src0远端/dst0本地)、READ_END/后端首错。
+   对照同PID/同引擎注册区间和两个地址角色，不再仅凭client/server词或地址重复猜测。只推脱敏结果/计数/首错/本地路径，不传私有源、指针/nonce或大日志。
 
-5. 只推小型脱敏报告：commit、实际P/D PID/rank、capability、注册阶段、engine_preexisting、native/device一致性、两次READ/import/failure计数、首错标签与本地产物目录。
-   指针、nonce、私有源、题目/激活及完整日志留内网。不要再让用户搬运多份文件。
+## 接口证据与验证范围
 
-## 如果仍失败
+[Mooncake READ绑定及转发](https://github.com/kvcache-ai/Mooncake/blob/486b6c6ea1b2956148ab8bc63cc88519bcbef7b6/mooncake-integration/transfer_engine/transfer_engine_py.cpp#L667)、
+[Python参数名称](https://github.com/kvcache-ai/Mooncake/blob/486b6c6ea1b2956148ab8bc63cc88519bcbef7b6/mooncake-integration/transfer_engine/transfer_engine_py.cpp#L2107)、
+[原生C4构造local/remote地址](https://github.com/vllm-project/vllm-ascend/blob/c09d3e20b9c45c80b34ae3781440d90904a44023/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py#L992)。
 
-- `RECENT128_PD_CLIENT_PRECONNECT_REQUIRED`：外层构造计划没执行或worker没采用计划arena；不是让你放开guard。
-- `CLIENT_ENGINE_MISMATCH / CLIENT_DEVICE_MISMATCH / CLIENT_CONTEXT_MISMATCH`：实际native接收引擎、arena、KV缓存或executor设备不一致。
-- `SOURCE_BINDING_MISMATCH / SELECTED_PEER_RPC_MISMATCH`：源arena所属引擎与同一个native peer控制/读取端口不一致。不同TP peer端口可不同。
-- 若PRECONNECT阶段、引擎/device及范围检查全通过仍报client未注册，记录engine_preexisting及该次原生首次连接/注册顺序。私有插件可能早于本轮Multi使用引擎；本候选不能凭宿主测试证明部署内不存在更早客户端，也不伪造刷新成功。
-
-## 验证范围
-
-237项框架宿主检查运行：236通过，1项本地source fixture跳过；另23项arena/传输检查通过。
-新增集成测试使用真实Multi hook、计划/采用逻辑、对齐arena与ctypes字节地址，覆盖Store-first、Mooncake-first，以及“先连接后注册”的失败反例；模拟引擎没有disconnect接口。
-这些不是A5/RDMA通过证明。先完成本轮实际P→D再测性能/GPQA，APC任意共享边界的高精度缓存仍是后续适配。
-
-主实现依据：[HIXL注册与连接](https://github.com/hicann/hixl/blob/ce906d5d31399f90f4cd30513a9ec8d032df1c46/src/hixl/engine/hixl_engine.cc)、[既有client复用](https://github.com/hicann/hixl/blob/ce906d5d31399f90f4cd30513a9ec8d032df1c46/src/hixl/engine/client_manager.cc)、[本地/远端范围校验](https://github.com/hicann/hixl/blob/ce906d5d31399f90f4cd30513a9ec8d032df1c46/src/hixl/cs/hixl_mem_store.cc)。
+宿主测试不代替A5。先测真实直接传输，通过后再做TTFT/首段token间隔/稳定decode TPOT与GPQA；APC完整高精度前缀缓存仍为后续适配。
