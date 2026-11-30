@@ -1,0 +1,12 @@
+{
+  "date": "2026-11-30 17:06",
+  "status": "APC_DISABLED_BUT_KV_POOL_CACHE_STILL_CAUSES_NONZERO_START",
+  "error": "ServingStateError: Official nonzero new request requires a real prefix/PD BF16 import before binding (official_new_start=2048)",
+  "critical_new_evidence": "pool_scheduler.py:690: 'Reqid: ..., Total tokens 13513, kvpool hit tokens: 2048, need to load: 2048'",
+
+  "root_cause": "Even with vllm --no-enable-prefix-caching, the AscendStoreConnector (second connector in MultiConnector) has its OWN KV pool cache layer (pool_scheduler.py) that does independent prefix matching. It found 2048 cached tokens in the KV pool and loaded them, so the new request starts at 2048. vllm's APC flag does not control this layer.",
+
+  "workaround_attempted": "Remove AscendStoreConnector from P's KV_TRANSFER_CONFIG connectors (keep only MooncakeConnectorV1 for PD transfer). This disables the KV pool prefix matching.",
+
+  "question": "1. Is removing AscendStoreConnector safe for the PD disaggregated flow (MooncakeConnectorV1 handles P->D transfer)? 2. Is there a config to disable only the pool's prefix matching (keep the connector)? 3. The KV pool prefix load ALSO needs BF16 import when it restores cached tokens - is this the same P0 APC gap or a separate one?"
+}
