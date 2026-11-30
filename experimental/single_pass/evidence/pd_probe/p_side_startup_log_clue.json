@@ -1,0 +1,25 @@
+{
+  "date": "2026-11-30 10:16",
+  "status": "P_SIDE_LOG_POTENTIAL_CLUE_FOR_CLIENT_REGISTRATION",
+  "summary": "User suggests P-side startup log may contain clue for D-side client registration fix. Key line: 'Local buffer size is 0, skip registering local memory'",
+
+  "p_side_startup_log_key_lines": {
+    "line_1": "I1130 09:55:11 real_client.cpp:786] Local buffer size is 0, skip registering local memory",
+    "line_2": "I1130 09:55:11 real_client.cpp:932] Global segment size is 0, skip mounting segment",
+    "line_3": "I1130 09:55:11 mooncake_backend.py:303] Mooncake tenant_id=default",
+    "line_4": "I1130 09:55:11 mooncake_connector.py:2107] MooncakeConnector set_xfer_handshake_metadata: worker_count=8, ports 30100-30107, engine_id=1-a38a93226a334da094beb2dadb5a68d2",
+    "context": "P node starts fine, no errors during startup, C4 registration works (register_kv_caches called later), BF16 arena registration on P now works after 0cf1337 fix"
+  },
+
+  "hypothesis": {
+    "p_side_observation": "real_client.cpp:786 says 'Local buffer size is 0, skip registering local memory'. The mooncake backend has a local_buffer_size config (kv_buffer_size in kv_transfer_config). When it's 0, local memory registration is SKIPPED.",
+    "d_side_application": "The D-side may have the same behavior: if the BF16 arena relies on the same 'local memory registration' path (batch_register_memory or similar), and the local_buffer_size or similar config causes registration to be skipped, the D-side destination buffer never gets registered.",
+    "question": "Does the BF16 arena registration on D-side go through the same 'local memory registration' path that gets skipped when local_buffer_size=0? How does C4 destination registration work on D-side (does it use register_kv_caches which bypasses this)?"
+  },
+
+  "c4_vs_bf16_registration_question": {
+    "c4_on_d": "C4 destination buffers on D get registered and C4 RDMA reads succeed. What API call registers C4 destination buffers on D?",
+    "bf16_on_d": "BF16 arena destination on D does NOT get registered. What API call should register it? Is it using the same or different API?",
+    "fix_request": "Make BF16 arena destination registration on D use the exact same working API that C4 uses."
+  }
+}
