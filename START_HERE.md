@@ -1,3 +1,11 @@
+# 当前：只准备关闭APC的排障配置，用户手动启动
+
+用户同意临时关闭APC隔离验证PD。内网agent只执行 [CONFIG_ONLY_HANDOFF](framework_integration/CONFIG_ONLY_HANDOFF.md) 顶部例外：准备P/D APC关闭配置，保留当前其他参数；不更新runtime、不启动/重启/停止服务、不发测试请求。改完报告差异后停下。
+
+新设计59126c3未接入运行路径，本轮不需要它。原P/D runtime需包含b58a68a回收修复，版本缺项只报告。用户启动后先测试端并发1，确认D读取/导入和P槽归还；此阶段成功也不代表APC适配完成或与原C4性能等价。
+
+---
+
 # 本轮只改配置：用户手动启动服务
 
 内网 agent 只执行 [CONFIG_ONLY_HANDOFF](framework_integration/CONFIG_ONLY_HANDOFF.md)，配置改完就停。禁止自动启动/重启/停止服务、发curl、跑GPQA/benchmark、更新runtime或重编算子。用户手动拉起并通知后，才恢复PD验证。
