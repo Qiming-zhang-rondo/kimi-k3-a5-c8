@@ -178,10 +178,17 @@ def install_runner_hooks(runner_class=None, builder_class=None):
                 if getattr(runner.vllm_config, "kv_transfer_config", None) is not None:
                     from vllm.distributed.kv_transfer import get_kv_transfer_group
                     from .pd_mooncake import pin_finished_tails
-                    pin_finished_tails(get_kv_transfer_group(),
-                        getattr(scheduler_output, "kv_connector_metadata", None))
+                    group = get_kv_transfer_group()
+                    if config.prefix_cache_slots:
+                        from .prefix_transport import begin_prefix_step
+                        begin_prefix_step(group, getattr(scheduler_output, "kv_connector_metadata", None))
+                    pin_finished_tails(group, getattr(scheduler_output, "kv_connector_metadata", None))
                 for request_id in getattr(scheduler_output, "finished_req_ids", ()):
-                    state.release_request(request_id)
+                    completion = None
+                    if config.prefix_cache_slots and getattr(runner.vllm_config, "kv_transfer_config", None) is not None:
+                        from .prefix_transport import prefix_source_release_event
+                        completion = prefix_source_release_event(group, request_id)
+                    state.release_request(request_id, completion=completion)
                 # Birth is an official scheduler event, not a later mutable
                 # input-batch length. Cached chunks keep the existing lease.
                 # Nonzero births still require real prefix/PD BF16 delivery.

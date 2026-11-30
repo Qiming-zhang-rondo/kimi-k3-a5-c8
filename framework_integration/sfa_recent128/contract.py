@@ -33,9 +33,14 @@ class Recent128Config:
     source_root: str | None = None
     diagnostics_path: str | None = None
     single_pass_kernel: str = "overlay"
+    prefix_cache_slots: int = 0
+    prefix_copy_backend: str = "torch_reference"
 
     def __post_init__(self):
         window = _integer("window", self.window)
+        _integer("prefix_cache_slots", self.prefix_cache_slots)
+        if self.prefix_copy_backend not in ("torch_reference", "triton"):
+            raise ContractError("prefix_copy_backend must be torch_reference or triton")
         if window not in (0, 128):
             raise ContractError("sfa_recent128.window must be 0 or 128")
         query_limit = 65536 if self.execution == "serving" else 1024
@@ -62,6 +67,8 @@ class Recent128Config:
             raise ContractError("Enabled recent128 requires diagnostics_path for explicit fusion coverage and native fallback reasons")
         if self.enabled and self.reader != "native" and (self.library_dir is None or self.source_root is None):
             raise ContractError("A non-native reader needs library_dir and source_root; the runtime must load and verify the real library")
+        if self.enabled and self.prefix_cache_slots and self.execution != "serving":
+            raise ContractError("prefix_cache_slots requires execution=serving")
 
     @property
     def enabled(self):
@@ -87,7 +94,7 @@ def parse_recent128_config(additional_config=None):
         return Recent128Config()
     if not isinstance(raw, Mapping):
         raise ContractError("additional_config.sfa_recent128 must be a mapping")
-    allowed = {"window", "execution", "preprocess", "max_query_chunk", "reader", "library_dir", "source_root", "diagnostics_path", "single_pass_kernel"}
+    allowed = {"window", "execution", "preprocess", "max_query_chunk", "reader", "library_dir", "source_root", "diagnostics_path", "single_pass_kernel", "prefix_cache_slots", "prefix_copy_backend"}
     unknown = sorted(set(raw)-allowed)
     if unknown:
         hint=" Use single_pass_kernel='kv_split4' instead of kernel; reader/source_root/library_dir are already supported." if "kernel" in unknown else ""

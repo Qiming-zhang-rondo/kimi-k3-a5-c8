@@ -17,12 +17,12 @@ def engine(serving=False):
     overlay=dict(window=128,diagnostics_path="/isolated/evidence")
     if serving:
         overlay.update(execution="serving",reader="single_pass",single_pass_kernel="batched_v4",
-            source_root="/operator",library_dir="/isolated/library",max_query_chunk=32)
+            source_root="/operator",library_dir="/isolated/library",max_query_chunk=32,prefix_cache_slots=2)
     return SimpleNamespace(additional_config={"sfa_recent128":overlay,"vendor":{"unchanged":True}},
         model_config=SimpleNamespace(enforce_eager=not serving),
         scheduler_config=SimpleNamespace(max_num_seqs=8 if serving else 1),
         cache_config=SimpleNamespace(enable_prefix_caching=serving),
-        kv_transfer_config=object() if serving else None,
+        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV1",kv_connector_extra_config={}) if serving else None,
         speculative_config=object() if serving else None,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1,decode_context_parallel_size=1))
 
@@ -91,11 +91,34 @@ class EnginePreflightTest(unittest.TestCase):
             self.assertEqual(calls,[])
             self.assertIs(invalid.additional_config,additional)
             valid=engine(True);original_additional=valid.additional_config
-            with patch("sfa_recent128.pd_mooncake.install") as install_pd:
+            with patch("sfa_recent128.pd_mooncake.install") as install_pd, \
+                 patch("sfa_recent128.prefix_scheduler.install") as install_scheduler, \
+                 patch("sfa_recent128.prefix_transport.install_prefix_hooks") as install_prefix:
                 self.assertEqual(module.init_ascend_config(valid),"vendor-result")
             install_pd.assert_called_once_with()
+            install_scheduler.assert_called_once_with()
+            install_prefix.assert_called_once_with()
             self.assertEqual(calls,[{"vendor":{"unchanged":True}}])
             self.assertIs(valid.additional_config,original_additional)
+
+    def test_unpaired_local_or_store_cache_is_rejected_before_model_loading(self):
+        vc=engine(True)
+        vc.additional_config["sfa_recent128"]["prefix_cache_slots"]=0
+        with self.assertRaisesRegex(ContractError,"paired BF16.*before loading weights"):
+            validate_engine_config(vc)
+        vc.cache_config.enable_prefix_caching=False
+        vc.kv_transfer_config=SimpleNamespace(kv_connector="AscendMultiConnector",kv_connector_extra_config={
+            "connectors":[{"kv_connector":"MooncakeConnectorV1"},{"kv_connector":"AscendStoreConnector"}]})
+        with self.assertRaisesRegex(ContractError,"APC/AscendStore"):
+            validate_engine_config(vc)
+        vc.additional_config["sfa_recent128"]["prefix_cache_slots"]=2
+        self.assertEqual(validate_engine_config(vc)["status"],"STATIC_CONFIG_VALIDATED")
+
+    def test_prefix_metadata_carrier_is_required_without_importing_vendor_code(self):
+        vc=engine(True)
+        vc.kv_transfer_config=SimpleNamespace(kv_connector="AscendStoreConnector",kv_connector_extra_config={})
+        with self.assertRaisesRegex(ContractError,"metadata carrier.*before loading weights"):
+            validate_engine_config(vc)
 
 
 if __name__=="__main__":unittest.main()

@@ -1,3 +1,5 @@
+> 当前执行入口已更新为 [PREFIX_FULL_FEATURE_ACCEPTANCE](PREFIX_FULL_FEATURE_ACCEPTANCE.md)：本轮是 serving V4 的 APC/Store/PD 配对缓存完整候选。下文为历史单算子/初始接入背景，旧关闭功能、收集私有源码和自动运行指令不作为本轮任务。以仓库根 START_HERE.md 为准。
+
 # 当前任务：KV-split接入VA，先验证真实模型精度
 
 用户已确认导师PR199，最新要求先接自研hotwindow并看整体精度。先按 [ENVIRONMENT_TASK.md](ENVIRONMENT_TASK.md) 识别实际VA/CANN，再由agent自主继续隔离安装/模型验证；历史pin不作为推荐版本。

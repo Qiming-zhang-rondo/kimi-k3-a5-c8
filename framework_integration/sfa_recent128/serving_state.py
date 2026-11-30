@@ -83,7 +83,7 @@ class BoundStep:
 
 class ServingState:
     def __init__(self, *, request_pool_size, max_tokens, max_query_per_request,
-                 device, torch_module=None, request_table_capacity=None):
+                 device, torch_module=None, request_table_capacity=None, prefix_cache_slots=0):
         if torch_module is None:
             import torch as torch_module
         self.torch = torch_module
@@ -96,6 +96,8 @@ class ServingState:
         _require(self.request_table_capacity >= request_pool_size,
                  "Request table capacity must cover the physical request pool")
         self.capacity = ((128 + max_query_per_request - 1 + 127) // 128) * 128
+        self.prefix_cache_slots = _positive("prefix_cache_slots", prefix_cache_slots, 0)
+        self.prefix_layers = {}
         self.layers = {}
         self.requests = {}
         self._epochs = [0] * request_pool_size
@@ -137,6 +139,16 @@ class ServingState:
             t.full((p, c), -1, dtype=t.int64, device=self.device),
             t.full((p, c), -1, dtype=t.int64, device=self.device))
         self.layers[layer_key] = ring
+        if self.prefix_cache_slots:
+            # Account bounded BF16 prefix snapshots during model setup, before
+            # the native KV-cache memory budget is computed. These are not PD
+            # publication slots and their count does not follow max_num_seqs.
+            s = self.prefix_cache_slots
+            self.prefix_layers[layer_key] = LayerRing(
+                t.empty((s, 128, 512), dtype=t.bfloat16, device=self.device),
+                t.empty((s, 128, 64), dtype=t.bfloat16, device=self.device),
+                t.full((s, 128), -1, dtype=t.int64, device=self.device),
+                t.full((s, 128), -1, dtype=t.int64, device=self.device))
         for count in self._views:
             self._make_binding(layer_key, count)
         for lane in self._routing_lanes.values():
@@ -162,6 +174,8 @@ class ServingState:
             request_table_capacity=owner.request_table_capacity)
         lane.pool_owner = owner
         lane.layers = owner.layers
+        lane.prefix_cache_slots = owner.prefix_cache_slots
+        lane.prefix_layers = owner.prefix_layers
         lane.requests = owner.requests
         lane._epochs = owner._epochs
         lane._free = owner._free
@@ -371,6 +385,37 @@ class ServingState:
         _require(lease.speculation is None, "Export only a committed tail")
         _require(end == lease.committed_end, "Snapshot end must match scheduler-committed request state")
         t, start = self.torch, max(0, end - 128)
+        slots = t.arange(start, end, dtype=t.int64, device=self.device)
+        slots.remainder_(self.capacity)
+        layers = {}
+        for key, ring in self.layers.items():
+            layers[key] = LayerTail(*(t.index_select(value[lease.bank], 0, slots)
+                for value in (ring.latent, ring.rope, ring.position_tags, ring.epoch_tags)))
+        return TailSnapshot(start, end, lease.epoch, layers, completion)
+
+    def export_at_boundary(self, request_id, *, end, produced_end, completion=None):
+        """Copy a retained prefix boundary without changing the live commit.
+
+        ``produced_end`` is the caller's actual exclusive write frontier, not
+        an optimistic CPU sequence length. The caller must order this copy
+        after all participating producers and before any further overwrite.
+        This checks retention geometry and copies every local layer's actual
+        payload and tags; it does not inspect device tags or certify that all
+        layers/ranks have produced the requested interval. The caller must
+        validate those tags asynchronously before publishing the snapshot.
+        """
+        lease = self.requests[request_id]
+        _require(lease.tail_ready, "Cannot export an unavailable BF16 tail")
+        _require(lease.speculation is None, "Resolve speculation before prefix export")
+        _positive("snapshot end", end, 0)
+        _positive("produced_end", produced_end, 0)
+        _positive("snapshot source epoch", lease.epoch)
+        _require(end <= produced_end, "Snapshot end exceeds the actual produced frontier")
+        start = max(0, end - 128)
+        _require(start >= max(0, produced_end - self.capacity),
+                 "Prefix boundary has been overwritten by the produced frontier")
+        _require(bool(self.layers), "Register all local layers before prefix export")
+        t = self.torch
         slots = t.arange(start, end, dtype=t.int64, device=self.device)
         slots.remainder_(self.capacity)
         layers = {}

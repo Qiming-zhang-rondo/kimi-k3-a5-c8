@@ -29,7 +29,7 @@ REQUIRED_SOURCE_FILES = (
     "experimental/torch/load_sfa_direct.py",
 )
 CONFIG_KEYS = {"window", "execution", "preprocess", "max_query_chunk", "reader",
-               "library_dir", "source_root", "diagnostics_path", "single_pass_kernel"}
+               "library_dir", "source_root", "diagnostics_path", "single_pass_kernel", "prefix_cache_slots", "prefix_copy_backend"}
 LIBRARY_NAME = "libqsfa_recent128_direct.so"
 
 
@@ -106,6 +106,21 @@ def build_report(engine, *, check_host=False, environ=None):
         options = {}
     else:
         add("engine.options", "PASS", "Read actual engine options; no values were changed")
+    options = dict(options)
+    # Launchers accept both objects and JSON-encoded objects for these fields.
+    # Normalize a local view only; never rewrite the user's staged file.
+    for field in ("additional_config", "attention_config", "scheduler_config",
+                  "compilation_config", "parallel_config", "speculative_config", "kv_transfer_config"):
+        if isinstance(options.get(field), str):
+            try:
+                decoded = json.loads(options[field])
+                if not isinstance(decoded, Mapping):
+                    raise ValueError("Expected an encoded JSON object")
+            except (ValueError, TypeError):
+                add("engine.encoded." + field, "BLOCKED", "Invalid JSON object field")
+                options[field] = None
+            else:
+                options[field] = decoded
     additional = options.get("additional_config")
     require("activation.explicit_config", isinstance(additional, Mapping) and "sfa_recent128" in additional,
             "Serving activation requires additional_config.sfa_recent128")
@@ -143,6 +158,18 @@ def build_report(engine, *, check_host=False, environ=None):
                 (type(actual) is int if field == "window" else isinstance(actual, str)),
                 "Serving requires " + field + "=" + str(expected), actual)
     max_q = config.get("max_query_chunk", 1024)
+    prefix_slots = config.get("prefix_cache_slots", 0)
+    prefix_copy = config.get("prefix_copy_backend", "torch_reference")
+    require("prefix.copy_backend", prefix_copy in ("triton", "torch_reference"),
+            "Explicit prefix gather implementation; Triton needs isolated device qualification before service", prefix_copy)
+    require("capacity.prefix_cache_slots", type(prefix_slots) is int and prefix_slots >= 0,
+            "Bounded BF16 prefix snapshot slots; zero disables the paired cache", prefix_slots)
+    if type(prefix_slots) is int and prefix_slots > 0:
+        add("capacity.prefix_payload", "PASS",
+            "Per local layer, excluding alignment/flags; allocated before native C4 memory profiling",
+            dict(slots=prefix_slots, bytes_per_layer=prefix_slots * 128 * 1168))
+        add("prefix.device_readiness", "PENDING",
+            "All-worker snapshot readiness, actual prefix imports and same-build Graph/MTP/PD still require device validation")
     require("capacity.max_query_chunk", _positive(max_q) and max_q <= 65536,
             "Serving max_query_chunk must be an integer in [1,65536]", max_q)
     scheduler = options.get("scheduler_config", {})

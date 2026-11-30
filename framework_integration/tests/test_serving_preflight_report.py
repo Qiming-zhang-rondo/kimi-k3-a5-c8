@@ -76,6 +76,16 @@ class ServingPreflightReportTests(unittest.TestCase):
         self.assertGreaterEqual(report["counts"]["blocked"], 11)
         self.assertIn("service.validation", checks)
 
+    def test_encoded_launcher_fields_match_objects_without_rewriting_inputs(self):
+        expected = MODULE.build_report(self.engine, environ={})
+        encoded = dict(self.engine)
+        for field in ("additional_config", "compilation_config", "speculative_config", "kv_transfer_config"):
+            encoded[field] = json.dumps(encoded[field])
+        before = json.dumps(encoded, sort_keys=True)
+        actual = MODULE.build_report(encoded, environ={})
+        self.assertEqual(actual["checks"], expected["checks"])
+        self.assertEqual(json.dumps(encoded, sort_keys=True), before)
+
     def test_host_provider_and_library_exceptions_do_not_hide_each_other(self):
         with patch.object(MODULE, "_probe_provider", side_effect=ImportError("provider fixture missing")), \
              patch.object(MODULE, "_probe_original_prolog_exports", side_effect=RuntimeError("original exports missing")), \

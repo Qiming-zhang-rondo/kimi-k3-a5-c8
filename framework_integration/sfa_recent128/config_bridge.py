@@ -70,6 +70,18 @@ def install():
             if is_serving_config(vllm_config):
                 from .pd_mooncake import install as install_pd
                 install_pd()
+                from .contract import parse_recent128_config
+                if parse_recent128_config(additional).prefix_cache_slots:
+                    from .prefix_scheduler import install as install_prefix_scheduler
+                    from .prefix_store import install_store_hooks
+                    from .prefix_transport import install_prefix_hooks
+                    from .preflight import prefix_connector_sources
+                    if prefix_connector_sources(vllm_config.kv_transfer_config)["store"]:
+                        from .prefix_namespace import install_store_namespace_hooks
+                        install_store_namespace_hooks()
+                        install_store_hooks()
+                    install_prefix_scheduler()
+                    install_prefix_hooks()
         return result
 
     setattr(init_ascend_config, _MARKER, True)

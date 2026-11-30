@@ -1,0 +1,363 @@
+{
+  "version": "recent128-prefix-paired-candidate-v1",
+  "date": "2026-11-30",
+  "parent_commit": "c3daa2185582b5eeca332ad27c5f5ba768be9b14",
+  "status": "HOST_VALIDATED_A5_PENDING",
+  "host_tests": {
+    "command": "python -m unittest discover -s framework_integration/tests -q",
+    "exit_code": 0,
+    "run": 393,
+    "skipped": 1,
+    "reason_skipped": "Pinned local mxllm archive fixture unavailable; no framework/device test implied"
+  },
+  "reviewed_public_sources": {
+    "vllm": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
+    "va": "c09d3e20b9c45c80b34ae3781440d90904a44023",
+    "files": 15,
+    "ast_symbols": 38,
+    "fingerprint": "b1d298c54798240e44fdccbf501eb4ef242d6666b32888ba09b852f97c999d06",
+    "checks": [
+      {
+        "owner": "vllm",
+        "path": "vllm/v1/core/sched/scheduler.py",
+        "status": "PASS",
+        "symbols": {
+          "Scheduler._get_local_prefix_cache_hit": {
+            "passed": true,
+            "ast_sha256": "a724de0e483f8ca281c6b1820ae888b854db2d6260f3aca600c8c4fd8aefdcc9"
+          },
+          "Scheduler.schedule": {
+            "passed": true,
+            "ast_sha256": "ae16318b63615a5cffb5c1e778e49b0b430d6b5fadb868fecf7e409a5c5d06ea"
+          }
+        },
+        "sha256": "aefc2901f743e6ed51dce6831da64e5cd818a071c1badf86621bc56e7cbddc5b"
+      },
+      {
+        "owner": "vllm",
+        "path": "vllm/v1/core/kv_cache_manager.py",
+        "status": "PASS",
+        "symbols": {
+          "KVCacheManager.get_computed_blocks": {
+            "passed": true,
+            "ast_sha256": "d9a2b3c471b68c0f6a216960f25c917f12ad91ccf61f2d2954837ec32da0fe4e"
+          },
+          "KVCacheManager.get_computed_blocks_for_connector": {
+            "passed": true,
+            "ast_sha256": "0b1ad6ae4412a2dc5eba7c6c7e071e311c6b3b411c880ff7df6806287a2c5094"
+          },
+          "KVCacheManager.truncate_computed_blocks": {
+            "passed": true,
+            "ast_sha256": "96627e54e85c43b1835f0dc579f3f8e8e710ebd3c2279feef1bdd1331b143881"
+          }
+        },
+        "sha256": "38842c83b6f59caa35908270c660c24b346357e262cfab31a2019fe30c53ac4c"
+      },
+      {
+        "owner": "vllm",
+        "path": "vllm/v1/core/block_pool.py",
+        "status": "PASS",
+        "symbols": {
+          "BlockPool._remove_cached_block_hashes": {
+            "passed": true,
+            "ast_sha256": "1545a623b639485925312d67aabc8a48c82ad29331380337eafb467c7581688f"
+          },
+          "BlockPool.reset_prefix_cache": {
+            "passed": true,
+            "ast_sha256": "ab83f9a39dd3fea5afc1999bc26662c72c30a69056c2ce09fe2e02db24853fc2"
+          }
+        },
+        "sha256": "6b908ebda02ccd437387fcc733e0e738a3756ec426f4145f7ddee9423912ecfd"
+      },
+      {
+        "owner": "vllm",
+        "path": "vllm/v1/core/sched/output.py",
+        "status": "PASS",
+        "symbols": {
+          "NewRequestData": {
+            "passed": true,
+            "ast_sha256": "e70656a110f8dede35d52ca273d733917e6703a39dba9a28a0c2936a9c8a92f8"
+          },
+          "CachedRequestData": {
+            "passed": true,
+            "ast_sha256": "30b8eb04e4a7cfc08b47c7f077bb9947afab1e99150f783519cc93eefe8283db"
+          },
+          "SchedulerOutput": {
+            "passed": true,
+            "ast_sha256": "cf7fccc09d20e1906b084b8192c2485f0028e6d1e512d9a0f143b4b7041d84e5"
+          }
+        },
+        "sha256": "29362a2b43ecd20b2eee59f8a050c2f4062598d621c6cf30bb98e4b5ae85f0ef"
+      },
+      {
+        "owner": "vllm",
+        "path": "vllm/distributed/kv_transfer/kv_connector/v1/base.py",
+        "status": "PASS",
+        "symbols": {
+          "KVConnectorWorkerMetadata.aggregate": {
+            "passed": true,
+            "ast_sha256": "bcfb88b72c22090e50a18b57691cfb3b3f93ebe557a63bb51c31f73aa8628320"
+          },
+          "KVConnectorBase_V1.bind_connector_metadata": {
+            "passed": true,
+            "ast_sha256": "32a0e3640845c9b7012a9dfb9d5d3b01570be4a9950fa9e6cfc5d76bc0210807"
+          },
+          "KVConnectorBase_V1.build_connector_worker_meta": {
+            "passed": true,
+            "ast_sha256": "581ba5049a6ccddc16ecdad82f97a91c7d6f3e80e0b1d2baa06d8fa2d8d3dd6e"
+          },
+          "KVConnectorBase_V1.update_connector_output": {
+            "passed": true,
+            "ast_sha256": "57241561d0e1ea50b26a02ead7c8174d3a82772fe36f955a44c7dd14a478fb52"
+          }
+        },
+        "sha256": "7357088e62045d3f6d577ba71436e1307f076e03c92d0ac379b6a5c53b68b2cc"
+      },
+      {
+        "owner": "vllm",
+        "path": "vllm/distributed/kv_transfer/kv_connector/utils.py",
+        "status": "PASS",
+        "symbols": {
+          "KVOutputAggregator.aggregate": {
+            "passed": true,
+            "ast_sha256": "f6f147fc2c03f784606b27a8d5c42704777baa220d2e120b7979c1d482aa5df1"
+          }
+        },
+        "sha256": "aca594ddf03c65580da6294e29fc2dc2a54342e9c0c77ca568d8c249692af298"
+      },
+      {
+        "owner": "vllm",
+        "path": "vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py",
+        "status": "PASS",
+        "symbols": {
+          "MultiKVConnectorMetadata": {
+            "passed": true,
+            "ast_sha256": "d0c65103b30fd3f983d3275c08bc7b21c4cf8c59ebd44f4837dc82628295224c"
+          },
+          "MultiKVConnectorWorkerMetadata.aggregate": {
+            "passed": true,
+            "ast_sha256": "7dbe07fd515042661b67064d3669d33d2473f706a48e7be5fb0f49b8b636f330"
+          },
+          "MultiConnector.build_connector_meta": {
+            "passed": true,
+            "ast_sha256": "05dda133d0c3e519e4985eb9fc32aac0bb3d4e3c98796c71a8104b9af218b73a"
+          },
+          "MultiConnector.build_connector_worker_meta": {
+            "passed": true,
+            "ast_sha256": "8e8420c7894d132fcc0ae723545640d4df074ed3e84eb5258c74e13cbc612154"
+          },
+          "MultiConnector.update_connector_output": {
+            "passed": true,
+            "ast_sha256": "dcf4b193ba8ba8008460f86b99f7171109c8031fd736752e19720708585d48ed"
+          }
+        },
+        "sha256": "12d8387239f3194f2cb63ccbd64824648047210323572d66671e6a1eed349fc3"
+      },
+      {
+        "owner": "vllm",
+        "path": "vllm/v1/executor/multiproc_executor.py",
+        "status": "PASS",
+        "symbols": {
+          "MultiprocExecutor.collective_rpc": {
+            "passed": true,
+            "ast_sha256": "6b658a5aad3b46fc3b0e571eaa170ef142162ba1dd5b27ddd6967896d8f03ff1"
+          }
+        },
+        "sha256": "27529ae0a8433d44d61baf83caef13f0de5ed9159a1db04e88f09c49b9898c8d"
+      },
+      {
+        "owner": "vllm",
+        "path": "vllm/v1/worker/kv_connector_model_runner_mixin.py",
+        "status": "PASS",
+        "symbols": {
+          "KVConnectorModelRunnerMixin._get_kv_connector_output": {
+            "passed": true,
+            "ast_sha256": "dae31de76c74827d34457c654ff70d1e443e0e0206600088ab16a0b9a0486059"
+          },
+          "KVConnectorModelRunnerMixin.finalize_kv_connector": {
+            "passed": true,
+            "ast_sha256": "530f43ff26e2862ace1825e233702befb37b2ccb408b6f08afd0f765eed4a4a6"
+          }
+        },
+        "sha256": "c84b55eab1a69cfdb0dbf9bbdf4c659c0d3d965f7d73641244d52b851e0ab91f"
+      },
+      {
+        "owner": "va",
+        "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py",
+        "status": "PASS",
+        "symbols": {
+          "ReqMeta": {
+            "passed": true,
+            "ast_sha256": "db3f4898a74fac9d16a2d764d6d6f7d800fa964ef23d5b7ef6f7e5be2f0f3bca"
+          },
+          "MooncakeConnectorMetadata": {
+            "passed": true,
+            "ast_sha256": "6059a4c1ab672d2ac0d5f72fa7cef7af8f54c3be675c59896a104b8d0722ef75"
+          },
+          "MooncakeConnector.start_load_kv": {
+            "passed": true,
+            "ast_sha256": "adf9b16b7b5ab51395b85a353eee8b566eb54a137c152b3f208ac75939b66f9a"
+          },
+          "MooncakeConnector.wait_for_save": {
+            "passed": true,
+            "ast_sha256": "e5426dc4dd751cea8f2808b49d651d28e982ecf3e2b87e57a816ad1a8f66ef0a"
+          },
+          "MooncakeConnectorScheduler.get_num_new_matched_tokens": {
+            "passed": true,
+            "ast_sha256": "9617aeaf1b308b91ac7b70ca5aa05366714343c6604056eaf6045c228744075b"
+          },
+          "MooncakeConnectorScheduler.update_state_after_alloc": {
+            "passed": true,
+            "ast_sha256": "10522fb961688cd2afdaf29ad6d04fdc75b34cb7d20c7b1d6cd577b47b7f9a9c"
+          },
+          "MooncakeConnectorScheduler.build_connector_meta": {
+            "passed": true,
+            "ast_sha256": "44ddef3176b59b18b12053a45e74b871a932b0cadea21302eca6d814aa69d72d"
+          },
+          "MooncakeConnectorWorker.start_load_kv": {
+            "passed": true,
+            "ast_sha256": "f3488244cd058d4db7cba157cdf79451d483f22204aaa8b8b0ffd438f787e9b5"
+          }
+        },
+        "sha256": "cda62c8b4c9566dae7458549076f23cf7a26d2b2144b879957477d3e5473ec00"
+      },
+      {
+        "owner": "va",
+        "path": "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py",
+        "status": "PASS",
+        "symbols": {
+          "KVPoolScheduler.__init__": {
+            "passed": true,
+            "ast_sha256": "5bae11f292ce92ac5787132da68f12df07b28f8d8380bee77cc7a6884b823dce"
+          },
+          "KVPoolScheduler.get_num_new_matched_tokens": {
+            "passed": true,
+            "ast_sha256": "b685af26b6e31e95cd14b10cb34d6a6ef19ac0f45f701617bf268cb8b8fda4a6"
+          },
+          "KVPoolScheduler.update_state_after_alloc": {
+            "passed": true,
+            "ast_sha256": "90d444b387a8bdac0a74c86a6b72bbabe6d5eb793ca02e581be5d1e2dcbbc861"
+          }
+        },
+        "sha256": "4e9107dc593d548d9f434b324f74be5e7e1c5760e9af74b2557d97aebaeb5f36"
+      },
+      {
+        "owner": "va",
+        "path": "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metadata.py",
+        "status": "PASS",
+        "symbols": {
+          "LoadSpec": {
+            "passed": true,
+            "ast_sha256": "9ad494140f370ce64c03bb6fcb43437ab067951d36cacc52c27941d292d1dda0"
+          }
+        },
+        "sha256": "917c3b73de74a374ed7846e167b0c81975c2d6a8757de801b6748297bfd33543"
+      },
+      {
+        "owner": "va",
+        "path": "vllm_ascend/distributed/kv_transfer/ascend_multi_connector.py",
+        "status": "PASS",
+        "symbols": {
+          "AscendMultiConnector.__init__": {
+            "passed": true,
+            "ast_sha256": "bb375af3fb79574fd40eb4d601a8cbe5a5e7a4f90c8d4197b128ad5fbd847698"
+          }
+        },
+        "sha256": "300fb9de9259ffc16f2680bcab0fb5b075ddb6f98c187639e511e8f1a703a2c7"
+      },
+      {
+        "owner": "va",
+        "path": "vllm_ascend/worker/model_runner_v1.py",
+        "status": "PASS",
+        "symbols": {
+          "NPUModelRunner.sample_tokens": {
+            "passed": true,
+            "ast_sha256": "f1bc57e7fc3017ddcb56591ae39c2ec2201f3a30f9720dc7377327978bd0db25"
+          }
+        },
+        "sha256": "ab5f09250c45b919ed01d866c564b0a08bc8138915ae3a1b68482844a76de38e"
+      },
+      {
+        "owner": "va",
+        "path": "vllm_ascend/spec_decode/llm_base_proposer.py",
+        "status": "PASS",
+        "symbols": {
+          "AscendSpecDecodeBaseProposer._create_draft_vllm_config": {
+            "passed": true,
+            "ast_sha256": "a6da7745176a74b9b465beab0e6fd83b842018b646b1e10f53eb87f689cbec9a"
+          }
+        },
+        "sha256": "b4925648562de8cffd7bf678bf695d512c184d70484b949c42a40897793b8b07"
+      }
+    ]
+  },
+  "runtime_sha256": {
+    "framework_integration/sfa_recent128/__init__.py": "c4faca2a5815add28a0ca457613a43d84580ce3411afc62c48f22d6e983caa5d",
+    "framework_integration/sfa_recent128/config_bridge.py": "58c91bec8dc8e67a8c0f9a1e806f46ef45f9232e8e10ad7e8fefbd0731b6cc41",
+    "framework_integration/sfa_recent128/contract.py": "91867d6da375c192c4779cda956373cc7e1aa20564655aeb7258cbd08a55a89b",
+    "framework_integration/sfa_recent128/dispatch_diagnostics.py": "9eb0c1d5b2dd2564e2cb78c0e90d7a5ac2075e51aeb8de5add950009dcff8786",
+    "framework_integration/sfa_recent128/hooks.py": "7d087190f19734b00da5a82a2ab4a7a5a925effa8013a723b43b9933d943986d",
+    "framework_integration/sfa_recent128/launch_guard.py": "56bb8addcc9b0e12a8da8c37dc61586663c27954037ab36d5d8c0792ba9b4df5",
+    "framework_integration/sfa_recent128/native_cp.py": "4e9e79ad582607b926277ea63e2b4f04f1c8367b24db1055473419ef3fa49faf",
+    "framework_integration/sfa_recent128/native_hooks.py": "ab73912a91a52396256baeff450d8689196b598cd2b1d65328249882b097a4a6",
+    "framework_integration/sfa_recent128/native_runtime.py": "b921df71ff8502bfcc18ea86f180bcbdcff5b2b97ad981bf781f2e546f34a535",
+    "framework_integration/sfa_recent128/native_writer.py": "91ab8e6e56ede0716533c5a9f1ccbdc3f01b27e884a54f55d7ab5c56931caeab",
+    "framework_integration/sfa_recent128/pd_arena.py": "52c3c242543bf3c44b1c777ca9f409c13f11563d34da177a2bef9fb4555a73d4",
+    "framework_integration/sfa_recent128/pd_client_refresh.py": "da27ebf753094bb2e17eb180dc6ce5b5b4aa457363aaaecc059f1d2d7e1d3284",
+    "framework_integration/sfa_recent128/pd_connector.py": "d26ea82a0792260cce536660117b48ab0409cf89652e46eea00b25a29dd48d35",
+    "framework_integration/sfa_recent128/pd_diagnostics.py": "1aa6040f46c130140ce63346d759a732dcb867c2d6b13ab1da826754e8db1116",
+    "framework_integration/sfa_recent128/pd_lifetime.py": "dcf47891e392a8ab4efe31c7798a20908afa71f156118090872c76150fe6f2ac",
+    "framework_integration/sfa_recent128/pd_mooncake.py": "e45e6ce0d06bb1b7255c36fbf595e05e38ac873aa8c574be92709de8bdadb797",
+    "framework_integration/sfa_recent128/pd_prewarm.py": "fbf8f9af83a0f6c71fe8a30d6feeb083680164b406c9fee6aa85f2544f1ddd7e",
+    "framework_integration/sfa_recent128/pd_send_progress.py": "de89deee1fd5ac410c7eb90aeb2e36d62fe82d2f60fe96b7e1a4b1c3d291f4a2",
+    "framework_integration/sfa_recent128/pd_tail.py": "5a0d4c95776da52ac911d01d62d3d698becd381333c666281246ac97b4a88f62",
+    "framework_integration/sfa_recent128/pd_worker.py": "67c032fda702f36295abdcf3277bb40ffdf6c2f37e35e90fa92a8fcf90b98e8b",
+    "framework_integration/sfa_recent128/prefix_capture.py": "32a43b92590641ef4294438532ff2354c2ac61815fca937198bba3a98ad24de8",
+    "framework_integration/sfa_recent128/prefix_catalog.py": "f81575e145782543f5f6609c9f213d884aa92eeaa19b0646daf890aa40d7910f",
+    "framework_integration/sfa_recent128/prefix_context.py": "3d5745e4e23c1d6baf716b69142a16f1209919d98bed36689c9ee1a358766de2",
+    "framework_integration/sfa_recent128/prefix_manifest.py": "052357f16377545573aa81a72576326a002162d3eeabd4f64e6c9c4c5c7895a3",
+    "framework_integration/sfa_recent128/prefix_namespace.py": "661206ff1652559b7e094785911c35c22e4b32c05566f933871c25109e3bc7be",
+    "framework_integration/sfa_recent128/prefix_scheduler.py": "5b462afb501668217eccdb5071fd6be5fba8c918b39a0b7fe9f21bc7387cb979",
+    "framework_integration/sfa_recent128/prefix_store.py": "863d7b2d0de2c5e9dfe258edeb30cf4c4b3d48b8ce9fabc8385ec5310f2f5048",
+    "framework_integration/sfa_recent128/prefix_transport.py": "40fada1c15cb4c5588d4e05b4f4090cba2f7af60e050f8700bf0f9bd5e26a85e",
+    "framework_integration/sfa_recent128/prefix_worker.py": "7377d1dad1e5a31c03be657ba56615031047281396aa867f8cc3c12d420069f4",
+    "framework_integration/sfa_recent128/preflight.py": "1ebe0781afffb857dbe14f041798627c1f5b85c9cfa2fbee82a8329a871f1f09",
+    "framework_integration/sfa_recent128/producer_reference.py": "351706cb954e4cd4dc777054402cd3c6596fb03cbc8c53e5380a77be235644c2",
+    "framework_integration/sfa_recent128/prolog_provider.py": "d6fdacf6372fca6bc5831dff27f6bf1cd84ce40a7fcae39ec2efbf29db34be4f",
+    "framework_integration/sfa_recent128/runtime.py": "126f30c07daaac24cc80230b1453a732e18088d9feeef91aa81fa88a9f469aec",
+    "framework_integration/sfa_recent128/scheduler_lifecycle.py": "31dfbaae903f175cd64f501dd83e7aed849fe6e43b847ed0ba5e0dc9514eaab1",
+    "framework_integration/sfa_recent128/serving_prolog.py": "727eb619cea7deae3ff49e34f911764f8df6921e418b633bcdae5b116bc0747d",
+    "framework_integration/sfa_recent128/serving_reader.py": "afcba55335658e154d911052fd85532ef31153d8e1a1c20732af5776a40838e8",
+    "framework_integration/sfa_recent128/serving_runner.py": "b3d170d67ae9d19697e952199c67bc85e2a0a7206505479010d0f942498e7fba",
+    "framework_integration/sfa_recent128/serving_runtime.py": "df5079729f530417eab1d0e81c8b7bfca9b6eb912aeea5e1f6122ee9f0bc9750",
+    "framework_integration/sfa_recent128/serving_state.py": "ed83d5770fd504066f343ab5c3bba35389b1eb9aaac55ade5ae2e5c8d5310ac6",
+    "framework_integration/sfa_recent128/single_pass_reader.py": "27d0aefe01022371fb79d8798a3901745cdd39f0dad02f54eaa83d5bc1a9db3c"
+  },
+  "implemented": [
+    "scheduler-owned bounded BF16 generations and all-worker READY",
+    "exact native C4/BF16 prefix intersection for local APC and Store",
+    "Store math namespace separation",
+    "capture after target/draft and exact source tags",
+    "prefix restore/PD zero-external ACK deduplication",
+    "single-launch optional Triton Capture/Restore plus explicit Torch reference",
+    "target/MTP owner+layer startup manifest",
+    "real worker capture/restore device checker",
+    "one integrated preflight and acceptance task"
+  ],
+  "unvalidated": [
+    "A5 Capture/Restore compilation and controls",
+    "P/D startup with this candidate",
+    "actual APC/Store joint hits and Graph/MTP/chunked/concurrency correctness",
+    "TTFT/TPOT/throughput/memory at serving scale",
+    "GPQA"
+  ],
+  "limitations": [
+    "BF16 prefix snapshots are local to this engine; no external Store BF16 persistence",
+    "external C4-only hit without local BF16 pair becomes joint miss; remote Store hit rate/performance are not preserved claims",
+    "PCP/DCP sizes >1 remain unsupported",
+    "compact ABI2 design is not deployed",
+    "no change to C4 quantization recipe or QLI/TopK"
+  ],
+  "service_actions": false,
+  "npu_runs": 0
+}

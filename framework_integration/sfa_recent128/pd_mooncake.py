@@ -22,6 +22,7 @@ from .pd_lifetime import PublicationTracker
 from .pd_send_progress import observe_native_done, install_send_progress
 from .pd_tail import PD_TAIL_VERSION, TensorDescriptor, TailDescriptor, read_registered
 from .pd_worker import WorkerTailRegistry, validate_tail
+from .prefix_catalog import Restore
 from .serving_state import TailSnapshot
 
 _BRIDGES = {}
@@ -93,6 +94,7 @@ class LegacyTailBridge:
         self.completed = set()
         self.successful_reads = 0
         self.failed_reads = 0
+        self.prefix_satisfied_receives = 0
         self.client_registration_finalized = False
         self.client_refresh_count = 0
         self.client_registration_strategy = "NOT_FINALIZED"
@@ -103,7 +105,8 @@ class LegacyTailBridge:
             arena_bytes=extent.get("nbytes"), arena_slots=extent.get("slots"),
             arena_layers=extent.get("layers"), pending_sources=len(self.pending),
             successful_reads=self.successful_reads, failed_reads=self.failed_reads,
-            completed_imports=len(self.completed),
+            prefix_satisfied_receives=self.prefix_satisfied_receives,
+            completed_imports=len(self.completed) - self.prefix_satisfied_receives,
             client_registration_finalized=self.client_registration_finalized,
             client_refresh_count=self.client_refresh_count,
             client_registration_strategy=self.client_registration_strategy,
@@ -355,14 +358,34 @@ class LegacyTailBridge:
 
     def prepare_receive(self, metadata):
         with self.lock:
+            satisfied = getattr(metadata, "recent128_prefix_satisfied_pd", {})
+            _require(type(satisfied) is dict and set(satisfied) <= metadata.requests.keys(),
+                     "Invalid same-frame BF16 prefix/PD marker mapping")
             for request_id, meta in metadata.requests.items():
                 if getattr(meta, "do_virtual", False):
+                    _require(request_id not in satisfied, "Virtual PD receive cannot carry a prefix restore proof")
                     continue
                 end = getattr(meta, "recent128_end", None)
                 _require(type(end) is int and end > 0,
                          "P transfer parameters lack the actual recent128_end; update both P and D")
-                self.incoming.setdefault(request_id, dict(end=end, peers={},
-                    receiver_id=f"{self.worker.engine_id}:{self.worker.handshake_port}:{request_id}"))
+                restore = satisfied.get(request_id)
+                if request_id in satisfied:
+                    _require(isinstance(restore, Restore) and restore.request_id == request_id
+                             and type(restore.reservation) is int and restore.reservation > 0,
+                             "Same-frame PD marker requires this request's exact Restore reservation")
+                    _require(type(getattr(meta, "num_external_tokens", None)) is int
+                             and meta.num_external_tokens == 0 and restore.key.end >= end - 1,
+                             "Prefix-satisfied PD requires zero external tokens and the exact query boundary")
+                    operations = getattr(metadata, "recent128_prefix_ops", ())
+                    _require(type(operations) is tuple and restore in operations,
+                             "Prefix-satisfied PD Restore was not dispatched in this same frame")
+                existing = self.incoming.get(request_id)
+                if existing is None:
+                    self.incoming[request_id] = dict(end=end, peers={}, prefix_restore=restore,
+                        receiver_id=f"{self.worker.engine_id}:{self.worker.handshake_port}:{request_id}")
+                else:
+                    _require(existing["end"] == end and existing.get("prefix_restore") == restore,
+                             "BF16 PD receive boundary or prefix Restore changed while in flight")
 
     def note_pull(self, thread, meta):
         request_id = meta["request_id"]
@@ -448,6 +471,35 @@ class LegacyTailBridge:
             f"control_rpc={metadata['te_rpc_port']} source_live_rpc={identity['live_rpc_port']}")
         return f"{peer['remote_host']}:{native_rpc}"
 
+    def _ack_sources(self, thread, plan):
+        for source_peer, _, source_desc in plan["peers"].values():
+            _, ack = self.exchange(thread, source_peer, dict(protocol=_EXT, action="ack",
+                request_id=source_desc.request_id, nonce=source_desc.nonce,
+                receiver_id=plan["receiver_id"]))
+            _require(ack.get("status") == "ACK", "Source did not acknowledge exact BF16 import nonce")
+
+    def _finish_prefix_satisfied(self, thread, request_id, plan, state):
+        restore = plan["prefix_restore"]
+        worker = getattr(self, "prefix_worker", None)
+        _require(worker is not None and worker.state is state,
+                 "Prefix-satisfied PD lacks its actual local PrefixWorker owner")
+        # This event was recorded AFTER the exact local-bank import, before
+        # this frame's first query wrote any new rows. Waiting preserves that
+        # ordering; importing the P tail here would overwrite those new rows.
+        event = worker.restore_barrier(restore)
+        _require(event is not None and callable(getattr(event, "wait", None)),
+                 "Prefix-satisfied PD has no actual local import event")
+        event.wait()  # Current native executor stream dependency, no host sync.
+        # note_pull already described/subscribed every source before C4 DONE.
+        # These descriptors were unused; acknowledge every exact subscription.
+        self._ack_sources(thread, plan)
+        self.completed.add(request_id)
+        self.incoming.pop(request_id, None)
+        self.prefix_satisfied_receives += 1
+        _LOGGER.info("RECENT128_PD_PREFIX_SATISFIED request_hash=%s prefix_end=%d remote_end=%d peers=%d count=%d",
+            hashlib.sha256((type(request_id).__name__ + ":" + str(request_id)).encode()).hexdigest()[:16],
+            restore.key.end, plan["end"], len(plan["peers"]), self.prefix_satisfied_receives)
+
     def finish_receive(self, thread, request_id):
         with self.lock:
             if request_id in self.completed:
@@ -458,6 +510,9 @@ class LegacyTailBridge:
             # local-layer tail; retain every source until the final import.
             peer, metadata, descriptor = next(iter(plan["peers"].values()))
             state = self.state()
+            if plan.get("prefix_restore") is not None:
+                self._finish_prefix_satisfied(thread, request_id, plan, state)
+                return
             session = self.selected_session(thread, peer, metadata)
             native_rpc = metadata["te_rpc_port"]
             remote_handshake = peer["remote_handshake_port"]
@@ -507,13 +562,9 @@ class LegacyTailBridge:
                 finally:
                     self.completion(state)  # No reuse before import copies drain.
                     self.arena.release(slot_key)
-            for source_peer, _, source_desc in plan["peers"].values():
-                # Unselected TP replicas were never read; selected read and
-                # import have completed. All source pointers are now quiescent.
-                _, ack = self.exchange(thread, source_peer, dict(protocol=_EXT, action="ack",
-                    request_id=source_desc.request_id, nonce=source_desc.nonce,
-                    receiver_id=plan["receiver_id"]))
-                _require(ack.get("status") == "ACK", "Source did not acknowledge exact BF16 import nonce")
+            # Unselected replicas were never read; selected read/import have
+            # completed. Every source pointer is now quiescent.
+            self._ack_sources(thread, plan)
             self.completed.add(request_id)
             self.incoming.pop(request_id, None)
             import logging

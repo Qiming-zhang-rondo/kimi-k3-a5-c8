@@ -10,6 +10,26 @@ from .contract import ContractError, parse_recent128_config
 _MISSING = object()
 
 
+def prefix_connector_sources(transfer):
+    """Inspect configuration only; do not import a factory/NPU backend."""
+    def value(obj, name, default=None):
+        return obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default)
+    def visit(node):
+        extra = value(node, "kv_connector_extra_config", {}) or {}
+        children = extra.get("connectors") if isinstance(extra, Mapping) else None
+        if children is not None:
+            for child in children:
+                yield from visit(child)
+        elif node is not None:
+            yield value(node, "kv_connector"), value(node, "kv_connector_module_path")
+    leaves = tuple(visit(transfer))
+    native = any(name == "MooncakeConnectorV1" or (
+        name == "MooncakeConnector" and module ==
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector") for name, module in leaves)
+    store = any(name == "AscendStoreConnector" for name, _ in leaves)
+    return dict(native=native, store=store)
+
+
 def validate_engine_config(vllm_config):
     """Validate available engine settings without changing any option.
 
@@ -64,6 +84,14 @@ def validate_engine_config(vllm_config):
                     raise ContractError("recent128 execution=accuracy_eager requires " + name + "=1 before loading weights")
                 checks.append(name + "=1")
     if config.enabled and config.execution == "serving":
+        sources = prefix_connector_sources(getattr(vllm_config, "kv_transfer_config", None))
+        local_apc = getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False) is True
+        if (local_apc or sources["store"]) and not config.prefix_cache_slots:
+            raise ContractError("APC/AscendStore reuse requires sfa_recent128.prefix_cache_slots>0 and paired BF16 restoration before loading weights")
+        if config.prefix_cache_slots and not sources["native"]:
+            raise ContractError("Paired prefix cache requires the reviewed MooncakeConnectorV1 metadata carrier before loading weights")
+        if config.prefix_cache_slots:
+            checks.append("paired_prefix_slots=" + str(config.prefix_cache_slots))
         parallel = getattr(vllm_config, "parallel_config", None)
         for name in ("prefill_context_parallel_size", "decode_context_parallel_size"):
             value = getattr(parallel, name, _MISSING)

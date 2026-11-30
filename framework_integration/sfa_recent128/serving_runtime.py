@@ -58,7 +58,8 @@ def state_key(vllm_config, config, device):
     return (str(device), str(getattr(vllm_config.model_config, "model", "")),
             int(vllm_config.scheduler_config.max_num_seqs),
             int(vllm_config.scheduler_config.max_num_batched_tokens),
-            config.max_query_chunk, str(config.source_root), str(config.library_dir))
+            config.max_query_chunk, str(config.source_root), str(config.library_dir),
+            config.prefix_cache_slots, config.prefix_copy_backend)
 
 
 def get_state(vllm_config, config, device, *, create=False):
@@ -72,8 +73,9 @@ def get_state(vllm_config, config, device, *, create=False):
         state = ServingState(request_pool_size=int(scheduler.max_num_seqs),
             max_tokens=int(scheduler.max_num_batched_tokens),
             max_query_per_request=config.max_query_chunk, device=device,
-            request_table_capacity=table_capacity)
+            request_table_capacity=table_capacity, prefix_cache_slots=config.prefix_cache_slots)
         state.slot_valid = torch.empty((state.max_tokens,), dtype=torch.bool, device=device)
+        state.prefix_copy_backend = config.prefix_copy_backend
         state.runtime_readers = []
         state.runtime_layers = []
         _STATES[key] = state
@@ -310,9 +312,12 @@ def validate_serving_faults(*, reset=False):
     """
     import torch
     seen = set()
-    reports, layers = [], []
+    reports, layers, prefixes = [], [], []
     for state in _STATES.values():
         torch.npu.synchronize(state.device)
+        prefix = getattr(state, "prefix_worker", None)
+        if prefix is not None:
+            prefixes.append(prefix.diagnostics())
         for runtime in state.runtime_layers:
             runtime.flush()
             layers.append(dict(layer=runtime.layer_key, producer_kind=runtime.producer_kind,
@@ -330,8 +335,10 @@ def validate_serving_faults(*, reset=False):
                 reader.reset_faults()
     if any(item["fault_count"] for item in reports):
         raise RuntimeError("Recent128 reader encountered invalid bank/epoch/missing BF16 tail: " + str(reports))
+    if any(item["counters"]["failures"] for item in prefixes):
+        raise RuntimeError("Recent128 prefix capture/restore validation failed: " + str(prefixes))
     return dict(status="NO_LATCHED_READER_FAULTS" if reports else "NOT_EXERCISED", buffers=reports,
-                layers=layers,
+                layers=layers, prefixes=prefixes,
                 model_accuracy_validated=False, performance_validated=False)
 
 
