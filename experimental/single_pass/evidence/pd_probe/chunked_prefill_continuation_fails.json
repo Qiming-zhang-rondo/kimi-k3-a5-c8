@@ -1,0 +1,15 @@
+{
+  "date": "2026-11-30 14:12",
+  "status": "CHUNKED_PREFILL_CONTINUATION_NOT_SUPPORTED",
+  "error": "ServingStateError: Nonzero request start needs acquire_request + prefix/PD import_tail first",
+  "location": "serving_state.py:258 bind_step, via serving_runner.py:79 bind_metadata",
+  "node": "P node (TP8, prefill)",
+
+  "root_cause": "With chunk=4096, GPQA 13516-token prompt splits into 4 chunks. Chunk 1 (start=0) works. Chunk 2 (start=4096) fails: bind_step requires start==0 OR import_tail. But chunked prefill continuation is the SAME request already acquired in chunk 1 - the ring state should persist across chunks, not demand import_tail.",
+
+  "history": "Previously worked because actual chunk was 32000 (launch chain override) - all GPQA prompts fit in ONE chunk (start=0 always). Now with chunk=4096, continuation chunks break.",
+
+  "workaround_applied": "max_num_seqs=1, max_query_chunk=16384, chunk=16384 (whole launch chain). Every GPQA prompt (13516 < 16384) fits in ONE chunk (start=0). Ring: 1 pool x 16512 x 1152B x 80 layers = 1.52GB. Sequential single-request testing only.",
+
+  "real_fix_needed": "bind_step must recognize chunked prefill continuation: same request_id already acquired, continuation chunk has start>0 but should keep existing ring state (cross-chunk persistent ring per ADAPTATION_STATUS). The request was acquired in chunk 1; chunk 2+ should continue, not re-acquire or import_tail."
+}
