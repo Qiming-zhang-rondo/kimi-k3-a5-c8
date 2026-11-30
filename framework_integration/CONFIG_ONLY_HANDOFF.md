@@ -1,44 +1,38 @@
-# 本轮例外：用户临时关闭 APC，先隔离验证 PD
+# 现在只改配置：关闭两层前缀复用，保留Mooncake PD
 
-用户已明确同意暂时关闭APC做排障。这不是APC修复完成，也不是最终性能配置。
+当前438c0db报错来自AscendStore的KVpool命中2048；vLLM的APC关闭不控制它。此轮用户同意暂时关闭前缀复用隔离PD，不使用新设计、不更新runtime、不自动操作服务。
 
-- 本轮P/D的 `enable_prefix_caching` 设为false，或使用该版本已有的 `--no-enable-prefix-caching` 参数；清理启动链中重新开启它的覆盖。除这项外，保持当前已能启动的配置与量化、Graph/MTP/TP/CP等设置。
-- P维持32请求池、1024 chunk方案；测试端先并发1，不把服务池再改成1。
-- D除APC外保持原验证配置。
-- `59126c3` 新设计只是隔离宿主参考模型，未接入运行路径；本轮不用编译、安装或切换它。
-- 实际P/D runtime仍须包含 `b58a68a` 的传输槽回收修复。只读核对，缺项标记RUNTIME_UPDATE_REQUIRED；本轮不自行更新代码或重启。
-- 内网agent依旧只改配置、报告差异后停下，不启动/停止/重启服务，不发curl或压测。服务由用户手动启动。
-- 用户启动后再做APC关闭条件下的连续PD验证；即使通过，也不标记APC已支持，不与原APC开启的C4基线直接比较TTFT/吞吐。
+## 内网agent立即做完后停下
 
----
- 
-# 当前任务：只修改配置，服务由用户手动启动
+1. P/D两侧保持 `--no-enable-prefix-caching`（或对应false）。
+2. 从两侧实际启动配置制作隔离副本：保留现有外层Multi/AscendMulti；只删除connectors中的AscendStoreConnector整项；原MooncakeConnectorV1整项、所有地址/端口/角色/engine标识/prefill/decode额外参数原样保留。不要改成另一个MooncakeConnector名字，不卸载Mooncake库、不清空共享KVpool。
+3. 核对实际启动链最终引用此副本，没有上游环境变量覆盖成旧双子配置。P32/Q1024/当前可启动显存比例、D原参数、量化/Graph/MTP/TP/CP保持不动。
+4. 给用户最终P/D配置路径、实际手动启动入口和小型参数差异，然后停下。**不得启动/重启/停止服务，不发curl或benchmark。**
 
-这是用户最新明确要求，优先于仓库旧任务中的启动、重启和发送请求步骤。本轮内网 agent **只核对和修改配置，完成后停下**。
+可用配置工具（仅stdlib，无NPU导入，无服务操作）：
 
-## 允许做的工作
+```bash
+python framework_integration/prepare_pd_only_config.py \
+  --input "$ACTUAL_ORIGINAL_CONFIG_JSON" \
+  --output "$NEW_PD_ONLY_CONFIG_JSON"
+```
 
-- 只读检查实际启动入口及其下游配置链，找出重复/硬编码覆盖。
-- 修改脚本的配置赋值、启动参数或对应配置文件；不修改 runtime Python、算子、wheel、CANN/vendor 包。
-- P沿最新能启动方案：max_num_seqs=32，sfa_recent128.max_query_chunk=1024；为保证单请求chunk不超1024，P的整步max_num_batched_tokens也统一为1024，并开启chunked prefill。gpu_memory_utilization沿最新报告的0.92，不继续盲增。若实际有效配置并非这些值，先在变更说明中明确列出原值与目标值。
-- 同一参数只保留一个权威来源；下游脚本继承它，清理32000/16384/1等历史硬编码覆盖。不要只改最底层run脚本。
-- D保持其当前已验证配置；最新报告称max_num_seqs=8、max_num_batched_tokens=32，先只读核对，发现不符就报告，不猜测重写。
-- 保留QLI MXFP4、主KV MXFP4、Graph、MTP、TP/CP、连接器、模型权重及原算法设置；APC按本轮顶部例外临时关闭。
-- 后续测试端并发目标为1；它与服务max_num_seqs=32是两回事。只准备测试配置，当前不运行。
+分别对P、D实际JSON执行。支持裸kv-transfer-config JSON，以及包含dict/JSON字符串kv_transfer_config的完整engine JSON。输出必须是新文件；不覆盖原配置，不打印密钥。工具只删Store，不修改APC开关，开关仍须在实际启动链核对为false。
 
-## 本轮禁止执行
+若连接器原名并非MooncakeConnectorV1或存在未知子项，工具会拒绝；不要为了过检查重命名/重注册，报告实际原名和已知实现路径即可，不上传私有源码/完整配置。
 
-不启动/重启/停止/kill任何服务，不发curl或benchmark请求，不跑GPQA/性能压测，不导入NPU包触发JIT/显存分配，不更新runtime、不装包、不重编算子、不重置设备。不要替用户启动服务，也不建立定时任务。
+## Store与PD的区别
 
-只读检查磁盘runtime/安装manifest是否包含b58a68a的pd_send_progress及配套修改；文件存在不证明活worker已加载。发现代码版本缺项时写RUNTIME_UPDATE_REQUIRED，本轮不自行更新。没有进程内证据就把loaded版本标为UNKNOWN。
+Store是额外的历史KV池/前缀复用模块；原生MooncakeConnectorV1负责P→D。审查的VA c09中，外层Multi支持只保留一个Mooncake子项，预注册arena也不依赖Store。移除Store会失去pool复用/写入功能，但不会删除Mooncake PD通道。这是隔离配置，不是完整Store/APC适配。
 
-## 交付后停下
+`consumer_is_to_load=false`只在Store子角色为consumer时阻止lookup，不能关闭P producer的lookup；`load_async=false`也不是关闭缓存命中。不要猜一个P侧disable_lookup参数。
 
-只给一份小表：
-1. 实际修改文件的内网路径、每个参数原值→新值、启动链里已消除的覆盖；
-2. P/D最终配置值、实际手动启动入口；
-3. runtime磁盘检查结果，以及需用户注意的未确认项。
+源码依据：[Store lookup角色判断](https://github.com/vllm-project/vllm-ascend/blob/c09d3e20b9c45c80b34ae3781440d90904a44023/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py#L616)、[原生Mooncake PD](https://github.com/vllm-project/vllm-ascend/blob/c09d3e20b9c45c80b34ae3781440d90904a44023/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py#L1914)。
 
-不上传私有源码、完整脚本或密钥，不重复推送大日志。用户手动拉起服务并通知后，才进入PD闭环验证：测试端并发1连续不同前缀请求，核对D读取/导入和P RELEASE/pending归零，然后逐步2/4/8。32个槽没用满不能作为回收正确的证明。
+## 用户启动之后的后续验证（本轮agent不执行）
 
-这组P1024预算是当前功能排障配置，不能与原C4全局预算32000直接比较性能，也不能仅凭多chunk完成声称GPQA精度等价。大chunk内存重设计不在本轮配置修改范围。
+现有runtime需包含b58a68a的回收修复；只读检查，缺项报告，不自行更新。compact新设计只在experimental目录，不能作为运行时替换。
+
+用户启动后，先测试端并发1、连续不同前缀短请求，核对D READ ret0、BF16导入、各相关P worker SOURCE_RELEASE和串行收尾pending归零，再逐步加2/4/8。HTTP有输出或32槽没用满都不算闭环。失败时保留首错，不换新设计掩盖。
+
+本轮成功只算“无本地APC、无Store复用”的PD通过；APC/Store高精度历史恢复及公平性能对比仍需后续完成。
