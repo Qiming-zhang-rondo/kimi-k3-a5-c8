@@ -1,3 +1,13 @@
+# 当前任务：P 发布槽耗尽，修复完成通知与槽回收时序
+
+内网 agent 执行 [PD_SOURCE_LIFETIME_TASK](framework_integration/PD_SOURCE_LIFETIME_TASK.md)。已找到新 pin 早于原生完成通知消费的回收缺口，并补上槽真实占用时的有界背压；D 等待新 source 时不再占用全局锁，以便旧请求继续 import/ACK。
+
+本轮必须更新并重启 P/D 双方 runtime，包含新增 pd_send_progress.py；不用重编算子或换 CANN。保留 READ 参数顺序修复。先连续两条不同前缀的真实 PD 请求，再 5 条小批，要求 READ ret0 + tail imported + P SOURCE_RELEASE。不可仅凭请求 ID 或 sends 判定 D 已收。
+
+不扩大 pool 掩盖释放缺口。当前 pool1/Q16384 只验本轮生命周期，不代表并发8或多 chunk 已通过。30秒仍没有真实完成/ACK时保留旧数据并显式报错；异常断连的自动取消恢复尚未实现，不宣称所有传输故障已可恢复。
+
+---
+
 # 当前任务：修复 P 多 chunk 请求登记，自动区分续算与 APC/PD 恢复
 
 这轮是框架接入生命周期的问题，不是请求不合法。内网 agent 执行 [CHUNKED_PREFILL_TASK](framework_integration/CHUNKED_PREFILL_TASK.md)。新增 scheduler_lifecycle.py，冷请求按官方 scheduled_new_reqs 的出生起点 0 在 execute_model 入口登记；续 chunk 保留 lease/bank/epoch。非零新请求仍需真实 BF16 历史，不能把 APC/PD 缺口伪装成续算。

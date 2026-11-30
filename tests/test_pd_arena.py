@@ -59,6 +59,25 @@ class ArenaTests(unittest.TestCase):
         engine=Engine()
         return Arena(engine,Torch,"npu:3",("L0","L1"),slots),engine
 
+    def test_free_slot_metadata_tracks_retry_failure_release_and_reuse(self):
+        arena,engine=self.make()
+        self.assertEqual(arena.free_slots,2)
+        arena.acquire("a",13)
+        self.assertEqual(arena.free_slots,1)
+        arena.acquire("a",13)
+        self.assertEqual(arena.free_slots,1)
+        arena.acquire("b",128)
+        self.assertEqual(arena.free_slots,0)
+        with self.assertRaisesRegex(RuntimeError,"exhausted"):arena.acquire("c",128)
+        self.assertEqual(arena.free_slots,0)
+        self.assertFalse(arena.release("unknown"))
+        self.assertEqual(arena.free_slots,0)
+        self.assertTrue(arena.release("a"))
+        self.assertEqual(arena.free_slots,1)
+        arena.acquire("c",128)
+        self.assertEqual(arena.free_slots,0)
+        self.assertEqual(len(engine.calls),1)
+
     def test_full_extent_and_all_views_are_registered_once_and_aligned(self):
         arena,engine=self.make()
         extent=arena.registered_extent

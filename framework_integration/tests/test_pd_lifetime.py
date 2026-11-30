@@ -1,5 +1,6 @@
 """Source lifetimes require native completion and ACKs from every D reader."""
 from pathlib import Path
+import json
 import sys
 import unittest
 
@@ -8,6 +9,36 @@ from sfa_recent128.pd_lifetime import PublicationTracker, PublicationLifetimeErr
 
 
 class PublicationLifetimeTests(unittest.TestCase):
+    def test_snapshot_reports_counts_without_receiver_ids_or_nonces(self):
+        tracker=PublicationTracker(2)
+        tracker.add("publication")
+        tracker.add("unused")
+        tracker.subscribe("publication","private-receiver-one","private-nonce-one")
+        tracker.subscribe("publication","private-receiver-two","private-nonce-two")
+        tracker.ack("publication","private-receiver-one","private-nonce-one")
+        result=tracker.snapshot()
+        self.assertEqual(result["publication"],dict(native_done=False,readers=2,acknowledged=1,awaiting_ack=1))
+        self.assertEqual(result["unused"],dict(native_done=False,readers=0,acknowledged=0,awaiting_ack=0))
+        rendered=json.dumps(result)
+        self.assertNotIn("private-receiver",rendered)
+        self.assertNotIn("private-nonce",rendered)
+
+    def test_snapshot_does_not_mutate_ownership_and_returns_independent_rows(self):
+        tracker=PublicationTracker(1)
+        tracker.add("publication")
+        tracker.subscribe("publication","reader","nonce")
+        tracker.ack("publication","reader","nonce")
+        result=tracker.snapshot()
+        result["publication"]["native_done"]=True
+        result["publication"]["acknowledged"]=0
+        self.assertFalse(tracker.releasable("publication"))
+        self.assertEqual(tracker.snapshot()["publication"],dict(native_done=False,readers=1,acknowledged=1,awaiting_ack=0))
+        tracker.native_done("publication")
+        self.assertTrue(tracker.snapshot()["publication"]["native_done"])
+        self.assertTrue(tracker.releasable("publication"))
+        tracker.release("publication")
+        self.assertEqual(tracker.snapshot(),{})
+
     def test_two_readers_first_ack_and_native_done_cannot_free_second_reader(self):
         tracker = PublicationTracker(2)
         tracker.add("p")

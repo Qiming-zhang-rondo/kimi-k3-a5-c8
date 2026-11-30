@@ -74,6 +74,12 @@ class Arena:
                 extent["pointer"] <= pointer and
                 pointer + nbytes <= extent["pointer"] + extent["nbytes"])
 
+    @property
+    def free_slots(self):
+        """Read available capacity without consuming a slot or reading NPU data."""
+        with self._lock:
+            return len(self._free)
+
     def acquire(self, key, count):
         """Reserve one slot, or return its unchanged retry views.
 

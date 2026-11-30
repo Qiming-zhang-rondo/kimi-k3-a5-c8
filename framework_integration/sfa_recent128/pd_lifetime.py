@@ -127,6 +127,22 @@ class PublicationTracker:
             request = self._active.get(request_id)
             return request is not None and self._ready(request)
 
+    def snapshot(self):
+        """Return copied host metadata for pending publications, without secrets.
+
+        Keys are INTERNAL request identities. A caller exporting this report
+        must hash/redact them; no receiver identities or nonces are included.
+        This does not consume native completion or change ACK/ownership state.
+        """
+        with self._lock:
+            result = {}
+            for request_id, request in self._active.items():
+                acknowledged = sum(reader.acknowledged for reader in request.readers.values())
+                result[request_id] = dict(native_done=bool(request.native_done),
+                    readers=len(request.readers), acknowledged=acknowledged,
+                    awaiting_ack=len(request.readers) - acknowledged)
+            return result
+
     def release(self, request_id):
         """Call after the bridge has successfully released source memory."""
         _identity(request_id, "request_id")

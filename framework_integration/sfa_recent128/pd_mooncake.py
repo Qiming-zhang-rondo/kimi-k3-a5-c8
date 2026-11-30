@@ -8,6 +8,8 @@ from contextvars import ContextVar
 from functools import wraps
 import importlib
 import inspect
+import hashlib
+import json
 import logging
 import os
 import secrets
@@ -17,6 +19,7 @@ import time
 from .pd_connector import LEGACY_MODULE, is_serving_config, iter_legacy_connectors
 from .pd_arena import Arena
 from .pd_lifetime import PublicationTracker
+from .pd_send_progress import observe_native_done, install_send_progress
 from .pd_tail import PD_TAIL_VERSION, TensorDescriptor, TailDescriptor, read_registered
 from .pd_worker import WorkerTailRegistry, validate_tail
 from .serving_state import TailSnapshot
@@ -79,6 +82,8 @@ class LegacyTailBridge:
         self.worker = worker
         self.device = torch.device("npu", torch.npu.current_device())
         self.lock = threading.RLock()
+        self.capacity_condition = threading.Condition(self.lock)
+        self.source_wait_timeout = 30.
         self.pending = {}
         self.incoming = {}
         self.descriptors = {}
@@ -225,6 +230,7 @@ class LegacyTailBridge:
             if request_id in self.pending:
                 _require(self.pending[request_id].end == end, "Changed committed PD boundary")
                 return
+            self._wait_source_capacity(request_id)
             state = self.state()
             _require(self.arena is not None, "BF16 PD arena must be registered before native KV startup")
             with state.torch.npu.device(state.device):
@@ -247,12 +253,50 @@ class LegacyTailBridge:
                     raise
             self.pending[request_id] = owned
 
+    def _wait_source_capacity(self, request_id):
+        """Backpressure before bank release; source-control threads keep moving.
+
+        Model concurrency does not bound finished-but-inflight sends. Observe
+        queued native DONEs without consuming scheduler events, then let real
+        ACK/native completion callbacks wake us. Never recycle a live reader.
+        Caller holds self.lock; Condition.wait releases it while blocked.
+        """
+        _require(self.arena is not None, "BF16 PD arena must be registered before publication")
+        deadline = time.monotonic() + self.source_wait_timeout
+        waited = False
+        while True:
+            sender = getattr(self.worker, "kv_send_thread", None)
+            self.discard_unrequested(observe_native_done(sender))
+            if self.arena.free_slots > 0:
+                if waited:
+                    _LOGGER.info("RECENT128_PD_SOURCE_CAPACITY_READY pending=%d", len(self.pending))
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # Bounded failure evidence only; no pointer reclamation based
+                # on time, P completion, request-name hints, or a stale ACK.
+                status = {hashlib.sha256((type(rid).__name__ + ":" + str(rid)).encode()).hexdigest()[:16]: value
+                          for rid, value in self.lifetime.snapshot().items()}
+                raise RuntimeError("RECENT128_PD_SOURCE_BACKPRESSURE_TIMEOUT: live transfer slots remain owned; "
+                    "pending=" + json.dumps(status, sort_keys=True))
+            if not waited:
+                _LOGGER.info("RECENT128_PD_SOURCE_BACKPRESSURE pending=%d slots=%d",
+                    len(self.pending), self.arena.slot_count)
+                waited = True
+            self.capacity_condition.wait(timeout=min(remaining, .1))
+
     def _reclaim(self, request_id):
         if request_id in self.pending and self.lifetime.releasable(request_id):
             self.arena.release(request_id)
             self.lifetime.release(request_id)
             self.pending.pop(request_id, None)
             self.descriptors.pop(request_id, None)
+            condition = getattr(self, "capacity_condition", None)
+            if condition is not None:
+                condition.notify_all()
+            _LOGGER.info("RECENT128_PD_SOURCE_RELEASE request_hash=%s pending=%d",
+                hashlib.sha256((type(request_id).__name__ + ":" + str(request_id)).encode()).hexdigest()[:16],
+                len(self.pending))
 
     def control(self, command):
         # Runs in the native source control thread; no extra listener/port.
@@ -321,12 +365,19 @@ class LegacyTailBridge:
                     receiver_id=f"{self.worker.engine_id}:{self.worker.handshake_port}:{request_id}"))
 
     def note_pull(self, thread, meta):
+        request_id = meta["request_id"]
         with self.lock:
-            plan = self.incoming.get(meta["request_id"])
+            plan = self.incoming.get(request_id)
             _require(plan is not None, "BF16 PD receive has no scheduler boundary")
+            pull_lock = plan.setdefault("pull_lock", threading.RLock())
+        # Waiting for this request's P publication must not hold D's global
+        # bridge lock: an older request may need that lock to import+ACK and
+        # free the very P slot for which this request is waiting.
+        with pull_lock:
             key = (meta["remote_host"], meta["remote_handshake_port"])
-            if key in plan["peers"]:
-                return
+            with self.lock:
+                if key in plan["peers"]:
+                    return
             # Pin the remote descriptor BEFORE native C4 can send its per-shard
             # DONE. The source must not reclaim a tail before our final import.
             peer = dict(meta)
@@ -357,7 +408,9 @@ class LegacyTailBridge:
                      source.get("live_rpc_port") == metadata.get("te_rpc_port"),
                      "RECENT128_PD_SOURCE_PROVENANCE_MISMATCH: source registration/control engine differ")
             peer["recent128_source_identity"] = source
-            plan["peers"][key] = (peer, metadata, descriptor)
+            with self.lock:
+                _require(self.incoming.get(request_id) is plan, "BF16 receive plan changed while describing source")
+                plan["peers"][key] = (peer, metadata, descriptor)
 
     def exchange(self, thread, peer, command):
         module = importlib.import_module(LEGACY_MODULE)
@@ -607,15 +660,17 @@ def install_worker_hooks(module=None):
             multi_cls.register_kv_caches = multi_register
 
     for cls in (module.KVCacheSendingThread, module.KVCacheRecvingThread):
-        def wrap_constructor(original):
+        def wrap_constructor(original, *, source):
             signature = inspect.signature(original)
             @wraps(original)
             def construct(thread, *args, **kwargs):
                 arguments = signature.bind(thread, *args, **kwargs).arguments
                 original(thread, *args, **kwargs)
                 thread._recent128_tail_bridge = _BRIDGES.get(id(arguments.get("vllm_config")))
+                if source and thread._recent128_tail_bridge is not None:
+                    install_send_progress(thread, thread._recent128_tail_bridge)
             return construct
-        cls.__init__ = wrap_constructor(cls.__init__)
+        cls.__init__ = wrap_constructor(cls.__init__, source=cls is module.KVCacheSendingThread)
 
     original_loop = module.KVCacheSendingThread.run_busy_loop
     @wraps(original_loop)

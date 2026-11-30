@@ -1,3 +1,9 @@
+# 当前入口已更新：P 发布槽回收修复
+
+请先执行 [PD_SOURCE_LIFETIME_TASK](PD_SOURCE_LIFETIME_TASK.md)，本轮需要更新并重启 **P 与 D**，包含新增 pd_send_progress.py。下方保留的是历史 READ 参数修复说明，其中“只更新 D、P 保留进程”不适用于本轮。
+
+---
+
 # 当前任务：修正 Hot128 RDMA READ 的本地/远端参数顺序
 
 仅更新 D runtime，保留 P 当前进程。无需更换包、改CANN或重编attention。

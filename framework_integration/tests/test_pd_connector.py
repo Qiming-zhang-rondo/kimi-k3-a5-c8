@@ -35,7 +35,7 @@ def classes():
             self.last_meta = None
 
         def request_finished(self, request, block_ids):
-            if not request.kv_transfer_params.get("do_remote_decode"):
+            if not (request.kv_transfer_params or {}).get("do_remote_decode"):
                 return False, None
             self.send[request.request_id] = 42.25
             self.last_params = dict(do_remote_prefill=True, do_remote_decode=False,
@@ -100,6 +100,16 @@ class PDConnectorTests(unittest.TestCase):
             dict(remote_request_id="p", recent128_end=4))
         self.assertEqual(result, "native-add-result")
         self.assertFalse(hasattr(direct.requests["direct"], "recent128_end"))
+
+    def test_plain_p_only_requests_never_publish_transfer_tail(self):
+        for params in (None, {}, {"do_remote_decode": False}):
+            with self.subTest(params=params):
+                scheduler = self.Scheduler()
+                request = self.request()
+                request.kv_transfer_params = params
+                self.assertEqual(scheduler.request_finished(request, ([1],)), (False, None))
+                self.assertEqual(scheduler.build_connector_meta(None).recent128_sends, {})
+                self.assertFalse(hasattr(scheduler, "_recent128_sends_pending"))
 
     def test_invalid_boundary_fails_and_build_context_is_restored(self):
         scheduler = self.Scheduler()
