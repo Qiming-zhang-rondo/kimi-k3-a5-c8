@@ -1,0 +1,8 @@
+{
+  "date": "2026-11-30 14:42",
+  "status": "LAUNCH_CHAIN_MAX_NUM_SEQS_OVERRIDE_CAUSED_OOM",
+  "error": "torch.OutOfMemoryError: Tried to allocate 516.00 MiB (87.42 GiB allocated, 581.97 MiB free)",
+  "root_cause": "launch_hot_p.sh hardcodes MAX_NUM_SEQS=32 (line 45, also 500 on line 23), overriding run_p_hot128.sh MAX_NUM_SEQS=1. Ring allocated 32 pools instead of 1: 32 x 16512 x 1024B = 516MB per layer latent. Total 48GB ring across 80 layers -> OOM.",
+  "fix_applied": "launch_hot_p.sh both lines now MAX_NUM_SEQS=1. Ring: 1 x 16512 x 1152B x 80 = 1.52GB.",
+  "recurring_pattern": "THIRD launch-chain override found (MAX_NUM_BATCHED_TOKENS 32000, then MAX_NUM_SEQS 32). Recommend: derive ring pool count from authoritative config, and document that ALL launch chain env vars must be checked, not just the run script."
+}
