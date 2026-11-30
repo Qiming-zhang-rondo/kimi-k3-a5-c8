@@ -13,9 +13,12 @@ def inspect_capability():
         module = importlib.import_module("mooncake.engine")
         cls = module.TransferEngine
         available = callable(getattr(cls, "disconnect_all_peers", None))
-        result.update(status="SUPPORTED_NOT_EXECUTED" if available else "UNSUPPORTED",
+        required = {name:callable(getattr(cls, name, None)) for name in
+                    ("register_memory", "batch_transfer_sync_read", "get_rpc_port")}
+        result.update(status="SUPPORTED_PRECONNECT_REGISTRATION" if all(required.values()) else "UNSUPPORTED",
                       disconnect_all_peers=available, module=cls.__module__,
                       qualname=cls.__qualname__,
+                      required=required, strategy="register_before_first_child_connect",
                       transport_method_names=[name for name in dir(cls)
                           if any(part in name.lower() for part in ("connect", "register"))
                           and not name.startswith("_")])
@@ -37,7 +40,7 @@ def main(argv=None):
         with args.output.open("x") as stream:
             stream.write(encoded)
     print(encoded, end="")
-    return 0 if result["status"] == "SUPPORTED_NOT_EXECUTED" else 2
+    return 0 if result["status"] == "SUPPORTED_PRECONNECT_REGISTRATION" else 2
 
 
 if __name__ == "__main__":

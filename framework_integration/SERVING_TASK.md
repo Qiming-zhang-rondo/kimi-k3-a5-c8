@@ -1,5 +1,11 @@
 # 直接修复 a1ad5cd 的生产接入
 
+## 当前入口：0b14765 旧 wheel 无刷新接口，使用 pre-connect 注册
+
+只执行 [PD_TAIL_INTEGRATION_TASK](PD_TAIL_INTEGRATION_TASK.md) 的当前步骤。新候选不需要disconnect_all_peers，不换包；在外层Multi解析真实计划，再在原引擎getter返回给Store/native调用者之前注册arena。保留原调用者/参数/环境及子连接器顺序。
+仅D更新并启动新worker，P保留进程。新版预检应SUPPORTED_PRECONNECT_REGISTRATION，disconnect_all_peers=false允许。启动CLIENT_READY策略需before_multi_children，真实curl须READ ret0+tail imported且无重算fallback。
+下方旧章节是历史，包含已撤销的刷新接口方案，不再执行。
+
 ## 当前入口：83a34e4 D client 注册失败，6affc06 P日志已核对
 
 执行 [PD_TAIL_INTEGRATION_TASK 顶部](PD_TAIL_INTEGRATION_TASK.md)。P的buffer/segment size0是Store自身配置，不是BF16arena0。此次修D在全部KV注册结束后、准入前一次刷新旧客户端连接，并核验实际native接收引擎和设备。

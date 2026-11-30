@@ -23,6 +23,7 @@ from .serving_state import TailSnapshot
 
 _BRIDGES = {}
 _REGISTRATION_DEPTH = ContextVar("recent128_pd_registration_depth", default=0)
+_CONSTRUCTION_DEPTH = ContextVar("recent128_pd_construction_depth", default=0)
 _EXT = "recent128_tail_v2"
 _FIELDS = ("latent", "rope", "position_tags", "epoch_tags")
 _LOGGER = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ class LegacyTailBridge:
         self.failed_reads = 0
         self.client_registration_finalized = False
         self.client_refresh_count = 0
+        self.client_registration_strategy = "NOT_FINALIZED"
 
     def diagnostics(self):
         extent = self.arena.registered_extent if self.arena is not None else {}
@@ -98,7 +100,10 @@ class LegacyTailBridge:
             successful_reads=self.successful_reads, failed_reads=self.failed_reads,
             completed_imports=len(self.completed),
             client_registration_finalized=self.client_registration_finalized,
-            client_refresh_count=self.client_refresh_count)
+            client_refresh_count=self.client_refresh_count,
+            client_registration_strategy=self.client_registration_strategy,
+            arena_registration_phase=getattr(self.arena, "registration_phase", None),
+            preconnect_engine_preexisting=getattr(self.arena, "preconnect_engine_preexisting", None))
 
     def receiver_identity(self, thread, state, *, check_current=True):
         identity = self.source_identity()  # The same local engine/registration contract applies to D.
@@ -127,28 +132,27 @@ class LegacyTailBridge:
         return identity
 
     def finalize_client_registration(self):
-        """Close startup-only client snapshots after ALL native/Store registrations.
+        """Verify startup ownership; the arena preceded every Multi child.
 
-        HIXL registers new buffers on its server immediately. An existing
-        client connection can retain the pre-registration local-memory list;
-        retire those outbound connections once, before admitting requests.
-        The next native transfer reconnects with the complete stable arena.
+        No optional disconnect/reset API is needed. The prewarm getter hook
+        registers on the actual first-returned native engine before a Store
+        child can establish its first client connection.
         """
         if self.worker.kv_role != "kv_consumer":
             return
         with self.lock:
             if self.client_registration_finalized:
                 return
-            from .pd_client_refresh import refresh_client
             state = self.state()
             thread = self.worker.kv_recv_thread
             identity = self.receiver_identity(thread, state, check_current=False)
-            with state.torch.npu.device(state.device):
-                refresh_client(thread.engine)
-            self.client_refresh_count += 1
+            phase = getattr(self.arena, "registration_phase", None)
+            _require(phase in ("before_multi_children", "bare_worker_constructor"),
+                     "RECENT128_PD_CLIENT_PRECONNECT_REQUIRED arena did not precede native client setup")
             self.client_registration_finalized = True
-            _LOGGER.info("RECENT128_PD_CLIENT_REFRESH_DONE pid=%d device=%s local_rpc=%d calls=%d ret=0",
-                os.getpid(), state.device, identity["live_rpc_port"], self.client_refresh_count)
+            self.client_registration_strategy = phase
+            _LOGGER.info("RECENT128_PD_CLIENT_READY pid=%d device=%s local_rpc=%d strategy=%s reconnect_calls=0",
+                os.getpid(), state.device, identity["live_rpc_port"], phase)
 
     def source_identity(self):
         worker = self.worker
@@ -184,9 +188,15 @@ class LegacyTailBridge:
             if self.arena is not None:
                 return
             state = self.state()
-            with state.torch.npu.device(state.device):
-                self.arena = Arena(self.worker.engine, state.torch, state.device,
-                    tuple(state.layers), state.request_pool_size)
+            from .pd_prewarm import adopt_worker_arena
+            self.arena = adopt_worker_arena(self.worker, self.device)
+            if self.arena is None:
+                _require(self.worker.kv_role != "kv_consumer" or _CONSTRUCTION_DEPTH.get() == 0,
+                         "RECENT128_PD_CLIENT_PRECONNECT_REQUIRED missing arena plan before Multi child construction")
+                with state.torch.npu.device(state.device):
+                    self.arena = Arena(self.worker.engine, state.torch, state.device,
+                        tuple(state.layers), state.request_pool_size)
+                self.arena.registration_phase = "bare_worker_constructor"
             self.lifetime = PublicationTracker(state.request_pool_size)
             import logging
             logging.getLogger(__name__).info(
@@ -555,6 +565,24 @@ def install_worker_hooks(module=None):
         multi_cls = importlib.import_module(
             "vllm.distributed.kv_transfer.kv_connector.v1.multi_connector").MultiConnector
     if multi_cls is not None:
+        original_multi_init = multi_cls.__init__
+        if not getattr(original_multi_init, "_recent128_preconnect_arenas", False):
+            init_signature = inspect.signature(original_multi_init)
+            @wraps(original_multi_init)
+            def multi_init(connector, *args, **kwargs):
+                arguments = init_signature.bind(connector, *args, **kwargs).arguments
+                vc = arguments.get("vllm_config")
+                if vc is not None:
+                    from .pd_prewarm import prepare_multi_arenas
+                    prepare_multi_arenas(type(connector), vc, arguments.get("role"),
+                        arguments.get("kv_cache_config"), module)
+                token = _CONSTRUCTION_DEPTH.set(_CONSTRUCTION_DEPTH.get() + 1)
+                try:
+                    return original_multi_init(connector, *args, **kwargs)
+                finally:
+                    _CONSTRUCTION_DEPTH.reset(token)
+            multi_init._recent128_preconnect_arenas = True
+            multi_cls.__init__ = multi_init
         original_multi_register = multi_cls.register_kv_caches
         if not getattr(original_multi_register, "_recent128_registration_finalize", False):
             @wraps(original_multi_register)

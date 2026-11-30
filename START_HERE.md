@@ -1,9 +1,9 @@
-# 当前任务：只修 D 的 client 注册清单，保留 P
+# 当前任务：旧 wheel 无 disconnect_all_peers，改为连接前注册
 
-内网 agent 执行 [PD_TAIL_INTEGRATION_TASK 顶部](framework_integration/PD_TAIL_INTEGRATION_TASK.md)。83a34e4 的错误已变为D本地目标内存校验。6affc06 的P侧buffer/segment size0日志属于Store自身初始化，不代表arena为0。
+内网 agent 只执行 [PD_TAIL_INTEGRATION_TASK](framework_integration/PD_TAIL_INTEGRATION_TASK.md) 的当前步骤。已重写该任务，旧的刷新接口要求不再生效。
 
-新候选在最外层Multi的全部KV/arena注册成功后、请求准入前，对D实际native接收引擎一次性刷新旧客户端连接，让重连带上完整本地登记；P/OFF不执行，不逐请求重连。D读取使用native thread.engine及其原executor设备上下文，并有完整同引擎/同设备检查。
+新候选在外层Multi构造前登记真实arena计划，再包装原global_te getter：保留原调用者、参数、环境和引擎，在引擎返回给Store/native调用者之前注册arena。因此Store-first和Mooncake-first都能先注册后建client，不依赖新API/重连/包升级。实际worker采用同一已注册arena，P协议和服务保持不动。
 
-先在D原环境跑只读 check_pd_client_capability.py：必须实际支持disconnect_all_peers，不创建引擎/加载模型/断连接。缺方法则保留当前服务并只回传capability，不盲升包或猜替代接口。支持后只更新D候选runtime、原参数启动新worker；P不重启。
+仅更新D runtime、原参数启动新worker。预检应SUPPORTED_PRECONNECT_REGISTRATION，disconnect_all_peers=false正常。验收PRECONNECT_REGISTER → CLIENT_READY strategy=before_multi_children → READ_END ret0 → tail imported，无KV-load-failure重算。
 
-验收：CLIENT_REFRESH_DONE calls1 ret0 → READ_END ret0 → tail imported，无load-failure重算。224项框架检查通过（另1项本地source fixture跳过），23项传输/arena检查通过；A5待验。推脱敏计数、首错、capability与产物目录，不让用户转述私有源码/大日志。
+236项框架宿主检查通过、1项本地source fixture跳过，另23项arena/传输检查通过；A5实际效果仍待验证。任务给了单curl、首错标签、engine_preexisting及脱敏回传范围，不上传私有源/大日志，不让用户继续转述。
