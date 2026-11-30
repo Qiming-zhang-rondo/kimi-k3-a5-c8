@@ -1,3 +1,9 @@
+# 当前暂停执行：本轮仅修改配置
+
+用户要求服务由本人手动启动。内网 agent 本轮只执行 [CONFIG_ONLY_HANDOFF](CONFIG_ONLY_HANDOFF.md)，不要执行下方历史任务中的runtime更新、服务启动/重启、curl或测试步骤。待用户通知服务已拉起，再恢复PD闭环验证。
+
+---
+
 # 当前任务：验证 P 的 BF16 发布槽回收，连续两条真实 P→D 请求
 
 新证据 e9111bb 是 `PD arena slot pool exhausted`，发生在 P `pin_finished_tails`。这是 runtime 生命周期/容量处理缺口。请求名里含 D 地址、`recent128_sends=13` 只证明请求来源/发送意图，不能证明已经 describe、READ、ACK。

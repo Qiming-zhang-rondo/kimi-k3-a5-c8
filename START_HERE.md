@@ -1,3 +1,13 @@
+# 本轮只改配置：用户手动启动服务
+
+内网 agent 只执行 [CONFIG_ONLY_HANDOFF](framework_integration/CONFIG_ONLY_HANDOFF.md)，配置改完就停。禁止自动启动/重启/停止服务、发curl、跑GPQA/benchmark、更新runtime或重编算子。用户手动拉起并通知后，才恢复PD验证。
+
+保持当前P32请求池/Q1024的功能排障方案，清理启动链覆盖；测试端并发1不等于服务max_num_seqs=1。D只核对并保持原验证配置。磁盘runtime缺项只报告，不自行更新。
+
+下方保留历史任务，涉及启动/重启/请求执行的步骤本轮均暂停。
+
+---
+
 # 当前任务：P 发布槽耗尽，修复完成通知与槽回收时序
 
 内网 agent 执行 [PD_SOURCE_LIFETIME_TASK](framework_integration/PD_SOURCE_LIFETIME_TASK.md)。已找到新 pin 早于原生完成通知消费的回收缺口，并补上槽真实占用时的有界背压；D 等待新 source 时不再占用全局锁，以便旧请求继续 import/ACK。
