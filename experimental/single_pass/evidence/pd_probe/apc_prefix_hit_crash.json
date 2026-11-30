@@ -1,0 +1,17 @@
+{
+  "date": "2026-11-30 16:50",
+  "status": "APC_PREFIX_CACHE_HIT_CAUSES_FATAL_CRASH",
+  "error": "ServingStateError: Official nonzero new request requires a real prefix/PD BF16 import before binding",
+  "location": "serving_runner.py:126 bind_metadata (new scheduler_lifecycle code, rich diagnostics working)",
+
+  "what_happened": {
+    "request": "New request admitted with official_new_start=2048 (prefix cache hit on first 2048 tokens)",
+    "birth_kind": "official_new_nonzero_restore_required",
+    "cause": "P has enable_prefix_caching=True. GPQA prompt shares 2048-token common prefix with a previous request (chat template). Scheduler admits with num_computed_tokens=2048 -> start=2048. Hot128 ring needs BF16 history for positions 0-2047 -> requires APC BF16 snapshot import (NOT IMPLEMENTED - the P0 gap in ADAPTATION_STATUS.md)",
+    "result": "Fatal crash (WorkerProc exception, engine dies)"
+  },
+
+  "workaround_applied": "Disabled prefix caching on P (--no-enable-prefix-caching). Accuracy unaffected (APC is caching only). For fair GPQA speed comparison vs original C4 (which has APC on), note this config difference.",
+
+  "real_fix_needed": "APC BF16 snapshot export/import per ADAPTATION_STATUS.md P0: export BF16 tail at prefix publish boundary, import on prefix hit, shorten joint hit to paired boundary. This is now hit in practice (GPQA prompts share chat-template prefix)."
+}
