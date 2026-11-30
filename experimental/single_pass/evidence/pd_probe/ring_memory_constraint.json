@@ -1,0 +1,21 @@
+{
+  "date": "2026-11-30 11:50",
+  "status": "RING_MEMORY_CONSTRAINT_DISCOVERED",
+  "problem": "max_query_chunk must match scheduler chunk bound, but large chunks make ring OOM",
+
+  "memory_math": {
+    "ring_capacity_formula": "c = align128(128 + max_query_chunk - 1)",
+    "per_layer_ring": "pools(32) * c * (512+64)*2 bytes = memory per layer",
+    "with_max_chunk_1024": "c=1152, per layer ~42MB, 80 layers ~3.4GB (WORKS)",
+    "with_max_chunk_32000": "c=33152, per layer ~1.2GB, 80 layers ~96GB (OOM!)",
+    "p_node_constraint": "model uses 87.18GB of 91.75GB, only ~777MB free during load"
+  },
+
+  "current_workaround": {
+    "max_query_chunk": 1024 (reverted),
+    "P_MAX_NUM_BATCHED_TOKENS": "32000 -> 1024 (reduced to match ring)",
+    "tradeoff": "prefill chunks limited to 1024 tokens per step, slower for long prompts but acceptable for GPQA (~2000 token prompts = 2 steps)"
+  },
+
+  "design_question": "The ring capacity formula c = align128(128 + maxQ - 1) assumes hot window + full chunk must fit without wrap. But wrap-around addressing (position % capacity) could allow smaller rings. Or per-request-pool lazy allocation. Or the ring could be shared across layers instead of per-layer. What is the right design that supports large scheduler chunks (32000) within the memory budget?"
+}
