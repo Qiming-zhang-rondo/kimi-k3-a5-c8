@@ -1,3 +1,11 @@
+# 当前任务：修复 P 多 chunk 请求登记，自动区分续算与 APC/PD 恢复
+
+这轮是框架接入生命周期的问题，不是请求不合法。内网 agent 执行 [CHUNKED_PREFILL_TASK](framework_integration/CHUNKED_PREFILL_TASK.md)。新增 scheduler_lifecycle.py，冷请求按官方 scheduled_new_reqs 的出生起点 0 在 execute_model 入口登记；续 chunk 保留 lease/bank/epoch。非零新请求仍需真实 BF16 历史，不能把 APC/PD 缺口伪装成续算。
+
+更新实际 P runtime（新增模块一起同步）并重启 P；无需重编算子/换 CANN。保留原 Graph/MTP/APC/P-D，不用 chunk16384 或 max_num_seqs=1 绕过。先一轮真实多 chunk 及少量交错请求，失败会自动写小型 request-lifecycle-failure-*.json，不上传私有代码/大日志。宿主生命周期测试通过，A5 首错根因及修复效果仍需此轮证明；没有宣称 APC 历史恢复已经完成。
+
+---
+
 # 当前并行排查：P 压测首错，D 地址顺序修复验收
 
 用户补充：短单curl成功，但性能测试打挂P；max_num_batched_tokens=8192。内网 agent 先执行 [P_PERF_FAILURE_TASK](framework_integration/P_PERF_FAILURE_TASK.md)，从同一轮已有P日志一次收齐首个致命异常、有效配置和已记录形状。当前没有这轮P首错证据，不直接断言OOM或chunk超限。

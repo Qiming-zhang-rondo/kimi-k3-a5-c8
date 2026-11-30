@@ -9,9 +9,16 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 import importlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import time
 
 from .contract import parse_recent128_config
 from .serving_runtime import get_state, state_key
+from .serving_state import ServingStateError
+from .scheduler_lifecycle import observe_scheduler_step, describe_requests
 
 _ACTIVE = ContextVar("recent128_runner_build", default=None)
 _DUMMY = ContextVar("recent128_runner_dummy", default=False)
@@ -24,6 +31,39 @@ class RunnerStep:
     request_ids: tuple
     starts: dict
     dummy: bool
+    observation: object = None
+    diagnostics_path: str = None
+
+
+def _binding_failure(error, context):
+    """Failure-only host evidence: no tensor extraction or per-layer logging."""
+    state = context.state
+    details = dict(
+        status="RECENT128_REQUEST_BIND_FAILED", error=str(error), pid=os.getpid(),
+        runtime_file=__file__, runtime_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        owner_identity=id(state.pool_owner), lane_identity=id(state),
+        shares_owner_requests=state.requests is state.pool_owner.requests,
+        request_pool_size=state.request_pool_size, max_query_chunk=state.max_query_per_request,
+        live_request_count=len(state.requests), free_bank_count=len(state._free),
+        state_class=type(state).__module__ + "." + type(state).__qualname__,
+        dummy=context.dummy,
+        requests=describe_requests(context.observation, context.request_ids, state, context.starts))
+    report = None
+    if context.diagnostics_path:
+        try:
+            directory = Path(context.diagnostics_path)
+            directory.mkdir(parents=True, exist_ok=True)
+            report = directory / ("request-lifecycle-failure-%d-%d.json" % (os.getpid(), time.time_ns()))
+            report.write_text(json.dumps(details, indent=2, sort_keys=True) + "\n")
+        except OSError as write_error:
+            details["report_write_error"] = str(write_error)
+            report = None
+    # The short evidence is also in the exception if the report directory is
+    # unavailable. Request IDs are hashed; prompts/tensor values are excluded.
+    message = str(error) + "; request_lifecycle=" + json.dumps(details, sort_keys=True)
+    if report is not None:
+        message += "; evidence=" + str(report)
+    return ServingStateError(message)
 
 
 def _selected(vc):
@@ -76,10 +116,22 @@ def bind_metadata(metadata, context):
     # Profiling/capture dummy tokens must not create real request ownership.
     if context.dummy:
         valid.fill_(False)
-    state.bind_step(ids, positions=positions,
-        query_start_loc=boundaries[:len(ids) + 1], valid=valid,
-        num_actual_tokens=0 if context.dummy else int(metadata.num_actual_tokens),
-        request_starts=context.starts, token_count=count)
+    try:
+        observation = context.observation
+        if observation is not None:
+            for request_id in ids:
+                if request_id not in state.requests:
+                    initial = observation.new_starts.get(request_id)
+                    if initial is not None and initial > 0:
+                        raise ServingStateError("Official nonzero new request requires a real prefix/PD BF16 import before binding")
+                    if request_id in observation.cached_ids or request_id in observation.resumed_ids:
+                        raise ServingStateError("Cached/resumed request lost its persistent BF16 lease; restore history before binding")
+        state.bind_step(ids, positions=positions,
+            query_start_loc=boundaries[:len(ids) + 1], valid=valid,
+            num_actual_tokens=0 if context.dummy else int(metadata.num_actual_tokens),
+            request_starts=context.starts, token_count=count)
+    except ServingStateError as error:
+        raise _binding_failure(error, context) from error
     state.attach_metadata(metadata)
     return metadata
 
@@ -108,7 +160,8 @@ def install_runner_hooks(runner_class=None, builder_class=None):
             dummy = _DUMMY.get() or bool(kwargs.get("for_cudagraph_capture", False)) or not real_ids
             starts = {request_id: int(runner.input_batch.num_computed_tokens_cpu[row])
                       for row, request_id in enumerate(real_ids)}
-            context = RunnerStep(state, real_ids, starts, dummy)
+            context = RunnerStep(state, real_ids, starts, dummy,
+                getattr(runner, "_recent128_scheduler_observation", None), config.diagnostics_path)
             key = state_key(runner.vllm_config, config, runner.device)
             _LAST[key] = context
             token = _ACTIVE.set(context)
@@ -129,6 +182,11 @@ def install_runner_hooks(runner_class=None, builder_class=None):
                         getattr(scheduler_output, "kv_connector_metadata", None))
                 for request_id in getattr(scheduler_output, "finished_req_ids", ()):
                     state.release_request(request_id)
+                # Birth is an official scheduler event, not a later mutable
+                # input-batch length. Cached chunks keep the existing lease.
+                # Nonzero births still require real prefix/PD BF16 delivery.
+                runner._recent128_scheduler_observation = observe_scheduler_step(
+                    state, scheduler_output, runner=runner)
             return execute(runner, scheduler_output, *args, **kwargs)
 
         runner_class._build_attention_metadata = build
@@ -175,7 +233,8 @@ def install_runner_hooks(runner_class=None, builder_class=None):
             lane = context.state.routing_lane((id(builder), draft_index))
             if not hasattr(lane, "slot_valid"):
                 lane.slot_valid = context.state.slot_valid.new_empty((lane.max_tokens,))
-            return bind_metadata(metadata, RunnerStep(lane, context.request_ids, context.starts, context.dummy))
+            return bind_metadata(metadata, RunnerStep(lane, context.request_ids, context.starts,
+                context.dummy, context.observation, context.diagnostics_path))
 
         builder_class._build = metadata_build
         builder_class._recent128_serving_builder = True
