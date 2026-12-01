@@ -1,0 +1,35 @@
+{
+  "date": "2026-12-01 11:35",
+  "status": "FAIR_PAIR_AB_COMPLETED",
+  "setup": "Matched pair verified byte-identical except sfa_recent128.window (128 vs 0). Both: chunk=1024, seqs=32P/8D, gpu_mem 0.9P/0.95D, MTP spec 1P/3D, APC on + prefix_cache_slots=16, Store-free, same aiperf (concurrency 1, 50 requests, ISL 13513, OSL 720, ignore_eos).",
+
+  "results": {
+    "TTFT_ms": {"on": 3932.77, "off": 2855.83, "degradation_pct": 37.7},
+    "TPOT_itl_ms": {"on": 23.52, "off": 14.55, "degradation_pct": 61.7},
+    "request_latency_ms": {"on": 20803, "off": 13302, "degradation_pct": 56.4},
+    "output_throughput_tps": {"on": 34.53, "off": 54.05, "degradation_pct": -36.1},
+    "prefill_throughput_tps_per_user": {"on": 3436, "off": 4739, "degradation_pct": -27.5},
+    "e2e_output_token_throughput": {"on": 34.91, "off": 54.36}
+  },
+
+  "analysis": {
+    "TPOT_degradation_61pct": {
+      "per_token_overhead": "~9ms per token (14.55 -> 23.52)",
+      "per_layer_per_token": "~112us per layer per token (9ms / 80 layers)",
+      "hypothesis": "This magnitude supports the reader-per-layer-eager-fallback hypothesis. If the reader were graph-captured, per-layer overhead should be far smaller. Also decode-time ring writes per layer.",
+      "verification_needed": "Confirm reader graph capture vs eager on D (FULL_DECODE_ONLY). Collect decode metadata via collect_decode_state."
+    },
+    "TTFT_degradation_37pct": {
+      "per_request_overhead": "~1077ms per request prefill",
+      "candidates": "ring writes (80 layers x 14 chunks = 1120 writes/request), DSACP TP8 cross-rank BF16 gather per layer per chunk (enable_dsa_cp=true, TP=8 -> HCCL per layer), APC paired snapshots, PD tail pin",
+      "verification_needed": "Which dominates: DSACP gather (HCCL per layer per chunk) vs ring writes vs APC snapshots?"
+    }
+  },
+
+  "artifacts": {
+    "on": "/tmp/aiperf_2026-12-01_10-27-27/ (benchmark container, 209)",
+    "off": "/tmp/aiperf_2026-12-01_11-23-55/ (benchmark container, 209)"
+  },
+
+  "request": "Optimization analysis needed. Priority: (1) reader graph capture status on D — if eager per layer, fix graph integration (does the one-launch Triton capture/restore help?); (2) DSACP TP8 per-layer BF16 gather cost on P — quantify vs ring writes; (3) target: reduce TPOT overhead toward OFF baseline. The 61.7% TPOT degradation is the biggest gap."
+}
