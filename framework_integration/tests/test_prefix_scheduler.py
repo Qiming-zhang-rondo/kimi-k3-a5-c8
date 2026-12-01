@@ -35,6 +35,12 @@ class Manager:
         self.coordinator=SimpleNamespace(single_type_managers=(SimpleNamespace(block_size=128),))
         self.empty_kv_cache_blocks=SimpleNamespace(blocks=((),))
         self.truncations=[]
+    def get_computed_blocks(self, request):
+        end=request.native_h
+        return SimpleNamespace(blocks=(list(range(end//128)),)),end,0
+    def get_computed_blocks_for_connector(self, request):
+        blocks,end,shared=self.get_computed_blocks(request)
+        return blocks,end,shared,False
     def truncate_computed_blocks(self, blocks, end):
         self.truncations.append(end)
         return SimpleNamespace(blocks=(blocks.blocks[0][:end//128],))

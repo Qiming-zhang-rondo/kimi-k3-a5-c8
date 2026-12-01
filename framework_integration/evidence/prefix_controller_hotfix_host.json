@@ -1,0 +1,31 @@
+{
+  "version": "prefix-controller-actual-scheduler-hotfix-v1",
+  "date": "2026-12-01",
+  "parent": "c6457e24b05714695cd44f5a5f985898b33e1b57",
+  "status": "HOST_REGRESSION_PASS_A5_PENDING",
+  "host_tests": 74,
+  "failures": 0,
+  "baseline_runtime_modules_restored": [
+    "contract",
+    "serving_state",
+    "serving_runtime",
+    "prefix_worker",
+    "serving_reader"
+  ],
+  "new_kernel_or_performance_runtime_in_hotfix": false,
+  "npu_runs": 0,
+  "service_actions": false,
+  "fixes": [
+    "bootstrap before config factory and selected scheduler construction",
+    "actual Scheduler/Recompute/Async class method identity",
+    "outer-constructor completion and single nested schedule emission",
+    "native manager3/4tuple joint-prefix gating",
+    "one-time actual controller/child startup proof"
+  ],
+  "not_claimed": [
+    "P/D deployment pass",
+    "APC device correctness",
+    "Graph replay of latest service",
+    "performance improvement"
+  ]
+}

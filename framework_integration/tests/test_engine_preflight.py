@@ -92,7 +92,7 @@ class EnginePreflightTest(unittest.TestCase):
             self.assertIs(invalid.additional_config,additional)
             valid=engine(True);original_additional=valid.additional_config
             with patch("sfa_recent128.pd_mooncake.install") as install_pd, \
-                 patch("sfa_recent128.prefix_scheduler.install") as install_scheduler, \
+                 patch("sfa_recent128.prefix_scheduler.install_scheduler_bootstrap") as install_scheduler, \
                  patch("sfa_recent128.prefix_transport.install_prefix_hooks") as install_prefix:
                 self.assertEqual(module.init_ascend_config(valid),"vendor-result")
             install_pd.assert_called_once_with()

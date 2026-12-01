@@ -195,12 +195,17 @@ class NamespaceTests(unittest.TestCase):
              patch.object(pd_mooncake,"install",side_effect=lambda:calls.append("pd")), \
              patch.object(prefix_namespace,"install_store_namespace_hooks",side_effect=lambda:calls.append("namespace")), \
              patch.object(prefix_store,"install_store_hooks",side_effect=lambda:calls.append("store-gate")), \
-             patch.object(prefix_scheduler,"install",side_effect=lambda:calls.append("controller")), \
+             patch.object(prefix_scheduler,"install_scheduler_bootstrap",side_effect=lambda:
+                 calls.append("scheduler-bootstrap") or {"status":"TEST_INSTALLED"}), \
              patch.object(prefix_transport,"install_prefix_hooks",side_effect=lambda:calls.append("transport")):
             bridge.install()
             self.assertIs(vendor.init_ascend_config(config),result)
         self.assertIs(config.additional_config,additional)
-        self.assertEqual(calls,["vendor","pd","namespace","store-gate","controller","transport"])
+        # The first bootstrap deliberately precedes any VllmConfig/vendor
+        # factory call. Namespace/gating remain ordered before the config-time
+        # refresh and transport installation; no controller is fabricated here.
+        self.assertEqual(calls,["scheduler-bootstrap","vendor","pd","namespace","store-gate",
+                                "scheduler-bootstrap","transport"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,22 @@
+# 紧急：修P侧prefix controller绑定，性能候选另行验证
+
+c6457e2报错：P处理`PrefixWorkerMetadata`时`connector_scheduler._recent128_prefix_controller`缺失。P需要发布BF16快照READY并处理恢复回执；不是D专用，也不依赖Store存在。注意每步可生成空metadata envelope，这个异常本身不证明已经有有效Capture回执。不能通过忽略None、丢回执、关闭APC/Store来冒充修复。
+
+已核对的真实调用点：VA c09的MooncakeConnectorScheduler构造中会调用init_ascend_config，此时外层Scheduler.__init__可能已经在执行；晚装constructor wrapper不会回溯当前实例。MXLLM PR199/342680fb又会替换普通Scheduler和RecomputeScheduler的schedule，并存在直接manager.get_computed_blocks的分支。修复必须跟随实际选中的scheduler类安装，在完整构造结束后绑定controller，兼容类继承和后续方法替换，不能只看继承的class marker。
+
+本轮为Python调度接线热修。不要安装/选择尚未设备验证的batched_kv_split4或新的算子库，不要重编CANN/vendor。保留当前ON配置的APC、slots16、Graph/MTP、Store-free、PD/QLI和调度参数；保留完整可回退版本。
+
+内网agent先把新runtime按现有managed installer/check/备份流程更新到独立候选，核对实际P/D import路径和manifest。同一版本准备好后由用户手动启动P/D，agent不自动启停服务。
+
+启动时只收一次以下小证据：实际Scheduler/legacy child完整类名、controller挂在同一个child上、constructor/schedule/lookup hook状态。未知custom类/合同必须在初始化时明确失败，不能等首个请求的回执回来后才发现hook没挂。
+
+用户启动后先跑最小功能矩阵，成功前不跑50请求性能：
+
+1. P首个冷请求：正常完成，原生KV output转发和空prefix envelope均不报None。
+2. 同prompt重复至少两次，给异步READY回执机会；所有rank都有真实capture_ready，随后restore_complete增长。不能用全部joint miss的HTTP成功当APC通过。
+3. 公共前缀不同后缀、至少两chunk的同请求续算、并发1→2/4/8（在D当前max_num_seqs8范围内）：不丢lease、不复用旧epoch、不误配BF16。
+4. D正常PD首读前BF16已就绪；实际零external prefix-satisfied分支若未触发，写未触发，不宣称设备覆盖。
+
+提交小型结果：实际加载commit/manifest、一次性controller绑定证据、首请求状态、rank级prefix READY/RESTORE/失败计数和最小traceback；不上传私有patch_scheduler整文件或大dump。
+
+另外保留性能报告，但不要混淆运行身份：c4b399的ON产物时间是10:27；b386在11:12才记录补slots16/APC后重启；c645在12:05记录新ON首请求失败。由agent从实际进程/日志核对这些运行各自配置和payload。旧ON性能数据不能证明新APC路径已跑通，也不能用来给新prefix开销做归因。已有性能劣化仍需后续同运行身份A/B处理。

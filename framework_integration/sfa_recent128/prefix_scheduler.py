@@ -5,9 +5,11 @@ controller clips a hit before native allocation, reserves its BF16 generation,
 and sends real worker operations on the existing legacy child metadata.
 """
 from functools import wraps
+from contextvars import ContextVar
 import hashlib
 import importlib
 import json
+import logging
 import math
 
 from .contract import parse_recent128_config
@@ -16,6 +18,11 @@ from .prefix_catalog import Catalog, PrefixCatalogError, PrefixKey, Receipt
 from .prefix_context import controller_scope
 
 _MARKER = "_recent128_prefix_scheduler"
+_METHOD_MARKER = "_recent128_prefix_scheduler_method"
+_FACTORY_MARKER = "_recent128_prefix_scheduler_factory"
+_INITIALIZING = ContextVar("recent128_prefix_initializing", default=())
+_SCHEDULING = ContextVar("recent128_prefix_scheduling", default=None)
+_RAW_LOOKUP = ContextVar("recent128_prefix_raw_lookup", default=None)
 
 
 def _require(value, message):
@@ -117,6 +124,7 @@ class PrefixController:
         self._restore_plans = {}
         self._dispatched = set()
         self.last_failures = ()
+        self.startup_proof = None
         leaves = list(iter_legacy_connectors(scheduler.connector))
         _require(len(leaves) == 1, "Exactly one actual legacy Mooncake child is required for worker acknowledgements")
         self.legacy = leaves[0][0]
@@ -124,12 +132,66 @@ class PrefixController:
         _require(child_scheduler is not None, "Actual legacy scheduler child is unavailable")
         child_scheduler._recent128_prefix_controller = self
         self._bind_native_invalidation()
+        self._bind_manager_lookups()
         # Store remains enabled; reject only an unknown state/offload contract.
         from .prefix_store import STORE_MODULE, validate_store_scheduler
         for leaf, _ in iter_connector_leaves(scheduler.connector):
             child = getattr(leaf, "connector_scheduler", None)
             if child is not None and any(cls.__module__ == STORE_MODULE for cls in type(child).__mro__):
                 validate_store_scheduler(child)
+
+    def _bind_manager_lookups(self):
+        """Cover actual custom schedules that call the native manager directly.
+
+        Wrap this engine's manager only. A native four-field lookup can call
+        its three-field sibling internally; the ContextVar clips exactly once.
+        The scheduler helper uses the same guard to avoid a second clipping.
+        """
+        manager = self.manager
+        owner = getattr(manager, "_recent128_prefix_lookup_controller", None)
+        _require(owner is None or owner is self, "Native manager belongs to a different prefix controller")
+        if owner is self:
+            return
+        for name, fields in (("get_computed_blocks", 3), ("get_computed_blocks_for_connector", 4)):
+            original = getattr(manager, name, None)
+            _require(callable(original), "Native manager prefix lookup is unavailable: " + name)
+            def wrap(original, fields):
+                @wraps(original)
+                def lookup(request, *args, **kwargs):
+                    if _RAW_LOOKUP.get() is self:
+                        return original(request, *args, **kwargs)
+                    token = _RAW_LOOKUP.set(self)
+                    try:
+                        result = original(request, *args, **kwargs)
+                    finally:
+                        _RAW_LOOKUP.reset(token)
+                    return _clip_lookup(self, request, result, fields)
+                lookup._recent128_prefix_lookup_controller = self
+                return lookup
+            setattr(manager, name, wrap(original, fields))
+        manager._recent128_prefix_lookup_controller = self
+
+    def record_startup_proof(self):
+        if self.startup_proof is not None:
+            return self.startup_proof
+        scheduler = self.scheduler
+        child = self.legacy.connector_scheduler
+        cls = type(scheduler)
+        proof = dict(actual_scheduler=cls.__module__ + "." + cls.__qualname__,
+            legacy_scheduler=type(child).__module__ + "." + type(child).__qualname__,
+            controller_attached=getattr(scheduler, "_recent128_prefix_controller", None) is self,
+            legacy_controller_attached=getattr(child, "_recent128_prefix_controller", None) is self,
+            manager_lookup_hooks={name:getattr(getattr(self.manager, name, None),
+                "_recent128_prefix_lookup_controller", None) is self for name in
+                ("get_computed_blocks", "get_computed_blocks_for_connector")},
+            schedule_hook=_method_owned(getattr(cls, "schedule", None)))
+        _require(proof["controller_attached"] and proof["legacy_controller_attached"]
+                 and all(proof["manager_lookup_hooks"].values()) and proof["schedule_hook"],
+                 "Actual scheduler bootstrap proof is incomplete")
+        self.startup_proof = scheduler._recent128_prefix_startup_proof = proof
+        logging.getLogger(__name__).info("RECENT128_PREFIX_CONTROLLER_READY %s",
+            json.dumps(proof, sort_keys=True, separators=(",", ":")))
+        return proof
 
     def _bind_native_invalidation(self):
         pool = self.manager.block_pool
@@ -376,44 +438,119 @@ def _controller(scheduler):
     controller = getattr(scheduler, "_recent128_prefix_controller", None)
     if controller is None:
         controller = scheduler._recent128_prefix_controller = PrefixController(scheduler)
+        controller.record_startup_proof()
     return controller
+
+
+def _clip_lookup(controller, request, result, fields):
+    _require(type(result) is tuple and len(result) == fields,
+             "Native prefix lookup must return " + str(fields) + " fields")
+    clipped = controller.choose_local(request, *result, False) if fields == 3 else controller.choose_local(request, *result)
+    return clipped[:3] if fields == 3 else clipped
+
+
+def _method_owned(method):
+    # functools.wraps in a later vendor patch can copy marker attributes. Its
+    # marker still points at the old function, so that new override is wrapped.
+    return getattr(method, _METHOD_MARKER, None) is method
+
+
+def _mark(method):
+    setattr(method, _METHOD_MARKER, method)
+    return method
 
 
 def install(scheduler_class=None):
     scheduler_class = scheduler_class or importlib.import_module("vllm.v1.core.sched.scheduler").Scheduler
-    if getattr(scheduler_class, _MARKER, False):
-        return dict(status="ALREADY_INSTALLED", scheduler=scheduler_class.__name__)
     original_init = scheduler_class.__init__
     original_lookup = getattr(scheduler_class, "_get_local_prefix_cache_hit", None)
     original_schedule = getattr(scheduler_class, "schedule", None)
-    _require(callable(original_lookup) and callable(original_schedule), "Reviewed V1 scheduler interfaces are unavailable")
+    _require(callable(original_init) and callable(original_schedule), "Actual scheduler constructor/schedule interfaces are unavailable")
+    changed = []
 
-    @wraps(original_init)
-    def init(scheduler, *args, **kwargs):
-        original_init(scheduler, *args, **kwargs)
-        _controller(scheduler)
+    if not _method_owned(original_init):
+        @wraps(original_init)
+        def init(scheduler, *args, **kwargs):
+            stack = _INITIALIZING.get()
+            token = _INITIALIZING.set(stack + (id(scheduler),))
+            try:
+                original_init(scheduler, *args, **kwargs)
+            finally:
+                _INITIALIZING.reset(token)
+            if id(scheduler) not in stack:
+                _controller(scheduler)
+        scheduler_class.__init__ = _mark(init)
+        changed.append("__init__")
 
-    @wraps(original_lookup)
-    def lookup(scheduler, request):
-        result = original_lookup(scheduler, request)
-        controller = _controller(scheduler)
-        if controller is None:
-            return result
-        _require(type(result) is tuple and len(result) == 4, "Native V1 local lookup must return four fields")
-        return controller.choose_local(request, *result)
+    if callable(original_lookup) and not _method_owned(original_lookup):
+        @wraps(original_lookup)
+        def lookup(scheduler, request):
+            controller = _controller(scheduler)
+            if controller is None or _RAW_LOOKUP.get() is controller:
+                return original_lookup(scheduler, request)
+            token = _RAW_LOOKUP.set(controller)
+            try:
+                result = original_lookup(scheduler, request)
+            finally:
+                _RAW_LOOKUP.reset(token)
+            return _clip_lookup(controller, request, result, 4)
+        scheduler_class._get_local_prefix_cache_hit = _mark(lookup)
+        changed.append("_get_local_prefix_cache_hit")
 
-    @wraps(original_schedule)
-    def schedule(scheduler, *args, **kwargs):
-        controller = _controller(scheduler)
-        if controller is None:
-            return original_schedule(scheduler, *args, **kwargs)
-        with controller_scope(controller):
-            output = original_schedule(scheduler, *args, **kwargs)
-            controller.after_schedule(output)
-            return output
+    if not _method_owned(original_schedule):
+        @wraps(original_schedule)
+        def schedule(scheduler, *args, **kwargs):
+            controller = _controller(scheduler)
+            if controller is None or _SCHEDULING.get() is controller:
+                return original_schedule(scheduler, *args, **kwargs)
+            token = _SCHEDULING.set(controller)
+            try:
+                with controller_scope(controller):
+                    output = original_schedule(scheduler, *args, **kwargs)
+                    controller.after_schedule(output)
+                    return output
+            finally:
+                _SCHEDULING.reset(token)
+        scheduler_class.schedule = _mark(schedule)
+        changed.append("schedule")
 
-    scheduler_class.__init__ = init
-    scheduler_class._get_local_prefix_cache_hit = lookup
-    scheduler_class.schedule = schedule
+    # This is informational only: subclasses may inherit it while defining
+    # their own schedule, and later native patches may replace one method.
     setattr(scheduler_class, _MARKER, True)
-    return dict(status="INSTALLED", scheduler=scheduler_class.__name__)
+    return dict(status="INSTALLED" if changed else "ALREADY_INSTALLED",
+                scheduler=scheduler_class.__name__, methods=changed)
+
+
+def install_scheduler_bootstrap(config_class=None, scheduler_class=None):
+    """Install before any engine config/factory constructs its scheduler.
+
+    The factory resolves the actual native/custom/async class, after MXLLM has
+    made its selection. Each returned class is checked/repaired by method
+    identity, and its instances remain gated by their own VllmConfig.
+    """
+    if config_class is None:
+        try:
+            module = importlib.import_module("vllm.config.scheduler")
+        except ModuleNotFoundError as error:
+            if error.name in ("vllm", "vllm.config", "vllm.config.scheduler"):
+                return dict(status="DEFERRED_FRAMEWORK_NOT_INSTALLED")
+            raise
+        config_class = getattr(module, "SchedulerConfig", None)
+    _require(isinstance(config_class, type), "Actual SchedulerConfig class is unavailable")
+    original = getattr(config_class, "get_scheduler_cls", None)
+    _require(callable(original), "Actual scheduler factory is unavailable")
+    factory_changed = getattr(original, _FACTORY_MARKER, None) is not original
+    if factory_changed:
+        @wraps(original)
+        def get_scheduler_cls(config, *args, **kwargs):
+            selected = original(config, *args, **kwargs)
+            _require(isinstance(selected, type), "Native scheduler factory did not return a class")
+            install(selected)
+            return selected
+        setattr(get_scheduler_cls, _FACTORY_MARKER, get_scheduler_cls)
+        config_class.get_scheduler_cls = get_scheduler_cls
+    if scheduler_class is None:
+        scheduler_class = importlib.import_module("vllm.v1.core.sched.scheduler").Scheduler
+    native = install(scheduler_class)
+    return dict(status="INSTALLED" if factory_changed or native["status"] == "INSTALLED" else "ALREADY_INSTALLED",
+                factory=config_class.__name__, native=native)

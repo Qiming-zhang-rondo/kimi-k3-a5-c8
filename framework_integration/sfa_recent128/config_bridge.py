@@ -47,9 +47,15 @@ def install():
     original = vars(module).get("init_ascend_config")
     if not callable(original):
         raise RuntimeError("vllm_ascend.ascend_config.init_ascend_config is unavailable")
+    # EngineCore may resolve/construct its scheduler before this factory is
+    # called for an ON config. Install the lazy per-instance gates now, while
+    # platform patches load, including the actual custom-class factory.
+    from .prefix_scheduler import install_scheduler_bootstrap
+    scheduler_bootstrap = install_scheduler_bootstrap()
     if getattr(original, _MARKER, False):
         count = _rebind_loaded_aliases(getattr(original, _ORIGINAL), original)
-        return dict(status="ALREADY_INSTALLED", config_key=CONFIG_KEY, aliases_rebound=count)
+        return dict(status="ALREADY_INSTALLED", config_key=CONFIG_KEY, aliases_rebound=count,
+                    scheduler_bootstrap=scheduler_bootstrap)
 
     @wraps(original)
     def init_ascend_config(vllm_config, *args, **kwargs):
@@ -72,7 +78,7 @@ def install():
                 install_pd()
                 from .contract import parse_recent128_config
                 if parse_recent128_config(additional).prefix_cache_slots:
-                    from .prefix_scheduler import install as install_prefix_scheduler
+                    from .prefix_scheduler import install_scheduler_bootstrap
                     from .prefix_store import install_store_hooks
                     from .prefix_transport import install_prefix_hooks
                     from .preflight import prefix_connector_sources
@@ -80,7 +86,7 @@ def install():
                         from .prefix_namespace import install_store_namespace_hooks
                         install_store_namespace_hooks()
                         install_store_hooks()
-                    install_prefix_scheduler()
+                    install_scheduler_bootstrap()
                     install_prefix_hooks()
         return result
 
@@ -88,4 +94,5 @@ def install():
     setattr(init_ascend_config, _ORIGINAL, original)
     module.init_ascend_config = init_ascend_config
     count = _rebind_loaded_aliases(original, init_ascend_config)
-    return dict(status="INSTALLED", config_key=CONFIG_KEY, aliases_rebound=count)
+    return dict(status="INSTALLED", config_key=CONFIG_KEY, aliases_rebound=count,
+                scheduler_bootstrap=scheduler_bootstrap)
