@@ -1,0 +1,26 @@
+{
+  "date": "2026-12-01 11:12",
+  "status": "PREFIX_CACHE_SLOTS_VALIDATION_CONFIRMED_WORKING",
+  "summary": "The prefix_cache_slots validation from 5d90368 is working as designed. User confirmed: error fired on ON (hot128, window=128) with APC enabled and no prefix_cache_slots; after adding prefix_cache_slots=16, restart succeeded.",
+
+  "what_happened": {
+    "error": "pydantic VllmConfig ValidationError: APC/AscendStore reuse requires sfa_recent128.prefix_cache_slots>0 and paired BF16 restoration before loading weights",
+    "fired_on": "ON (window=128) D node with APC enabled (we just re-enabled APC for the A/B comparison) and prefix_cache_slots not set (default 0)",
+    "fix": "Added prefix_cache_slots=16 to all four run scripts (P/D x ON/OFF)",
+    "result": "Restart succeeded after adding the field"
+  },
+
+  "validation_logic_confirmed": {
+    "check_condition": "preflight.py: if config.enabled and execution == serving (enabled = window==128)",
+    "ON (window=128)": "Check fires: APC on without prefix_cache_slots is rejected — correct fail-fast design (APC reuse needs paired BF16 for hot window restoration)",
+    "OFF (window=0)": "Check skipped: enabled=False — OFF baseline does NOT require prefix_cache_slots (as designed)",
+    "note": "prefix_cache_slots=16 was also added to OFF scripts (harmless: window=0 skips all prefix cache machinery), keeping the ON/OFF pair maximally identical except window"
+  },
+
+  "current_state": {
+    "configs": "All four scripts: APC enabled + prefix_cache_slots=16. Only difference ON vs OFF: window 128 vs 0",
+    "paired_c4_tool": "P OFF (STAGED_ONLY, window=0, budget=1024, seqs=32) and D OFF (window=0, budget=32 preserved, seqs=8) generated via prepare_matched_c4_config.py",
+    "launch_commands": "OFF: launch_p.sh/launch_d.sh; ON: launch_hot_p.sh/launch_hot_d.sh",
+    "next": "Running aiperf A/B (same command both sides) for TPOT comparison — first real test of the paired BF16 prefix cache on ON+APC"
+  }
+}
