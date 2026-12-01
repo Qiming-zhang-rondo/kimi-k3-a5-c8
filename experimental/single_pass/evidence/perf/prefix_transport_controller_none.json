@@ -1,0 +1,15 @@
+{
+  "date": "2026-12-01 12:05",
+  "status": "FATAL_PREFIX_TRANSPORT_CONTROLLER_NONE_ON_P",
+  "error": "RuntimeError: RECENT128_PREFIX_TRANSPORT: prefix receipts have no scheduler controller",
+  "location": "prefix_transport.py:223 update_connector_output, via scheduler._update_from_kv_xfer_finished -> multi_connector.update_connector_output",
+  "node": "P node (producer), first probe request after startup",
+
+  "trigger": "First real request with prefix_cache_slots=16 enabled on ON (window=128). The PD probe request (chatcmpl-probe-infer-req-recover-prefill) completed prefill; scheduler processed KV transfer output; prefix transport received receipts; scheduler controller is None -> fatal crash (engine died).",
+
+  "call_chain": "core.step_with_batch_queue -> scheduler.update_from_output -> patch_scheduler:1380 _update_from_kv_xfer_finished -> multi_connector:477 update_connector_output -> prefix_transport:223 _require(controller is not None)",
+
+  "config": "P: window=128, prefix_cache_slots=16, APC enabled, Store-free (MooncakeConnectorV1 only), execution=serving. The prefix_scheduler install path (config_bridge: is_serving_config + prefix_cache_slots) should have installed the controller — but update_connector_output found controller None.",
+
+  "questions": "1. Where should the scheduler-side prefix controller be attached, and why is it None on P at update_connector_output time? 2. Is the P (producer) side supposed to receive prefix receipts at all (or is this a D-side-only path that P hit incorrectly)? 3. Was this path ever tested with Store-free config (our P has AscendStoreConnector removed)? The receipts might normally come from the Store path."
+}
