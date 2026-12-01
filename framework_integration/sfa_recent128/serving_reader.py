@@ -265,30 +265,45 @@ class ServingReader:
         launch_banks = launch_value("banks", request_banks[:b], torch.int32)
         launch_epochs = launch_value("epochs", request_epochs[:b], torch.int64)
         valid_view = valid.view(t,1,1)
-        # Original selected IDs remain untouched. Only inactive/padding rows in
-        # the private launch copy become -1, preserving valid-prefix semantics.
-        torch.where(valid_view, topk, scratch["index_pad"], out=scratch["indices"])
+        splits = serving_split_count(t, int(cold.shape[0]) * 128) if self.config.single_pass_kernel == "batched_kv_split4" else 1
+        # The explicit S>1 entry owns padding: InitServingBatch writes zero
+        # partials for invalid/unmapped rows, and reduction overwrites every
+        # final row. Do not launch redundant input/output masks on that path.
+        # Native fallback keeps its original masks. A strided TopK still uses
+        # the private contiguous copy required by the bridge ABI.
+        split_owns_padding = self.config.single_pass_kernel == "batched_kv_split4" and splits > 1
+        direct_indices = split_owns_padding and topk.is_contiguous()
+        if direct_indices:
+            launch_indices = topk
+        else:
+            torch.where(valid_view, topk, scratch["index_pad"], out=scratch["indices"])
+            launch_indices = scratch["indices"]
+        direct_output = split_owns_padding and heads == 64
+        final_output = scratch["output"]
         for group, plan in enumerate(scratch["plans"]):
             start = group*64
             width = min(64, heads-start)
             merged = scratch["query"][group]
             merged[:,:width,:512].copy_(query[:,start:start+width])
             merged[:,:width,512:].copy_(q_rope[:,start:start+width])
-            result = plan.run(merged,cold,scratch["indices"],launch_table,launch_qcum,launch_kvlen,
+            result = plan.run(merged,cold,launch_indices,launch_table,launch_qcum,launch_kvlen,
                 ring_binding.recent_latent,ring_binding.recent_rope,ring_binding.recent_position_tags,
                 ring_binding.token_positions,launch_banks,launch_epochs,ring_binding.recent_epoch_tags,
                 valid)
-            torch.where(valid_view, result[:,:width], scratch["output_zero"],
-                        out=scratch["output"][:,start:start+width])
+            if direct_output:
+                final_output = result
+            else:
+                torch.where(valid_view, result[:,:width], scratch["output_zero"],
+                            out=scratch["output"][:,start:start+width])
         self.last_faults = tuple(plan.faults() for plan in scratch["plans"])
-        splits = serving_split_count(t, int(cold.shape[0]) * 128) if self.config.single_pass_kernel == "batched_kv_split4" else 1
         self.last_call_metadata = dict(kernel=self.config.single_pass_kernel, tokens=t, requests=b,
             split_count=splits, aic_count=min(16,t*splits),
             selected_path="kv_split" if splits>1 else "batched_v4",
             kernel_entry="qsfa_recent128_batched_kv_split_attention" if splits>1 else "qsfa_recent128_batched_serving",
+            direct_topk=direct_indices, direct_output=direct_output,
             head_groups=len(scratch["plans"]), sticky_faults=True, original_topk_unchanged=True,
             cpu_device_value_reads=0, new_plans_created=0, validation="A5_PENDING")
-        return scratch["output"]
+        return final_output
 
     @_inference_context
     def reset_faults(self):

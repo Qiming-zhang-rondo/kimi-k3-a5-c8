@@ -30,6 +30,15 @@
 #ifndef QSFA_RECENT_KV_SPLIT
 #define QSFA_RECENT_KV_SPLIT 0
 #endif
+#ifndef QSFA_BATCHED_PREFETCH_TAGS
+#define QSFA_BATCHED_PREFETCH_TAGS 0
+#endif
+#if QSFA_BATCHED_PREFETCH_TAGS
+#if !QSFA_RECENT_BATCHED || !QSFA_RECENT_KV_SPLIT
+#error "Tag-prefetch candidate is restricted to the separate batched KV-split entry"
+#endif
+#include "../batched_tag_prefetch_layout.h"
+#endif
 #include "../load_tile_config.h"
 
 // Experimental single-pass Recent128 candidate, derived from the matched C4 source
@@ -149,6 +158,11 @@ public:
         recentServingPools = pools;
         recentServingQueries = queries;
         tPipe->InitBuffer(recentServingMeta, 64);
+#if QSFA_BATCHED_PREFETCH_TAGS
+        // Dedicated storage; never alias KV tiles or the scalar fault buffer.
+        tPipe->InitBuffer(recentServingTagCache,
+            2 * recent128_single_pass::kBatchedTagPrefetchWords * sizeof(int64_t));
+#endif
         recentMetaMte2S = tPipe->AllocEventID<HardEvent::MTE2_S>();
         recentMetaSMte2 = tPipe->AllocEventID<HardEvent::S_MTE2>();
         recentMetaSMte3 = tPipe->AllocEventID<HardEvent::S_MTE3>();
@@ -279,6 +293,40 @@ private:
     TEventID recentMetaMte2S, recentMetaSMte2, recentMetaSMte3, recentMetaMte3S;
     uint32_t recentServingPools = 0, recentServingQueries = 0;
     int64_t recentServingRow = -1, recentServingBank = -1, recentServingEpoch = -1;
+#if QSFA_BATCHED_PREFETCH_TAGS
+    TBuf<TPosition::VECCALC> recentServingTagCache;
+    recent128_single_pass::BatchedTagPrefetchLayout recentTagLayout;
+    bool recentTagsReady = false;
+    __aicore__ inline void PrefetchServingTags()
+    {
+        // This cache is refreshed within EVERY kernel invocation and query.
+        // Lazy initialization leaves all-cold pieces without tag DMA overhead.
+        if (recentTagsReady) return;
+        recentTagLayout = recent128_single_pass::MakeBatchedTagPrefetchLayout(
+            recentQueryPosition, recentRingCapacity);
+        if (!recentTagLayout.valid) return;
+        auto local = recentServingTagCache.template Get<int64_t>();
+        constexpr uint32_t stride = recent128_single_pass::kBatchedTagPrefetchWords;
+        const int64_t bankStart = recentServingBank * recentRingCapacity;
+        SetFlag<HardEvent::S_MTE2>(recentMetaSMte2);
+        WaitFlag<HardEvent::S_MTE2>(recentMetaSMte2);
+        DataCopyExtParams copy{};
+        copy.blockCount = 1;
+        copy.blockLen = recentTagLayout.firstWords * sizeof(int64_t);
+        DataCopyPadExtParams<int64_t> pad{};
+        pad.isPad = false;
+        DataCopyPad(local, recentTagsGm[bankStart + recentTagLayout.firstSlot], copy, pad);
+        DataCopyPad(local[stride], recentEpochTagsGm[bankStart + recentTagLayout.firstSlot], copy, pad);
+        if (recentTagLayout.secondWords != 0) {
+            copy.blockLen = recentTagLayout.secondWords * sizeof(int64_t);
+            DataCopyPad(local[recentTagLayout.firstWords], recentTagsGm[bankStart], copy, pad);
+            DataCopyPad(local[stride + recentTagLayout.firstWords], recentEpochTagsGm[bankStart], copy, pad);
+        }
+        SetFlag<HardEvent::MTE2_S>(recentMetaMte2S);
+        WaitFlag<HardEvent::MTE2_S>(recentMetaMte2S);
+        recentTagsReady = true;
+    }
+#endif
     template <typename M>
     __aicore__ inline M ReadServingScalar(GlobalTensor<M> &gm, uint64_t index)
     {
@@ -710,6 +758,9 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::PrepareRecentQuery(
     const int64_t globalRow = runInfo.attentionOutOffset / (constInfo.gSize * constInfo.dSizeV);
     if (recentServingRow != globalRow) {
         recentServingRow = globalRow;
+#if QSFA_BATCHED_PREFETCH_TAGS
+        recentTagsReady = false;
+#endif
         recentRouteActive = recentEnabled && globalRow >= 0 && globalRow < recentServingQueries &&
             constInfo.dSizeVInput == 400 && constInfo.dSizeNope == 512 &&
             constInfo.dSizeRope == 64 && constInfo.sparseBlockSize == 1;
@@ -750,8 +801,16 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::ResolveRecentHotSlot(int64_t token)
     }
 #if QSFA_RECENT_BATCHED
     const int64_t slot = recentServingBank * recentRingCapacity + token % recentRingCapacity;
+#if QSFA_BATCHED_PREFETCH_TAGS
+    PrefetchServingTags();
+    const uint32_t index = static_cast<uint32_t>(token - recentQueryFirst) + recentTagLayout.tokenOffset;
+    auto tags = recentServingTagCache.template Get<int64_t>();
+    const bool present = recentTagsReady && tags.GetValue(index) == token &&
+        tags.GetValue(recent128_single_pass::kBatchedTagPrefetchWords + index) == recentServingEpoch;
+#else
     const bool present = ReadServingScalar(recentTagsGm, slot) == token &&
         ReadServingScalar(recentEpochTagsGm, slot) == recentServingEpoch;
+#endif
     if (!present) MarkServingFault();
     return present ? slot : -1;
 #else

@@ -96,5 +96,37 @@ class BatchedSmokeDriverTests(unittest.TestCase):
         self.assertTrue((b["indices"]==-1).all())
         self.assertEqual(b["positions"].tolist(),[-1])
 
+    def test_invalid_topk_poison_is_copy_only_and_keeps_reference_semantics(self):
+        import numpy as np
+        driver = load_driver()
+        for phase in (0,1):
+            with self.subTest(phase=phase):
+                data,reference,_ = driver.make_data(2,2,phase,keys=2048,heads=8,topk_prefix=257)
+                original_ids, original_reference = data["indices"].copy(), reference.copy()
+                poisoned = driver.poison_invalid_topk(data,keys=2048)
+                invalid = ~data["valid"]
+                self.assertTrue(invalid.any())
+                self.assertIsNot(poisoned["indices"],data["indices"])
+                self.assertTrue(poisoned["indices"].flags.c_contiguous)
+                self.assertEqual(poisoned["indices"].shape,data["indices"].shape)
+                self.assertTrue((poisoned["indices"][invalid]>0).all())
+                self.assertTrue((poisoned["indices"][invalid]<2048).all())
+                np.testing.assert_array_equal(poisoned["indices"][~invalid],original_ids[~invalid])
+                np.testing.assert_array_equal(data["indices"],original_ids)
+                np.testing.assert_array_equal(reference,original_reference)
+                np.testing.assert_array_equal(reference[invalid],0)
+                for name in data:
+                    if name != "indices":
+                        self.assertIs(poisoned[name],data[name])
+
+    def test_all_invalid_graph_phase_receives_poison_without_changing_default(self):
+        driver = load_driver()
+        data,reference,_ = driver.make_data(1,1,1,keys=2048,heads=8)
+        poisoned = driver.poison_invalid_topk(data,keys=2048)
+        self.assertTrue((data["indices"]==-1).all())
+        self.assertTrue((poisoned["indices"]>0).all())
+        self.assertTrue((reference==0).all())
+        self.assertEqual(poisoned["valid"].tolist(),[False])
+
 
 if __name__=="__main__":unittest.main()

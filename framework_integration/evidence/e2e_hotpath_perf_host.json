@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "status": "HOST_VALIDATED_DEVICE_E2E_PENDING",
+  "base_commit": "2cc17237e4deffeffde1b218f6aaa2b00b258f0b",
+  "branch": "sfa-e2e-perf-2cc1723",
+  "rejected_baseline": {
+    "itl_on_ms": 22.3,
+    "itl_off_ms": 14.55,
+    "throughput_on": 36.6,
+    "throughput_off": 54.05,
+    "acceptance": "FAILED_PERFORMANCE_TARGET",
+    "limitations": [
+      "profiler overlapped benchmark",
+      "old ON used different APC state",
+      "live T/H/S/AIC not collected",
+      "matched current OFF trace unavailable",
+      "MTP verify/accepted/output deltas unavailable"
+    ]
+  },
+  "candidate_changes": [
+    "prefix idle path skips layer/READY-event scans when no pending operation",
+    "last same-stream noncapture exact bank/epoch upload reuse with conservative invalidation",
+    "S>1 direct contiguous TopK and H64 direct reducer output; fallback masks preserved",
+    "optional default-OFF query-local bulk position/epoch prefetch; old paths unchanged"
+  ],
+  "host_validation": {
+    "command": "/opt/anaconda3/bin/python -m unittest discover -s framework_integration/tests -q",
+    "tests_run": 453,
+    "skipped": 1,
+    "result": "OK",
+    "isolation": "exact main host baseline plus only candidate whitelist"
+  },
+  "device_validation": {
+    "compiled": false,
+    "ub_validated": false,
+    "math_validated": false,
+    "graph_validated": false,
+    "performance_measured": false,
+    "service_deployed": false
+  },
+  "performance_promise": null
+}

@@ -12,6 +12,7 @@ rejected speculative rows intentionally remain tagged future rows.
 """
 from dataclasses import dataclass, field
 import heapq
+import sys
 from collections.abc import Mapping
 
 from .prolog_provider import RingBinding
@@ -116,6 +117,11 @@ class ServingState:
         # avoid allocating a new transfer tensor for every step/layer.
         self._banks_host = t.full((p,), -1, dtype=t.int32, device="cpu")
         self._epochs_host = t.full((p,), -1, dtype=t.int64, device="cpu")
+        # Per-lane last upload only. Never share a signature between target,
+        # draft, or independently scheduled routing lanes.
+        self._request_table_signature = None
+        self._request_table_stream = None
+        self._request_table_capture_seen = False
         self.token_ring_slots = t.full((n,), -1, dtype=t.int32, device=device)
         self.token_positions = t.full((n,), -1, dtype=t.int64, device=device)
         self.token_request_epochs = t.full((n,), -1, dtype=t.int64, device=device)
@@ -238,6 +244,63 @@ class ServingState:
         heapq.heappush(self._free, lease.bank)
         return True
 
+    def _table_upload_stream(self):
+        """Return a proven non-capturing current stream, or retain old uploads.
+
+        If bind ever runs in capture (or capture state is unknown), permanently
+        keep this lane's original copies. A later graph replay could otherwise
+        write the tables without Python updating its signature. No event/host
+        synchronization is needed: a hit is allowed only on the LAST upload's
+        same stream. A stream change always submits both original copies again.
+        """
+        if self._request_table_capture_seen:
+            return None
+        npu = getattr(self.torch,"npu",None)
+        capturing = getattr(npu,"is_current_stream_capturing",None)
+        current = getattr(npu,"current_stream",None)
+        module = sys.modules.get("vllm_ascend.ascend_forward_context")
+        context = vars(module).get("_EXTRA_CTX") if module is not None else None
+        vendor_capture = getattr(context,"capturing",None)
+        if not callable(capturing) or type(vendor_capture) is not bool:
+            self._request_table_capture_seen = True  # Unknown past capture is not safe to cache later.
+            return None
+        native_capture = capturing()
+        if type(native_capture) is not bool or native_capture or vendor_capture:
+            self._request_table_capture_seen = True
+            return None
+        if not callable(current):
+            return None
+        stream = current(self.device)
+        handle = getattr(stream,"npu_stream",None)
+        if type(handle) is not int or handle < 0 or getattr(stream,"device",None) != self.device:
+            return None
+        return handle
+
+    def _upload_request_tables(self, leases):
+        stream = self._table_upload_stream()
+        eligible = stream is not None and bool(leases)
+        signature = None
+        if eligible:
+            padding = self.request_table_capacity - len(leases)
+            signature = (tuple(lease.bank for lease in leases) + (-1,) * padding,
+                         tuple(lease.epoch for lease in leases) + (-1,) * padding)
+        if eligible and stream == self._request_table_stream and signature == self._request_table_signature:
+            self.request_table_reuses = getattr(self, "request_table_reuses", 0) + 1
+            return
+        # Invalidate BEFORE mutation/copy so an exception cannot certify an
+        # incomplete upload. Dummy rows always restore the full padded tables.
+        self._request_table_signature = self._request_table_stream = None
+        self._banks_host.fill_(-1)
+        self._epochs_host.fill_(-1)
+        for row, lease in enumerate(leases):
+            self._banks_host[row] = lease.bank
+            self._epochs_host[row] = lease.epoch
+        self.request_banks.copy_(self._banks_host)
+        self.request_epochs.copy_(self._epochs_host)
+        self.request_table_uploads = getattr(self, "request_table_uploads", 0) + 1
+        if eligible:
+            self._request_table_signature, self._request_table_stream = signature,stream
+
     def bind_step(self, request_ids, token_to_req=None, positions=None, *,
                   query_start_loc=None, valid=None, num_actual_tokens=None,
                   request_starts=None, token_count=None):
@@ -277,13 +340,7 @@ class ServingState:
         leases = tuple(self.acquire_request(request_id,
                        initial_position=(request_starts[request_id] if request_starts is not None else 0))
                        for request_id in ids)
-        self._banks_host.fill_(-1)
-        self._epochs_host.fill_(-1)
-        for row, lease in enumerate(leases):
-            self._banks_host[row] = lease.bank
-            self._epochs_host[row] = lease.epoch
-        self.request_banks.copy_(self._banks_host)
-        self.request_epochs.copy_(self._epochs_host)
+        self._upload_request_tables(leases)
         t = self.torch
         banks, pos, epochs, active = self._views[count]
         idx, mask, other = self._indices[:count], self._mask[:count], self._other_mask[:count]

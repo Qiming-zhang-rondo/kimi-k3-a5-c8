@@ -37,8 +37,10 @@ class Backend:
         self.validations, self.restores = [], []
         self.flag_reads = 0
         self.capturing = False
+        self.outside_checks = 0
 
     def outside_capture(self):
+        self.outside_checks += 1
         if self.capturing:
             raise PrefixWorkerError("Lifecycle must run outside Graph capture")
 
@@ -307,13 +309,69 @@ class PrefixWorkerTests(unittest.TestCase):
         state = self.state(); self.write(state)
         backend = Backend()
         worker = PrefixWorker(state, 2, "tp0", backend=backend)
+        plan = Capture("source", self.key(), 0, 1, 320)
         backend.capturing = True
         with self.assertRaisesRegex(PrefixWorkerError, "Graph capture"):
-            worker.begin_step(())
+            worker.begin_step((plan,))
         backend.capturing = False
         state.prefix_layers.pop("layer1")
         with self.assertRaisesRegex(PrefixWorkerError, "every frozen local layer"):
+            worker.begin_step((plan,))
+
+    def test_idle_decode_with_ready_slots_has_no_layer_scans_or_event_queries(self):
+        state=self.state(slots=16);self.write(state)
+        backend=Backend();worker=PrefixWorker(state,16,"tp0",backend=backend)
+        plans=[]
+        for slot in range(16):
+            plan=Capture("source",self.key(256,("prefix-"+str(slot)).encode()),slot,slot+1,320)
+            worker.begin_step((plan,));worker.capture_after_producers();plans.append(plan)
+        self.assertEqual(set(worker.poll().readykeys),set(plans))
+        events=[record[2] for record in backend.validations]
+        queries=sum(event.queries for event in events)
+        waits=sum(event.waits for event in events)
+        outside,reads,allocations=backend.outside_checks,backend.flag_reads,state.torch.allocations
+        def forbidden_scan():raise AssertionError("Idle decode must not rescan every frozen layer")
+        worker._check_layers=forbidden_scan
+        # Empty lifecycle callbacks neither copy nor validate device state.
+        # Even a Graph context needs no device API for this genuine no-op.
+        backend.capturing=True
+        empty=worker.poll()
+        for _ in range(100):
             worker.begin_step(())
+            worker.capture_after_producers()
+            self.assertIs(worker.poll(),empty)
+            self.assertIsNone(worker.source_release_event("source"))
+        self.assertFalse(empty.readykeys or empty.restoredkeys or empty.failures)
+        self.assertEqual(sum(event.queries for event in events),queries)
+        self.assertEqual(sum(event.waits for event in events),waits)
+        self.assertEqual((backend.outside_checks,backend.flag_reads,state.torch.allocations),
+            (outside,reads,allocations))
+
+    def test_pending_copy_still_queries_orders_streams_and_publishes_only_after_completion(self):
+        state=self.state();self.write(state)
+        backend=Backend(ready=False);worker=PrefixWorker(state,2,"tp0",backend=backend)
+        capture=self.capture(state,worker);event=backend.validations[0][2]
+        self.assertTrue(worker._pending)
+        worker.begin_step(())
+        self.assertGreater(event.waits,0)
+        self.assertFalse(worker.poll().readykeys)
+        self.assertEqual(backend.flag_reads,0)
+        event.ready=True
+        self.assertEqual(worker.poll().readykeys,(capture,))
+        self.assertFalse(worker._pending)
+        queries,checks=event.queries,backend.outside_checks
+        worker.begin_step(());worker.capture_after_producers();worker.poll()
+        self.assertEqual((event.queries,backend.outside_checks),(queries,checks))
+
+    def test_storage_change_is_rejected_at_next_real_prefix_operation_before_copy(self):
+        state=self.state();self.write(state)
+        backend=Backend();worker=PrefixWorker(state,2,"tp0",backend=backend)
+        state.layers["layer0"]=state.layers["layer1"]
+        worker.begin_step(())
+        self.assertFalse(backend.validations)
+        with self.assertRaisesRegex(PrefixWorkerError,"storage changed"):
+            worker.begin_step((Capture("source",self.key(),0,1,320),))
+        self.assertFalse(backend.validations)
 
     def test_restore_does_not_roll_back_an_existing_live_request(self):
         state = self.state(); self.write(state)

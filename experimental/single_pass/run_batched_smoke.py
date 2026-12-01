@@ -99,6 +99,23 @@ def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference
     return arrays, reference, scale
 
 
+def poison_invalid_topk(arrays, *, keys):
+    """Copy only TopK and fill inactive rows with legal positive cold IDs.
+
+    Active rows and mathematical references are unchanged. A correct batched
+    reader must ignore the entire selected set when query_valid is false,
+    including after graph metadata mutates at the same addresses.
+    """
+    import numpy as np
+    if type(keys) is not int or keys < 2048:
+        raise ValueError("Invalid-row TopK poison requires keys>=2048")
+    result = dict(arrays)
+    result["indices"] = arrays["indices"].copy()
+    ids = 1 + np.arange(result["indices"].shape[-1],dtype=np.int32) % (keys-1)
+    result["indices"][~arrays["valid"],0,:] = ids
+    return result
+
+
 def metric(actual, expected):
     import numpy as np
     actual = np.asarray(actual,np.float64)
@@ -163,6 +180,8 @@ def main(argv=None):
     parser.add_argument("--heads",type=int,default=64,help="Actual rank-local reader heads, never infer from TP size")
     parser.add_argument("--keys",type=int,default=4096)
     parser.add_argument("--topk-prefix",type=int,default=2048,help="Real valid prefix: include257 and0 to test empty split states")
+    parser.add_argument("--poison-invalid-topk",action="store_true",
+                        help="Give inactive rows positive in-range IDs to verify device query_valid handling")
     parser.add_argument("--benchmark",action="store_true",help="After controls, pair full reader vs old batched_v4")
     parser.add_argument("--case",action="append",choices=tuple(CASE_NAMES),
                         help="Repeat for a subset; omit to run B1Q1/B1Q4/B8Q4")
@@ -178,7 +197,8 @@ def main(argv=None):
     args.output.mkdir(parents=True)
     report = dict(status="STARTED",scope="isolated_batched_reader_not_prolog_or_service",
         native_quantizer_tested=False,prolog_validated=False,latency="NOT_MEASURED",
-        graph_requested=args.graph,kernel=args.kernel,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix,benchmark_requested=args.benchmark,selected_shapes=[dict(batch=b,queries=q) for b,q in cases],
+        graph_requested=args.graph,kernel=args.kernel,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix,
+        poison_invalid_topk=args.poison_invalid_topk,benchmark_requested=args.benchmark,selected_shapes=[dict(batch=b,queries=q) for b,q in cases],
         full_matrix_selected=cases==(SPLIT_CASES if args.kernel == "batched_kv_split4" else DEFAULT_CASES),cases={},timings={})
     def persist():
         (args.output/"results.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
@@ -194,6 +214,8 @@ def main(argv=None):
             source_root=str(args.source_root),library_dir=str(args.library_dir))
         for batch,queries in cases:
             data,reference,scale = make_data(batch,queries,0,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix)
+            if args.poison_invalid_topk:
+                data = poison_invalid_topk(data,keys=args.keys)
             impl = SimpleNamespace(kv_lora_rank=512,qk_rope_head_dim=64,num_kv_heads=1,
                                    local_num_heads=args.heads,scale=scale)
             reader = ServingReader(config,impl)
@@ -244,6 +266,8 @@ def main(argv=None):
                     torch.npu.current_stream().wait_stream(stream)
                     for phase in (0,1):
                         updated,expected,_ = make_data(batch,queries,phase,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix)
+                        if args.poison_invalid_topk:
+                            updated = poison_invalid_topk(updated,keys=args.keys)
                         for key,value in updated.items():
                             array = value.view(np.int8) if key=="cold" else value
                             buffers[key].copy_(torch.as_tensor(array,device=device,dtype=dtypes[key]))
