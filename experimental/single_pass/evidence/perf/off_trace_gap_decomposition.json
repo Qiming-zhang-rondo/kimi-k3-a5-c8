@@ -1,0 +1,33 @@
+{
+  "date": "2026-12-01 17:40",
+  "status": "OFF_BASELINE_TRACE_MEASURED_GAP_DECOMPOSED",
+  "context": "OFF (window=0 confirmed) trace captured during user's c1 OFF aiperf (pollution applies to that run). Same capture/analyse flow as the ON traces. FIRST-EVER serving measurement of the native C4 read.",
+
+  "off_trace_key": {
+    "CloudKvQuantSparseFlashAttention": "243 launches, 82.74us avg, 20106us total, 16.57% — the native C4 read's REAL serving time (close to historical 79.5us test — the native barely suffers the serving penalty!)",
+    "CloudMlaPrologV3": "243x 35.71us (7.15%) — IDENTICAL to ON's 35.81us: ring writes add NO visible prolog cost",
+    "MoeDistributeDispatchV3": "19.35us (3.7%) — normal at c1 as expected",
+    "QuantLightningIndexerV2 + Metadata": "66x ~29.4us each (3.2% combined)"
+  },
+
+  "gap_decomposition_c1": {
+    "reader_per_layer": "ON 85.80+18.78=104.58us vs OFF 82.74us -> +21.84us/layer",
+    "reader_per_step": "+21.84us x 81 layers = +1.77ms/step",
+    "device_totals": "ON device sum +8.7% vs OFF (131838/3steps vs 121346/3steps — both exceed wall TPOT due to stream overlap)",
+    "tpot_gap": "ON ~21.8ms - OFF 14.55ms = 7.25ms",
+    "conclusion": "Reader explains only ~1.77ms (25%) of the 7.25ms TPOT gap. ~5.4ms (75%) is NOT device-side: host per-step work (bind_step metadata builds, table H2D uploads, Python hooks, launch gaps) — exactly what candidates 1-2 target. Note: our MAIN kernel (85.80us) nearly matches the native (82.74us) — only the S4 reduce (+18.78us) is the kernel-side gap."
+  },
+
+  "surprising_findings": [
+    "1. Main kv_split kernel 85.80us vs native 82.74us — nearly PARITY (the earlier 155us V4 vs '80us assumed native' comparison overstated the kernel gap; the real native in serving is 82.74us)",
+    "2. Prolog identical ON vs OFF (35.81 vs 35.71us) — ring writes are free in the prolog op (fused/overlapped elsewhere or async)",
+    "3. The native read barely suffers the serving penalty (82.74 vs 79.5 test) while OUR reader suffers 104.6 vs 50.3 test — the 2.1x penalty is OUR-SPECIFIC: the serving-layer fixed checks (tag/epoch ReadServingScalar) that the native path does not have",
+    "4. MoE ops slightly higher in ON trace (GroupedMatmulSwiglu 56.55 vs 47.84, SwiGlu 39.98 vs 33.62) — could be interference/noise, unverified"
+  ],
+
+  "implications": [
+    "1. Kernel-side next lever: eliminate/fuse the S4 reduce (18.78us/layer = 1.52ms/step) — e.g., single-kernel split+reduce, or reduce fused into the next op",
+    "2. The 75% host-side gap is the big prize: candidates 1-2 (idle-scan skip + H2D upload reuse) target it — their isolated impact not yet measured (user's clean c1/c8 reruns pending)",
+    "3. The tag/epoch ReadServingScalar per-launch fixed reads: the ④ prefetch already shipped; the remaining 2.1x-vs-native reader penalty needs the serving-layer checks audited (why does the native path not pay them?)"
+  ]
+}
