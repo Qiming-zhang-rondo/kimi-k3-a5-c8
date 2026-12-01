@@ -1,3 +1,5 @@
+> 最新用户安排：先执行 [MATCHED_C4_CONFIG_TASK](MATCHED_C4_CONFIG_TASK.md) 准备1024/32纯C4配置，配置完成后停下。本文保留实际Graph/MTP采证要求，不授权自动重启或压测。
+
 # ee90990 TPOT报告：先在现有服务采证，不重启、不改开关
 
 用户最新要求审查性能。ee90990仅提交了一份汇总和分析请求，没有新traceback、实际部署commit、同轮C4基线、设备轨迹或Graph/MTP原始统计。本任务不替换START_HERE的APC候选，也不把5d90368描述为已经完成A5验收。不得自动启停服务、安装候选、改变Graph/MTP/APC/Store、重编vendor或升级CANN。

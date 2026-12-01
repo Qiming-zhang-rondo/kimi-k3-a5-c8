@@ -1,3 +1,5 @@
+> **最新优先任务：用户要求先准备同条件纯C4基线。** 内网agent执行 [MATCHED_C4_CONFIG_TASK](framework_integration/MATCHED_C4_CONFIG_TASK.md)，P侧1024 token预算、服务max_num_seqs32，D保持对应ON预算；只准备配置，P/D由用户手动启动。暂不自动安装下文APC候选或运行性能测试。
+
 # 当前任务：APC + Store + PD recent128 完整候选，先统一预检，再由用户手动启动
 
 内网agent执行 [PREFIX_FULL_FEATURE_ACCEPTANCE](framework_integration/PREFIX_FULL_FEATURE_ACCEPTANCE.md)。本轮补齐真正运行代码中的配对前缀缓存，不再继续发布“关APC/移除Store”的试验作为完整交付。
