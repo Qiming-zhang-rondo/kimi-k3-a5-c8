@@ -49,5 +49,20 @@
   "service_actions": false,
   "npu_actions": false,
   "followup_report": "916849968fb8cddff13e1e131f3fbb2f977a5126",
-  "followup_base_commit": "8e2b37263749d5c26e8f28f48f73e57c3f6c7ec2"
+  "followup_base_commit": "8e2b37263749d5c26e8f28f48f73e57c3f6c7ec2",
+  "returned_device_report": {
+    "commit": "a8381709b0a7441b1768646a6b96bdfd588ad905",
+    "source": "internal agent summary; no local NPU run",
+    "head4_marker": 1,
+    "tag_prefetch_marker": 1,
+    "abi": 2,
+    "default_matrix": "22/22",
+    "empty_prefix": "18/18",
+    "prefix257": "18/18",
+    "graph_and_poison_invalid_topk": true,
+    "local_build_fix_carried": "explicit include kv_split_reduce_api.h in batched wrapper",
+    "fused_routes_tested": false,
+    "fused_query_pack_tested": false,
+    "performance_measured": false
+  }
 }
