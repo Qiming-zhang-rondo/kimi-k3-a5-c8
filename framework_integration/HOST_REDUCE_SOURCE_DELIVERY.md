@@ -26,6 +26,14 @@
 
 新标记`QsfaBatchedKvSplitReduceHead4Enabled()`和Plan配置报告实际归约入口。bridge通过可选弱符号读取标记，旧ABI2库缺标记时继续使用旧归约。新增header已列入bridge源码哈希和预检查，防止源/库混用；Mac验证弱导入与0/1标记，Linux实际旧库动态加载仍未实证。
 
+### 4. Q/RoPE两次打包合成一次
+
+9168499报告的ViewCopy数量与源码每组两次`copy_`吻合。新增`serving_query_pack.py`，一次kernel把所有head组的Q和RoPE写入原有`[groups,T,64,576]`固定scratch，同时覆写零填充head，省掉原来的两次分开打包。外部输入/缓存布局不改，不使用额外Concat中间张量。
+
+开关`SFA_RECENT128_FUSED_QUERY_PACK=1`在reader初始化时读取，默认0；仅batched split真正S>1时使用，旧reader及大T fallback保持原两次复制。各reader/bucket拥有独立packer状态，沿用原串行workspace reservation，不会与另一reader的开关状态混淆。首次输入stride签名在warmup阶段准备，forward不分配device buffer、不读取device值。
+
+这减少的是明确存在的节点。报告中按每节点假定10–20us来外推3–6.5ms host耗时并非已测收益，尤其Graph中不等于每节点一次Python提交；本轮不以这项估算承诺TPOT。也没有把归约不安全地塞入attention跨核同步。
+
 ## 保留的功能与当前状态
 
 不改变C4/BF16布局、QLI、量化参数、APC/PD/MTP/chunked prefill、Graph开关或调度并发。保留既有prefix空闲快路、S4直接IO和tag预取候选。源码改动不代表已消除23ms与14ms的差距。

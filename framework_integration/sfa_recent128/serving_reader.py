@@ -132,6 +132,10 @@ class ServingReader:
         _require(execution_lane is None or isinstance(execution_lane, ServingExecutionLane),
                  "execution_lane must be an explicit ServingExecutionLane reservation")
         self._execution_lane = execution_lane
+        pack_setting = os.environ.get("SFA_RECENT128_FUSED_QUERY_PACK", "0")
+        _require(pack_setting in ("0", "1"), "SFA_RECENT128_FUSED_QUERY_PACK must be 0 or 1")
+        self.fused_query_pack = pack_setting == "1"
+        self._query_packers = {}
         self.config, self.impl = config, impl
         self.bridge = (load_bridge(config.source_root, config.library_dir)
                        if config.single_pass_kernel == "batched_v4" else
@@ -147,6 +151,9 @@ class ServingReader:
                     build_identity=getattr(self.bridge, "_serving_build_identity", {}),
                     original_topk_unchanged=True, cold_layout="INT8[pages,128,1,400]",
                     hot_layout="BF16[P,C,512]+BF16[P,C,64]", device_validation="PENDING",
+                    fused_query_pack=dict(enabled=self.fused_query_pack,
+                        activation="SFA_RECENT128_FUSED_QUERY_PACK", prepared_buckets=len(self._query_packers),
+                        active_only_for="batched_kv_split4_S_gt_1", device_validation="PENDING"),
                     scratch_lane="explicit_serialized_reservation" if self._execution_lane is not None else "current_npu_stream")
 
     def _plan_lane(self, device):
@@ -199,8 +206,13 @@ class ServingReader:
                 _PLANS[key]["valid_view"] = _PLANS[key]["valid"].view(t,1,1)
             self.prepared[local_key] = _PLANS[key]
         splits = serving_split_count(t, pages * 128) if self.config.single_pass_kernel == "batched_kv_split4" else 1
+        if self.fused_query_pack and splits > 1 and local_key not in self._query_packers:
+            from .serving_query_pack import PreparedQueryPack
+            self._query_packers[local_key] = PreparedQueryPack(torch_module=torch,
+                output=self.prepared[local_key]["query"], heads=self.heads)
         return dict(tokens=t, requests=b, table_columns=columns, pools=pools, ring_capacity=capacity,
                     kernel=self.config.single_pass_kernel, split_count=splits,
+                    fused_query_pack=self.fused_query_pack and splits > 1,
                     aic_count=min(16,t*splits), prepared_before_capture=True)
 
     def is_prepared(self, query, cold, table):
@@ -281,12 +293,18 @@ class ServingReader:
             launch_indices = scratch["indices"]
         direct_output = split_owns_padding and heads == 64
         final_output = scratch["output"]
+        packed_once = split_owns_padding and getattr(self,"fused_query_pack",False)
+        if packed_once:
+            _require(key in self._query_packers,
+                     "Prepare this fused query pack bucket during warmup before capture")
+            self._query_packers[key].pack(query,q_rope)
         for group, plan in enumerate(scratch["plans"]):
             start = group*64
             width = min(64, heads-start)
             merged = scratch["query"][group]
-            merged[:,:width,:512].copy_(query[:,start:start+width])
-            merged[:,:width,512:].copy_(q_rope[:,start:start+width])
+            if not packed_once:
+                merged[:,:width,:512].copy_(query[:,start:start+width])
+                merged[:,:width,512:].copy_(q_rope[:,start:start+width])
             result = plan.run(merged,cold,launch_indices,launch_table,launch_qcum,launch_kvlen,
                 ring_binding.recent_latent,ring_binding.recent_rope,ring_binding.recent_position_tags,
                 ring_binding.token_positions,launch_banks,launch_epochs,ring_binding.recent_epoch_tags,
@@ -302,6 +320,8 @@ class ServingReader:
             selected_path="kv_split" if splits>1 else "batched_v4",
             kernel_entry="qsfa_recent128_batched_kv_split_attention" if splits>1 else "qsfa_recent128_batched_serving",
             direct_topk=direct_indices, direct_output=direct_output,
+            fused_query_pack=packed_once, query_pack_kernel_launches=1 if packed_once else 0,
+            query_pack_view_copies=0 if packed_once else 2*len(scratch["plans"]),
             head_groups=len(scratch["plans"]), sticky_faults=True, original_topk_unchanged=True,
             cpu_device_value_reads=0, new_plans_created=0, validation="A5_PENDING")
         return final_output

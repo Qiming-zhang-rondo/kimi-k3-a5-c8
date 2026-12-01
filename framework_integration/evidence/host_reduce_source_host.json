@@ -14,10 +14,11 @@
     "Reuse exact all-minus-one empty request tables on same proven stream; actual capture stays conservative",
     "Opt-in one-kernel fused device route build replacing original Torch route operations",
     "Opt-in independent four-head coalesced FP32 partial reducer, preserving old reducer",
-    "Hash and preflight optional capability header; report actual reduction entry and route mode"
+    "Hash and preflight optional capability header; report actual reduction entry and route mode",
+    "Opt-in single-launch Q/RoPE packing for all head groups replacing two ViewCopy calls per group"
   ],
   "host_validation": {
-    "framework_tests_run": 464,
+    "framework_tests_run": 470,
     "framework_skipped": 1,
     "framework_result": "OK",
     "framework_command": "python -m unittest discover -s framework_integration/tests -q",
@@ -28,7 +29,8 @@
   },
   "activation": {
     "fused_routes": "SFA_RECENT128_FUSED_ROUTES=1 (default 0, read once)",
-    "head4_reduce": "QSFA_BATCHED_REDUCE_HEAD4=ON (default OFF)"
+    "head4_reduce": "QSFA_BATCHED_REDUCE_HEAD4=ON (default OFF)",
+    "fused_query_pack": "SFA_RECENT128_FUSED_QUERY_PACK=1 (default 0, read once)"
   },
   "not_changed": [
     "main attention arithmetic",
@@ -45,5 +47,7 @@
   },
   "performance_claim": null,
   "service_actions": false,
-  "npu_actions": false
+  "npu_actions": false,
+  "followup_report": "916849968fb8cddff13e1e131f3fbb2f977a5126",
+  "followup_base_commit": "8e2b37263749d5c26e8f28f48f73e57c3f6c7ec2"
 }

@@ -73,6 +73,12 @@ def preflight_serving(config):
     if fused_routes == "1":
         from .serving_routes import _default_kernel_factory
         _default_kernel_factory()
+    fused_pack = os.environ.get("SFA_RECENT128_FUSED_QUERY_PACK", "0")
+    if fused_pack not in ("0", "1"):
+        raise RuntimeError("SFA_RECENT128_FUSED_QUERY_PACK must be 0 or 1")
+    if fused_pack == "1":
+        from .serving_query_pack import _default_kernel_factory as query_pack_kernel
+        query_pack_kernel()
     return _preflight_serving(config.source_root, config.library_dir, config.single_pass_kernel)[0]
 
 
