@@ -1,0 +1,27 @@
+{
+  "date": "2026-12-01 15:25",
+  "status": "S4_BUILD_RESOLVED_NEEDS_OFFICIAL_PROCEDURE",
+  "issue": "Building libqsfa_recent128_direct.so with QSFA_BUILD_BATCHED_KV_SPLIT=ON required undocumented environment setup.",
+
+  "problems_encountered": [
+    "1. CMake option QSFA_BUILD_BATCHED_KV_SPLIT defaults OFF (CMakeLists.txt:51) — fresh builds silently exclude the batched kv_split kernel, preflight then fails with 'undefined symbol: QsfaBatchedKvSplitAbiVersion'",
+    "2. Rebuild in existing build dir failed: 'cannot find -lascendc_runtime' — the CANN env was not sourced (docker exec bash has no bashrc env)",
+    "3. Failed build DELETED the old .so before failing to link the new one — reader library temporarily lost",
+    "4. Sourcing /usr/local/Ascend/ascend-toolkit/set_env.sh alone did NOT fix the linker — needed explicit LIBRARY_PATH"
+  ],
+
+  "working_build_procedure": {
+    "env": "export LIBRARY_PATH=/usr/local/Ascend/cann-9.2.1/aarch64-linux/lib64:$LIBRARY_PATH",
+    "cmake": "cd /tmp/hot128_serving/reader-build && cmake -DQSFA_BUILD_BATCHED_KV_SPLIT=ON /tmp/sfa_merge_src_upload/experimental/single_pass",
+    "make": "make -j qsfa_recent128_direct",
+    "verify": "nm -D libqsfa_recent128_direct.so | grep BatchedKvSplit — must show QsfaBatchedKvSplitAbiVersion/Launch/TilingBytes/BuffersBytes",
+    "result": "BUILD SUCCEEDED, all 4 QsfaBatchedKvSplit* symbols present, .so synced to both nodes"
+  },
+
+  "requests": [
+    "1. Official build procedure document: correct env setup (which env vars/paths), the CMake options, and verification steps — for the repo",
+    "2. Should QSFA_BUILD_BATCHED_KV_SPLIT default ON now that serving supports batched_kv_split4 (so fresh builds include it)?",
+    "3. The build deletes the old .so on failure — can the build be made atomic (build to temp then move) or should we always backup the .so before rebuilding?",
+    "4. Any A5 device validation needed for the freshly built batched kv_split .so before serving (device smoke test)?"
+  ]
+}
