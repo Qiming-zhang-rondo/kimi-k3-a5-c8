@@ -280,7 +280,10 @@ class RequestTableUploadCacheTests(unittest.TestCase):
         self.extra = SimpleNamespace(capturing=False)
         module = types.ModuleType("vllm_ascend.ascend_forward_context")
         module._EXTRA_CTX = self.extra
-        self.modules = patch.dict(sys.modules,{module.__name__:module})
+        self.forward_module = types.ModuleType("vllm.forward_context")
+        self.forward_module.is_forward_context_available = lambda:True
+        self.modules = patch.dict(sys.modules,{module.__name__:module,
+                                              self.forward_module.__name__:self.forward_module})
         self.modules.start()
         self.addCleanup(self.modules.stop)
         self.t.npu = SimpleNamespace(is_current_stream_capturing=lambda:self.native_capture,
@@ -394,6 +397,62 @@ class RequestTableUploadCacheTests(unittest.TestCase):
         self.step(["a"])
         self.step(["a"])
         self.assertEqual(self.copies(),3)
+
+    def test_dummy_run_unset_context_never_dereferences_lazy_vendor_proxy(self):
+        accesses = []
+        class LazyProxy:
+            def __getattr__(self,name):
+                accesses.append(name)
+                raise AssertionError("Forward context is not set")
+        sys.modules["vllm_ascend.ascend_forward_context"]._EXTRA_CTX = LazyProxy()
+        self.forward_module.is_forward_context_available = lambda:False
+        self.step(["a"])
+        self.step(["a"])
+        self.assertEqual(accesses,[])
+        self.assertEqual(self.copies(),2)
+        self.assertTrue(self.state._request_table_capture_seen)
+        # A later real forward cannot certify that earlier uploads were not
+        # captured. It must keep the original copies, not reuse warmup state.
+        self.forward_module.is_forward_context_available = lambda:True
+        sys.modules["vllm_ascend.ascend_forward_context"]._EXTRA_CTX = self.extra
+        self.step(["a"])
+        self.assertEqual(self.copies(),3)
+
+    def test_missing_or_raising_context_availability_keeps_original_uploads(self):
+        for kind in ("missing","false","raises"):
+            with self.subTest(kind=kind):
+                state = self.new_state()
+                if kind == "missing":
+                    del self.forward_module.is_forward_context_available
+                elif kind == "false":
+                    self.forward_module.is_forward_context_available = lambda:False
+                else:
+                    def unavailable():raise AssertionError("context probe unavailable")
+                    self.forward_module.is_forward_context_available = unavailable
+                self.step(["a"],state=state)
+                self.forward_module.is_forward_context_available = lambda:True
+                self.step(["a"],state=state)
+                self.assertEqual(self.copies(state),2)
+                self.assertTrue(state._request_table_capture_seen)
+
+    def test_capture_probe_exceptions_do_not_escape_or_hide_real_copy_errors(self):
+        class RacingProxy:
+            def __getattr__(self,name):raise AssertionError("Forward context is not set")
+        sys.modules["vllm_ascend.ascend_forward_context"]._EXTRA_CTX = RacingProxy()
+        self.step(["a"])
+        self.assertEqual(self.copies(),1)
+        self.assertTrue(self.state._request_table_capture_seen)
+        # Actual upload errors must still abort the caller.
+        with patch.object(self.state.request_banks,"copy_",side_effect=RuntimeError("real upload failed")):
+            with self.assertRaisesRegex(RuntimeError,"real upload failed"):
+                self.step(["a"])
+        state = self.new_state()
+        sys.modules["vllm_ascend.ascend_forward_context"]._EXTRA_CTX = self.extra
+        def unavailable_capture():raise RuntimeError("capture query unavailable")
+        self.t.npu.is_current_stream_capturing = unavailable_capture
+        self.step(["a"],state=state)
+        self.assertEqual(self.copies(state),1)
+        self.assertTrue(state._request_table_capture_seen)
 
 
 if __name__ == "__main__":

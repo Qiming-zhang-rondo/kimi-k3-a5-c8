@@ -260,11 +260,31 @@ class ServingState:
         current = getattr(npu,"current_stream",None)
         module = sys.modules.get("vllm_ascend.ascend_forward_context")
         context = vars(module).get("_EXTRA_CTX") if module is not None else None
-        vendor_capture = getattr(context,"capturing",None)
+        forward_module = sys.modules.get("vllm.forward_context")
+        available = (vars(forward_module).get("is_forward_context_available")
+                     if forward_module is not None else None)
+        # _EXTRA_CTX is a lazy proxy in the pinned VA. Even getattr(..., None)
+        # dereferences get_forward_context() and asserts during dummy metadata
+        # construction before set_forward_context(). Probe the real non-lazy
+        # vLLM availability API first; never infer safety from proxy existence.
+        try:
+            if not callable(available) or available() is not True:
+                self._request_table_capture_seen = True
+                return None
+            vendor_capture = getattr(context,"capturing",None)
+        except Exception:
+            # Optional cache probing only. The original copy_ calls below are
+            # NOT inside this handler and their device errors remain visible.
+            self._request_table_capture_seen = True
+            return None
         if not callable(capturing) or type(vendor_capture) is not bool:
             self._request_table_capture_seen = True  # Unknown past capture is not safe to cache later.
             return None
-        native_capture = capturing()
+        try:
+            native_capture = capturing()
+        except Exception:
+            self._request_table_capture_seen = True
+            return None
         if type(native_capture) is not bool or native_capture or vendor_capture:
             self._request_table_capture_seen = True
             return None

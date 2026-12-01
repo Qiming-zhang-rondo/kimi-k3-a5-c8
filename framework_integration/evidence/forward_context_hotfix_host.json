@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "status": "HOST_REGRESSION_PASSED_A5_STARTUP_PENDING",
+  "candidate_base": "81645f3f1d7193450cfe5ffd2d368c4866f570d8",
+  "error_report": "a51a6770e755a582e406306e09d9e53279fc7d95",
+  "root_cause": "Optional request-table cache dereferenced VA lazy _EXTRA_CTX before forward context was set during dummy_run",
+  "fix": "Check pinned non-lazy vLLM is_forward_context_available before proxy access; unknown/error permanently retains original upload nodes for the lane. Probe catches do not enclose actual uploads.",
+  "unchanged": [
+    "Graph/APC/PD/MTP/chunked-prefill enablement",
+    "C4 and BF16 cache layout",
+    "reader and prefetch device code",
+    "two actual request-table uploads on conservative path"
+  ],
+  "host_tests": {
+    "command": "/opt/anaconda3/bin/python -m unittest discover -s framework_integration/tests -q",
+    "tests_run": 456,
+    "skipped": 1,
+    "result": "OK",
+    "exact_candidate_stage": true,
+    "regressions": [
+      "unset-context lazy proxy never dereferenced",
+      "missing/false/raising availability",
+      "proxy race after availability",
+      "native capture probe exception",
+      "actual copy errors still propagate",
+      "no upload skipping after unknown capture"
+    ]
+  },
+  "a5_startup_retested": false,
+  "performance_claim": null
+}
