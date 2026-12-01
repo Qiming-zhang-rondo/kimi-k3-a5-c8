@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "status": "SOURCE_IMPLEMENTED_HOST_VALIDATED_NO_NEW_NPU_TASK",
+  "base_commit": "84cf181be886dd70be4334df6c533eb050c434aa",
+  "branch": "sfa-host-reduce-next",
+  "accepted_problem": {
+    "pure_c4_tpot_ms_approx": 14,
+    "hotwindow_tpot_ms_approx": 23,
+    "status": "PERFORMANCE_TARGET_NOT_MET",
+    "additional_user_measurements_requested": false
+  },
+  "changes": [
+    "Use real native stream capture state; absent VA forward context no longer disables upload cache",
+    "Reuse exact all-minus-one empty request tables on same proven stream; actual capture stays conservative",
+    "Opt-in one-kernel fused device route build replacing original Torch route operations",
+    "Opt-in independent four-head coalesced FP32 partial reducer, preserving old reducer",
+    "Hash and preflight optional capability header; report actual reduction entry and route mode",
+    "Opt-in single-launch Q/RoPE packing for all head groups replacing two ViewCopy calls per group"
+  ],
+  "host_validation": {
+    "framework_tests_run": 470,
+    "framework_skipped": 1,
+    "framework_result": "OK",
+    "framework_command": "python -m unittest discover -s framework_integration/tests -q",
+    "extra_actual_head4_vf_tests_run": 1,
+    "extra_result": "OK",
+    "extra_command": "python -m unittest discover -s tests -p test_kv_split_reduce_head4_device.py -q",
+    "isolation": "exact candidate host baseline plus publication whitelist"
+  },
+  "activation": {
+    "fused_routes": "SFA_RECENT128_FUSED_ROUTES=1 (default 0, read once)",
+    "head4_reduce": "QSFA_BATCHED_REDUCE_HEAD4=ON (default OFF)",
+    "fused_query_pack": "SFA_RECENT128_FUSED_QUERY_PACK=1 (default 0, read once)"
+  },
+  "not_changed": [
+    "main attention arithmetic",
+    "C4/BF16 cache layout",
+    "APC/PD/MTP/chunked-prefill/Graph feature switches",
+    "original reducer and default route fallback"
+  ],
+  "device_validation": {
+    "asc_compilation": false,
+    "triton_compilation": false,
+    "ub_and_dma_ordering": false,
+    "graph_replay": false,
+    "performance": false
+  },
+  "performance_claim": null,
+  "service_actions": false,
+  "npu_actions": false,
+  "followup_report": "916849968fb8cddff13e1e131f3fbb2f977a5126",
+  "followup_base_commit": "8e2b37263749d5c26e8f28f48f73e57c3f6c7ec2"
+}
