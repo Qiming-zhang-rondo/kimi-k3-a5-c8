@@ -1,0 +1,42 @@
+{
+  "date": "2026-12-01 16:05",
+  "status": "S4_AIPERF_ACTUAL_RESULT_SUBMITTED",
+  "run_identity": {
+    "on_s4": "aiperf_2026-12-01_15-31-25, window=128, single_pass_kernel=batched_kv_split4, prefix_cache_slots=16, APC on, Store-free, concurrency 1, 50 requests, ISL 13513, OSL 720, ignore_eos, same aiperf command as all runs",
+    "on_v4": "aiperf_2026-12-01_10-27-27 (same config but batched_v4, APC OFF at the time, pcs=0)",
+    "off": "aiperf_2026-12-01_11-23-55 (window=0, APC on, pcs=16)"
+  },
+
+  "aiperf_results": {
+    "metric": ["ON-V4", "ON-S4", "OFF", "S4 vs V4", "S4 vs OFF"],
+    "tpot_itl_ms": [23.5, 22.3, 14.55, "-5.2%", "+53.3%"],
+    "ttft_ms": [3932.8, 3641.9, 2855.8, "-7.4%", "+27.5%"],
+    "request_latency_ms": [20803.4, 19657.3, 13302.4, "-5.5%", "+47.8%"],
+    "output_tput_tps": [34.5, 36.6, 54.05, "+6.0%", "-32.3%"],
+    "prefill_tput": [3436.3, 3714.4, 4739.3, "+8.1%", "-21.6%"]
+  },
+
+  "key_finding": "Kernel time -29% (155->109.7us) translated to only -5.2% TPOT (23.5->22.3ms, -1.2ms not -3.5ms). Your warning was correct: kernel-sum is not wall time. Reader kernels likely overlap other streams; 243 launches cannot derive per-output-token cost without target verify counts; MTP acceptance structure unknown.",
+
+  "confound_disclosed": "The 0.5s profiling capture (start_profile at 15:37, multi-request capture 15:42) ran DURING this aiperf benchmark (15:31-15:48). The trace export may have stalled workers briefly — the real S4 TPOT may be slightly better than 22.3ms.",
+
+  "trace_excerpt_s4": {
+    "source": "dp1_pp0_tp0_dcp0_ep1_rank0_135941_20261201154254698_ascend_pt ASCEND_PROFILER_OUTPUT/op_statistic.csv (captured during this aiperf run)",
+    "qsfa_recent128_batched_kv_split_attention": "count=243 avg=90.862us total=22079.402us ratio=16.213%",
+    "qsfa_kv_split_reduce_fp32_states": "count=243 avg=18.85us total=4580.529us ratio=3.364%",
+    "other_top": "QuantBatchMatmulV3 795/17.16us/10.0%, CloudMlaPrologV3 243/36.25us/6.5%, SwiGlu 240/39.97us/7.0%"
+  },
+
+  "gaps_and_unverified": {
+    "live_geometry": "NOT COLLECTED — machine released before collect_decode_state could run. Real T/H/head_groups/S-plan/AIC-cores NOT verified. The T1xS4=4AIC vs Q4xS4=16AIC geometry hypothesis remains UNCONFIRMED.",
+    "current_off_trace": "DOES NOT EXIST — no OFF (window=0) trace captured for the current build; native C4 in-serving time remains unmeasured. Historical 80.99us NOT substituted.",
+    "standalone_controls": "batched math/empty-prefix/graph-changed-input controls not re-run this round — status carried from earlier evidence files.",
+    "target_verify_counts": "MTP draft/verify/accept counts not captured from this run — /metrics deltas not saved."
+  },
+
+  "questions": [
+    "1. Why does -29% kernel time yield only -5.2% TPOT? Verify stream overlap: do reader kernels run on a stream that overlaps other ops (so wall time doesn't drop 1:1)?",
+    "2. Next optimization: batched prefetch of ring tags (your suggestion) — reduce the per-token ReadServingScalar GM->UB waits?",
+    "3. Should we plan a matched OFF trace + live geometry collection in the NEXT machine window (machine released now)?"
+  ]
+}
