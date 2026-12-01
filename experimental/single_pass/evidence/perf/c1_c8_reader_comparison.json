@@ -1,0 +1,27 @@
+{
+  "date": "2026-12-01 17:25",
+  "status": "C1_C8_TRACE_PAIR_COMPLETE",
+  "context": "Both traces with candidate 84cf181 (kernel 3-4 active, Enabled=1) captured during user's aiperf runs (pollution applies to those benchmark runs; clean rerun needed for official numbers).",
+
+  "reader_pair": {
+    "c1": "qsfa_recent128_batched_kv_split_attention 243x 85.80us (15.8%) + reduce 18.78us (3.5%) = 104.6us combined, 19.3% total",
+    "c8": "83.79us (7.9%) + 18.72us (1.8%) = 102.5us combined, 9.6% total",
+    "finding_1_flat_vs_batch": "Reader per-launch cost is NEARLY FLAT c1 vs c8 (85.8 vs 83.8us) despite 8x query rows (4 vs 32). The reader cost is dominated by PER-LAUNCH FIXED overhead (tag/epoch reads, prologue, tiling), NOT query rows or KV gather volume.",
+    "finding_2_b1_theory_revision": "The earlier 'B1 vs B4 amortization' serving-penalty theory is now REVISED: batch does not explain the penalty. Remaining 85.8 vs historical 50.3us (~1.7x) points at per-launch fixed serving-layer checks (ReadServingScalar tag/epoch GM->UB reads).",
+    "finding_3_candidate_effect": "Candidate 3-4 gave 90.86 -> 85.80us at c1 (-5.6%, ~0.45ms/step over 81 layers) — real but modest."
+  },
+
+  "moe_dispatch_pair": {
+    "c1": "19.36us (3.4%) — only 1 DP rank busy",
+    "c8": "477.63us (43.1%) — all 8 DP ranks all-to-all",
+    "note": "c8 TPOT is dominated by framework MoE cross-rank communication (both ON and OFF pay it); not hot128-related."
+  },
+
+  "c1_top_ops_besides_reader": "QuantBatchMatmulV3 10.4%, GroupedMatmulSwigluQuantV2 10.0%, SwiGlu 7.3%, CloudMlaPrologV3 6.6%, MoeDistributeCombineV3 6.5%",
+
+  "implications": [
+    "1. Remaining reader optimization: attack the per-launch fixed serving checks (the ④ prefetch already active — the next lever is fewer/bulk ReadServingScalar or moving checks off the hot path)",
+    "2. c8 ON-vs-OFF expected close: reader 9.6% vs MoE dispatch 43% wall",
+    "3. Official numbers need clean no-profiler reruns (user planning c1 + c8 both sides)"
+  ]
+}
