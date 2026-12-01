@@ -1,0 +1,16 @@
+{
+  "date": "2026-12-01 15:20",
+  "status": "S4_DEPLOY_BLOCKED_BY_CMAKE_OPTION_REBUILDING",
+  "error": "libqsfa_recent128_direct.so: undefined symbol: QsfaBatchedKvSplitAbiVersion (did you mean: QsfaBatchedServingAbiVersion?)",
+
+  "root_cause": "CMakeLists.txt line 51: option(QSFA_BUILD_BATCHED_KV_SPLIT ...) defaults OFF. The installed .so was built without it — has QsfaSinglePassKvSplit* symbols but NOT QsfaBatchedKvSplit*.",
+
+  "rebuild_in_progress": "cd /tmp/hot128_serving/reader-build && cmake -DQSFA_BUILD_BATCHED_KV_SPLIT=ON /tmp/sfa_merge_src_upload/experimental/single_pass && make -j qsfa_recent128_direct",
+
+  "questions": [
+    "1. Should QSFA_BUILD_BATCHED_KV_SPLIT default ON now that serving supports batched_kv_split4, so fresh builds include it?",
+    "2. Any other build flags needed for the batched kv_split (dependencies on KV_SPLIT reducer + BATCHED_SERVING which are already ON)?"
+  ],
+
+  "note": "After rebuild + verify QsfaBatchedKvSplitAbiVersion present, will sync .so to both nodes (library_dir) and restart services to test S4 serving."
+}
