@@ -103,7 +103,7 @@ def collect_live_decode_state(worker):
                             if type(scratch) is dict:
                                 for plan in scratch.get("plan_configurations",()):
                                     if type(plan) is dict:
-                                        record=tuple(plan.get(name) for name in ("selected_path","kernel_entry","split_count","aic_count"))
+                                        record=tuple(plan.get(name) for name in ("selected_path","kernel_entry","reduction_entry","split_count","aic_count"))
                                         if all(value is None or type(value) in (str,int,bool) for value in record):
                                             prepared_paths[(tokens,requests,*record)]+=1
                 last=getattr(reader,"last_call_metadata",None)
@@ -127,8 +127,8 @@ def collect_live_decode_state(worker):
                 cold_pages=p,table_columns=c,pools=pool,ring_capacity=cap,derived_old_aic=a,
                 layers_with_bucket=n) for (k,h,t,b,p,c,pool,cap,a),n in prepared_buckets.items()],
             prepared_entry_proofs_not_replay_evidence=[dict(tokens=t,requests=b,selected_path=p,
-                kernel_entry=e,split_count=s,aic_count=a,prepared_groups=n)
-                for (t,b,p,e,s,a),n in prepared_paths.items()],
+                kernel_entry=e,reduction_entry=r,split_count=s,aic_count=a,prepared_groups=n)
+                for (t,b,p,e,r,s,a),n in prepared_paths.items()],
             python_last_calls_not_replay_evidence=[dict(kernel=k,tokens=t,requests=b,head_groups=g,
                 split_count=s,aic_count=a,layers_with_snapshot=n) for (k,t,b,g,s,a),n in python_calls.items()],
             route_table_uploads=getattr(owner,"request_table_uploads",None),
@@ -139,6 +139,13 @@ def collect_live_decode_state(worker):
                 for lane in getattr(owner,"_routing_lanes",{}).values()],
             native_controllers=controllers,libraries=libraries,
             python_read_counts_prove_replay=False)
+        describe_routes=getattr(owner,"route_configuration",None)
+        if callable(describe_routes):
+            item["route_builder_not_replay_evidence"]=describe_routes()
+        for summary,lane in zip(item["routing_lanes"],getattr(owner,"_routing_lanes",{}).values()):
+            describe_routes=getattr(lane,"route_configuration",None)
+            if callable(describe_routes):
+                summary["route_builder_not_replay_evidence"]=describe_routes()
         prefix=getattr(owner,"prefix_worker",None)
         if prefix is not None and callable(getattr(prefix,"diagnostics",None)):
             item["prefix"]=prefix.diagnostics()

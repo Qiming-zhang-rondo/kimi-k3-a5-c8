@@ -10,6 +10,7 @@
 #include <memory>
 #include <tuple>
 #include "batched_kv_split_api.h"
+#include "batched_optional_capabilities.h"
 
 namespace {
 uint8_t *Ptr(const at::Tensor &value){return reinterpret_cast<uint8_t *>(value.data_ptr());}
@@ -27,7 +28,9 @@ pybind11::dict Configuration()
     result["buffers_bytes"]=QsfaBatchedKvSplitBuffersBytes();
     result["tiling_bytes"]=QsfaBatchedKvSplitTilingBytes();
     result["kernel_entry"]="qsfa_recent128_batched_kv_split_attention";
-    result["reduction_entry"]="qsfa_kv_split_reduce_fp32_states";
+    result["head4_reducer_enabled"]=recent128_single_pass::BatchedReduceHead4Enabled();
+    result["tag_prefetch_enabled"]=recent128_single_pass::BatchedTagPrefetchEnabled();
+    result["reduction_entry"]=recent128_single_pass::BatchedReductionEntry(recent128_single_pass::BatchedReduceHead4Enabled());
     result["fallback_kernel_entry"]="qsfa_recent128_batched_serving";
     result["split_policy"]="T<=4:S4,T<=8:S2,otherwise:batched_v4";
     result["maximum_split_tasks"]=16;
@@ -69,6 +72,8 @@ public:
                     QsfaBatchedServingBuffersBytes()==sizeof(BatchedServingBuffers),
                     "Explicit large-T fallback requires the unchanged batched ABI1/160B");
         splits_=keys_>=2048 ? recent128_single_pass::BatchedKvSplitCount(queries_) : 1;
+        head4Reducer_=recent128_single_pass::BatchedReduceHead4Enabled();
+        tagPrefetch_=recent128_single_pass::BatchedTagPrefetchEnabled();
         aic_=splits_>1 ? queries_*splits_ : std::min<int64_t>(16,queries_);
         c10_npu::NPUGuard guard(device_);
         output_=at::empty({queries_,64,512},query.options());
@@ -164,7 +169,9 @@ public:
         result["aic_count"]=aic_;
         result["selected_path"]=splits_>1 ? "kv_split" : "batched_v4";
         result["kernel_entry"]=splits_>1 ? "qsfa_recent128_batched_kv_split_attention" : "qsfa_recent128_batched_serving";
-        result["reduction_entry"]=splits_>1 ? "qsfa_kv_split_reduce_fp32_states" : "";
+        result["reduction_entry"]=splits_>1 ? recent128_single_pass::BatchedReductionEntry(head4Reducer_) : "";
+        result["head4_reducer_enabled"]=head4Reducer_;
+        result["tag_prefetch_enabled"]=tagPrefetch_;
         result["queries"]=queries_;
         result["batches"]=batches_;
         result["workspace_bytes"]=workspaceBytes_;
@@ -184,6 +191,7 @@ private:
     c10::Device device_;
     int64_t queries_,batches_,keys_,columns_,capacity_,pools_,workspaceBytes_;
     uint32_t splits_,aic_;
+    bool head4Reducer_=false,tagPrefetch_=false;
     at::Tensor output_,faults_,workspace_,tiling_,empty_;
     at::Tensor partialOutput_,partialMaximum_,partialSum_;
 };

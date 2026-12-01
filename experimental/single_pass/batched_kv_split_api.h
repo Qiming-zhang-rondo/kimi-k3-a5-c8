@@ -7,8 +7,6 @@
 extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t QsfaBatchedKvSplitAbiVersion();
 extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t QsfaBatchedKvSplitBuffersBytes();
 extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t QsfaBatchedKvSplitTilingBytes();
-// Optional additive capability marker; buffers/tiling ABI2 remain unchanged.
-extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t QsfaBatchedKvSplitTagPrefetchEnabled();
 extern "C" QSFA_SINGLE_PASS_EXPORT int32_t QsfaBatchedKvSplitLaunch(
     void *stream, const BatchedServingBuffers *buffers, uint32_t aicCount,
     uint32_t ringCapacity, uint32_t pools, uint32_t queries, uint32_t splits);

@@ -1,5 +1,7 @@
-# 当前：端到端53%回退未达标，独立热路径优化候选
+# 当前：按已有14ms对23ms回退直接交付源码优化
 
-**a51a677启动错误先执行 [FORWARD_CONTEXT_HOTFIX_TASK](framework_integration/FORWARD_CONTEXT_HOTFIX_TASK.md)**：本次仅Python捕获状态探测修复，先检查真实forward context是否建立，保留Graph/APC等功能；复用现有已测prefetch库，不重编设备代码，仍由用户手动启动服务。
+本轮阅读 [HOST_REDUCE_SOURCE_DELIVERY](framework_integration/HOST_REDUCE_SOURCE_DELIVERY.md)。用户明确不追加机测：不要求补测证明回退，不自动部署、构建NPU或启停服务。
 
-执行 [E2E_HOTPATH_PERF_TASK](framework_integration/E2E_HOTPATH_PERF_TASK.md)。本分支基于2cc1723，保留APC/PD/MTP/Graph/chunked prefill；包含prefix空闲快路、保守请求表上传复用、S4直接IO，以及默认关闭的tag/epoch批量预取。宿主测试不代表A5结果；先独立数学/空行/Graph/epoch门禁，再做无profiler的完整reader和端到端对照。不得自动启停用户服务，不以单算子赢过C4代替ITL/吞吐验收。
+已写：真实native capture判定下的bank/epoch上传复用（含空DP步）；可选一次kernel的路由构造；可选四head批量归约器。原主attention、缓存布局、APC/PD/MTP/Graph/chunked prefill保留。
+
+本次交付是源码和本地验证，没有新A5性能结论；不声称23ms已恢复14ms。默认开关与已实现入口详见说明。

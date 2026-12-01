@@ -51,7 +51,8 @@ def _preflight_serving(source_root, library_dir, kernel="batched_v4"):
                     raise RuntimeError("Batched KV-split host capability mismatch: " + symbol)
             getattr(handle, "QsfaBatchedKvSplitLaunch")
     except (OSError, AttributeError) as error:
-        raise RuntimeError("Cannot load the new batched_v4 host exports before model loading: " + str(error)) from error
+        raise RuntimeError("Cannot load the selected " + kernel + " host exports from " + str(library) +
+                           " before model loading: " + str(error)) from error
     # Compile/load the thin current-Torch-ABI host bridge here as well. A missing
     # compiler/ninja or mismatched SDK must not wait until after weight loading.
     from .serving_reader import load_bridge
@@ -63,6 +64,15 @@ def _preflight_serving(source_root, library_dir, kernel="batched_v4"):
 
 
 def preflight_serving(config):
+    # Prepare the optional host JIT object before weight-dependent runtime
+    # construction. This imports the matched compiler API only: no NPU launch,
+    # tensor allocation, or device compilation occurs here.
+    fused_routes = os.environ.get("SFA_RECENT128_FUSED_ROUTES", "0")
+    if fused_routes not in ("0", "1"):
+        raise RuntimeError("SFA_RECENT128_FUSED_ROUTES must be 0 or 1")
+    if fused_routes == "1":
+        from .serving_routes import _default_kernel_factory
+        _default_kernel_factory()
     return _preflight_serving(config.source_root, config.library_dir, config.single_pass_kernel)[0]
 
 

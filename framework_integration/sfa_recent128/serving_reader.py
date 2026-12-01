@@ -66,7 +66,8 @@ def load_bridge(source_root, library_dir, kernel="batched_v4"):
     bridge_source = "batched_kv_split_bridge.cpp" if kernel == "batched_kv_split4" else "batched_serving_bridge.cpp"
     names = [bridge_source, "batched_serving_api.h", "single_pass_api.h", "single_pass_tiling.h"]
     if kernel == "batched_kv_split4":
-        names += ["batched_kv_split_api.h", "kv_split_tiling.h", "kv_split_reduce_api.h"]
+        names += ["batched_kv_split_api.h", "kv_split_tiling.h", "kv_split_reduce_api.h",
+                  "batched_optional_capabilities.h"]
     files = [source/name for name in names]
     _require(library.is_file() and all(p.is_file() for p in files),
              "Rebuild the additive batched serving library and provide its public bridge files")

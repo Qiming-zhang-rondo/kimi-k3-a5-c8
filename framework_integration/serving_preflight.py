@@ -235,7 +235,8 @@ def build_report(engine, *, check_host=False, environ=None):
     if kernel == "batched_kv_split4":
         required_files += ("experimental/single_pass/batched_kv_split_bridge.cpp",
             "experimental/single_pass/batched_kv_split_api.h", "experimental/single_pass/kv_split_tiling.h",
-            "experimental/single_pass/kv_split_reduce_api.h")
+            "experimental/single_pass/kv_split_reduce_api.h",
+            "experimental/single_pass/batched_optional_capabilities.h")
     for relative in required_files:
         add("source." + relative, "UNKNOWN" if source is None else
             ("PASS" if (source / relative).is_file() else "BLOCKED"),

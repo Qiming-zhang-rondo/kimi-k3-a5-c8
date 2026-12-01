@@ -26,6 +26,14 @@ QSFA_KV_SPLIT_REDUCE_EXPORT int32_t QsfaSinglePassLaunchKvSplitReduce(
     uint8_t *output, uint8_t *finalMaximum, uint8_t *finalSum,
     uint32_t queryCount, uint32_t splitCount, uint32_t vectorBlocks,
     uint32_t returnStats);
+// Optional head4 candidate: same allocated input layout, coalesced four-head
+// transfers. Empty partial O can be fetched but is masked BEFORE arithmetic.
+// Statistics requests and S1 explicitly use the unchanged original reducer.
+QSFA_KV_SPLIT_REDUCE_EXPORT int32_t QsfaSinglePassLaunchKvSplitReduceHead4(
+    void *stream, uint8_t *partialOutput, uint8_t *maximum, uint8_t *sum,
+    uint8_t *output, uint8_t *finalMaximum, uint8_t *finalSum,
+    uint32_t queryCount, uint32_t splitCount, uint32_t vectorBlocks,
+    uint32_t returnStats);
 #ifdef __cplusplus
 }
 #endif

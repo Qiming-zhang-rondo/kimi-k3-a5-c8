@@ -362,33 +362,55 @@ class RequestTableUploadCacheTests(unittest.TestCase):
         self.step(["a"])
         self.assertEqual(self.copies(),5)
 
-    def test_capture_preserves_upload_nodes_and_disables_future_skips(self):
-        for guard in ("native","vendor"):
-            state = self.new_state()
-            self.step(["a"],state=state)
-            self.step(["a"],state=state)
-            self.assertEqual(self.copies(state),1)
-            if guard == "native": self.native_capture = True
-            else: self.extra.capturing = True
-            self.step(["a"],state=state)
-            self.native_capture,self.extra.capturing = False,False
-            # Future replay may write captured tables without a Python bind.
-            self.step(["a"],state=state)
-            self.step(["a"],state=state)
-            self.assertEqual(self.copies(state),4)
+    def test_native_capture_preserves_upload_nodes_and_disables_future_skips(self):
+        self.step(["a"])
+        self.step(["a"])
+        self.assertEqual(self.copies(),1)
+        self.native_capture = True
+        self.step(["a"])
+        self.native_capture = False
+        # Future replay may write captured tables without a Python bind.
+        self.step(["a"])
+        self.step(["a"])
+        self.assertEqual(self.copies(),4)
+        self.assertTrue(self.state._request_table_capture_seen)
 
-    def test_dummy_padding_invalidates_prior_signature_without_dropping_lease(self):
+    def test_dummy_padding_uploads_transition_then_reuses_without_dropping_lease(self):
         self.step(["a"])
         self.step(["a"])
         self.step([],[-1])
         self.assertEqual(self.state.request_banks.data.tolist(),[-1]*8)
+        self.assertEqual(self.state.request_epochs.data.tolist(),[-1]*8)
         self.assertEqual(self.copies(),2)
         self.step([],[-1])
+        self.assertEqual(self.copies(),2)
         self.step(["a"])
-        self.assertEqual(self.copies(),4)
+        self.assertEqual(self.copies(),3)
         self.step(["a"])
-        self.assertEqual(self.copies(),4)
+        self.assertEqual(self.copies(),3)
         self.assertIn("a",self.state.requests)
+
+    def test_empty_step_reuses_only_after_upload_and_never_across_native_capture(self):
+        self.step([],[-1])
+        self.assertEqual(self.copies(),1)
+        self.step([],[-1])
+        self.assertEqual(self.copies(),1)
+        self.assertEqual(self.state.request_banks.data.tolist(),[-1]*8)
+        self.assertEqual(self.state.request_epochs.data.tolist(),[-1]*8)
+        self.handle = 22
+        self.step([],[-1])
+        self.assertEqual(self.copies(),2)
+        self.native_capture = True
+        self.step([],[-1])
+        self.assertEqual(self.copies(),3)
+        self.native_capture = False
+        self.step([],[-1])
+        self.step([],[-1])
+        self.assertEqual(self.copies(),5)
+        self.step(["a"])
+        self.assertEqual(self.copies(),6)
+        self.assertEqual(self.state.request_banks.data.tolist(),[0,-1,-1,-1,-1,-1,-1,-1])
+        self.assertEqual(self.state.request_epochs.data.tolist(),[1,-1,-1,-1,-1,-1,-1,-1])
 
     def test_unknown_capture_state_never_assumes_prior_graph_nodes_absent(self):
         self.t.npu.is_current_stream_capturing = None
@@ -409,16 +431,22 @@ class RequestTableUploadCacheTests(unittest.TestCase):
         self.step(["a"])
         self.step(["a"])
         self.assertEqual(accesses,[])
-        self.assertEqual(self.copies(),2)
-        self.assertTrue(self.state._request_table_capture_seen)
-        # A later real forward cannot certify that earlier uploads were not
-        # captured. It must keep the original copies, not reuse warmup state.
+        self.assertEqual(self.copies(),1)
+        self.assertFalse(self.state._request_table_capture_seen)
+        # Native capture was definitely false during metadata preparation.
+        # Creating the real forward context later does not invalidate that.
         self.forward_module.is_forward_context_available = lambda:True
         sys.modules["vllm_ascend.ascend_forward_context"]._EXTRA_CTX = self.extra
         self.step(["a"])
+        self.assertEqual(self.copies(),1)
+        self.native_capture = True
+        self.step(["a"])
+        self.native_capture = False
+        self.step(["a"])
         self.assertEqual(self.copies(),3)
+        self.assertTrue(self.state._request_table_capture_seen)
 
-    def test_missing_or_raising_context_availability_keeps_original_uploads(self):
+    def test_missing_or_raising_forward_context_is_not_a_native_capture(self):
         for kind in ("missing","false","raises"):
             with self.subTest(kind=kind):
                 state = self.new_state()
@@ -427,18 +455,30 @@ class RequestTableUploadCacheTests(unittest.TestCase):
                 elif kind == "false":
                     self.forward_module.is_forward_context_available = lambda:False
                 else:
-                    def unavailable():raise AssertionError("context probe unavailable")
+                    def unavailable():raise AssertionError("context probe must not be called")
                     self.forward_module.is_forward_context_available = unavailable
                 self.step(["a"],state=state)
-                self.forward_module.is_forward_context_available = lambda:True
                 self.step(["a"],state=state)
-                self.assertEqual(self.copies(state),2)
-                self.assertTrue(state._request_table_capture_seen)
+                self.assertEqual(self.copies(state),1)
+                self.assertFalse(state._request_table_capture_seen)
+                self.forward_module.is_forward_context_available = lambda:True
 
-    def test_capture_probe_exceptions_do_not_escape_or_hide_real_copy_errors(self):
-        class RacingProxy:
-            def __getattr__(self,name):raise AssertionError("Forward context is not set")
-        sys.modules["vllm_ascend.ascend_forward_context"]._EXTRA_CTX = RacingProxy()
+    def test_logical_vendor_capture_without_native_capture_does_not_disable_reuse(self):
+        # VA sets its logical flag before entering torch.npu.graph. No native
+        # capture means no upload node can have been recorded by this call.
+        self.extra.capturing = True
+        self.step(["a"])
+        self.step(["a"])
+        self.assertEqual(self.copies(),1)
+        self.assertFalse(self.state._request_table_capture_seen)
+        self.native_capture = True
+        self.step(["a"])
+        self.assertTrue(self.state._request_table_capture_seen)
+        self.assertEqual(self.copies(),2)
+
+    def test_native_probe_exceptions_do_not_escape_or_hide_real_copy_errors(self):
+        def unavailable_capture():raise RuntimeError("capture query unavailable")
+        self.t.npu.is_current_stream_capturing = unavailable_capture
         self.step(["a"])
         self.assertEqual(self.copies(),1)
         self.assertTrue(self.state._request_table_capture_seen)
@@ -447,9 +487,9 @@ class RequestTableUploadCacheTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"real upload failed"):
                 self.step(["a"])
         state = self.new_state()
-        sys.modules["vllm_ascend.ascend_forward_context"]._EXTRA_CTX = self.extra
-        def unavailable_capture():raise RuntimeError("capture query unavailable")
-        self.t.npu.is_current_stream_capturing = unavailable_capture
+        self.t.npu.is_current_stream_capturing = lambda:False
+        def unavailable_stream(device):raise RuntimeError("stream query unavailable")
+        self.t.npu.current_stream = unavailable_stream
         self.step(["a"],state=state)
         self.assertEqual(self.copies(state),1)
         self.assertTrue(state._request_table_capture_seen)

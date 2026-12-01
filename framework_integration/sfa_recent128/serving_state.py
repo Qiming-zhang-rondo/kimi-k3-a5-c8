@@ -12,6 +12,7 @@ rejected speculative rows intentionally remain tagged future rows.
 """
 from dataclasses import dataclass, field
 import heapq
+import os
 import sys
 from collections.abc import Mapping
 
@@ -84,7 +85,8 @@ class BoundStep:
 
 class ServingState:
     def __init__(self, *, request_pool_size, max_tokens, max_query_per_request,
-                 device, torch_module=None, request_table_capacity=None, prefix_cache_slots=0):
+                 device, torch_module=None, request_table_capacity=None, prefix_cache_slots=0,
+                 fused_routes=None, route_kernel_factory=None):
         if torch_module is None:
             import torch as torch_module
         self.torch = torch_module
@@ -130,6 +132,21 @@ class ServingState:
         self._rows = t.arange(n, dtype=t.int64, device=device)
         self._mask = t.empty((n,), dtype=t.bool, device=device)
         self._other_mask = t.empty((n,), dtype=t.bool, device=device)
+        if fused_routes is None:
+            setting = os.environ.get("SFA_RECENT128_FUSED_ROUTES", "0")
+            _require(setting in ("0", "1"), "SFA_RECENT128_FUSED_ROUTES must be 0 or 1")
+            fused_routes = setting == "1"
+        _require(type(fused_routes) is bool, "fused_routes must be bool")
+        self.fused_routes = fused_routes
+        self._route_kernel_factory = route_kernel_factory
+        self._fused_route_builder = None
+        if fused_routes:
+            from .serving_routes import PreparedServingRoutes
+            self._fused_route_builder = PreparedServingRoutes(torch_module=t,
+                request_banks=self.request_banks, request_epochs=self.request_epochs,
+                banks=self.token_ring_slots, positions=self.token_positions,
+                epochs=self.token_request_epochs, valid=self.token_valid,
+                indices=self._indices, kernel_factory=route_kernel_factory)
 
     def register_layer(self, layer_key):
         """Allocate before warmup/capture; registration is idempotent."""
@@ -177,7 +194,8 @@ class ServingState:
             max_tokens=owner.max_tokens,
             max_query_per_request=owner.max_query_per_request,
             device=owner.device, torch_module=owner.torch,
-            request_table_capacity=owner.request_table_capacity)
+            request_table_capacity=owner.request_table_capacity,
+            fused_routes=owner.fused_routes, route_kernel_factory=owner._route_kernel_factory)
         lane.pool_owner = owner
         lane.layers = owner.layers
         lane.prefix_cache_slots = owner.prefix_cache_slots
@@ -245,60 +263,42 @@ class ServingState:
         return True
 
     def _table_upload_stream(self):
-        """Return a proven non-capturing current stream, or retain old uploads.
+        """Return a proven non-capturing native stream, or retain old uploads.
 
-        If bind ever runs in capture (or capture state is unknown), permanently
-        keep this lane's original copies. A later graph replay could otherwise
-        write the tables without Python updating its signature. No event/host
-        synchronization is needed: a hit is allowed only on the LAST upload's
-        same stream. A stream change always submits both original copies again.
+        Only the native capture API tells whether this copy can become a Graph
+        node. Metadata is also bound before any vLLM forward context exists;
+        querying VA's lazy _EXTRA_CTX there asserts, and treating that absence
+        as a captured copy disables reuse for the worker's entire lifetime.
+        A real/unknown native capture still permanently disables this lane's
+        reuse: a later replay can write its tables without a Python bind.
         """
         if self._request_table_capture_seen:
             return None
-        npu = getattr(self.torch,"npu",None)
-        capturing = getattr(npu,"is_current_stream_capturing",None)
-        current = getattr(npu,"current_stream",None)
-        module = sys.modules.get("vllm_ascend.ascend_forward_context")
-        context = vars(module).get("_EXTRA_CTX") if module is not None else None
-        forward_module = sys.modules.get("vllm.forward_context")
-        available = (vars(forward_module).get("is_forward_context_available")
-                     if forward_module is not None else None)
-        # _EXTRA_CTX is a lazy proxy in the pinned VA. Even getattr(..., None)
-        # dereferences get_forward_context() and asserts during dummy metadata
-        # construction before set_forward_context(). Probe the real non-lazy
-        # vLLM availability API first; never infer safety from proxy existence.
         try:
-            if not callable(available) or available() is not True:
+            npu = getattr(self.torch, "npu", None)
+            capturing = getattr(npu, "is_current_stream_capturing", None)
+            current = getattr(npu, "current_stream", None)
+            native_capture = capturing() if callable(capturing) else None
+            if type(native_capture) is not bool or native_capture:
                 self._request_table_capture_seen = True
                 return None
-            vendor_capture = getattr(context,"capturing",None)
+            if not callable(current):
+                return None
+            stream = current(self.device)
+            handle = getattr(stream, "npu_stream", None)
+            if (type(handle) is not int or handle < 0
+                    or getattr(stream, "device", None) != self.device):
+                return None
+            return handle
         except Exception:
-            # Optional cache probing only. The original copy_ calls below are
-            # NOT inside this handler and their device errors remain visible.
+            # Only optional probe failures fall back. The actual uploads remain
+            # outside this handler so device copy errors still abort the step.
             self._request_table_capture_seen = True
             return None
-        if not callable(capturing) or type(vendor_capture) is not bool:
-            self._request_table_capture_seen = True  # Unknown past capture is not safe to cache later.
-            return None
-        try:
-            native_capture = capturing()
-        except Exception:
-            self._request_table_capture_seen = True
-            return None
-        if type(native_capture) is not bool or native_capture or vendor_capture:
-            self._request_table_capture_seen = True
-            return None
-        if not callable(current):
-            return None
-        stream = current(self.device)
-        handle = getattr(stream,"npu_stream",None)
-        if type(handle) is not int or handle < 0 or getattr(stream,"device",None) != self.device:
-            return None
-        return handle
 
     def _upload_request_tables(self, leases):
         stream = self._table_upload_stream()
-        eligible = stream is not None and bool(leases)
+        eligible = stream is not None
         signature = None
         if eligible:
             padding = self.request_table_capacity - len(leases)
@@ -308,7 +308,8 @@ class ServingState:
             self.request_table_reuses = getattr(self, "request_table_reuses", 0) + 1
             return
         # Invalidate BEFORE mutation/copy so an exception cannot certify an
-        # incomplete upload. Dummy rows always restore the full padded tables.
+        # incomplete upload. Empty steps use the same exact all-minus-one padded
+        # signature: entering/leaving padding uploads, repeated idle steps reuse.
         self._request_table_signature = self._request_table_stream = None
         self._banks_host.fill_(-1)
         self._epochs_host.fill_(-1)
@@ -364,6 +365,27 @@ class ServingState:
         t = self.torch
         banks, pos, epochs, active = self._views[count]
         idx, mask, other = self._indices[:count], self._mask[:count], self._other_mask[:count]
+        if self._fused_route_builder is not None:
+            # Keep ownership/birth/tail validation and request-table upload
+            # above unchanged. Only the following device route arithmetic is
+            # replaced; outputs retain their exact preallocated addresses.
+            from .serving_routes import RouteBuildError
+            if valid is not None:
+                _require(valid.dtype == t.bool, "valid must be a device BOOL [token_count]")
+            if num_actual_tokens is not None:
+                _positive("num_actual_tokens", num_actual_tokens, 0)
+            elif valid is None:
+                _require(token_to_req is None,
+                         "Direct token_to_req routes need device valid or scheduler num_actual_tokens")
+            try:
+                self._fused_route_builder.build(positions=positions,
+                    query_start_loc=query_start_loc, token_to_req=token_to_req, valid=valid,
+                    num_actual_tokens=num_actual_tokens, requests=len(ids), count=count)
+            except RouteBuildError as error:
+                raise ServingStateError(str(error)) from error
+            self.step = BoundStep(count, ids, banks, pos, epochs, active,
+                                  self.request_banks, self.request_epochs, leases)
+            return self.step
         if token_to_req is None:
             _require(query_start_loc is not None and
                      tuple(query_start_loc.shape) == (len(ids) + 1,),
@@ -402,6 +424,14 @@ class ServingState:
         self.step = BoundStep(count, ids, banks, pos, epochs, active,
                               self.request_banks, self.request_epochs, leases)
         return self.step
+
+    def route_configuration(self):
+        """Host-only candidate identity; Python counts do not prove replay."""
+        if self._fused_route_builder is None:
+            return dict(enabled=False, implementation="original_torch_routes",
+                        activation="SFA_RECENT128_FUSED_ROUTES", performance_claim=False)
+        return dict(self._fused_route_builder.configuration(), enabled=True,
+                    activation="SFA_RECENT128_FUSED_ROUTES", recent_replay_proven=False)
 
     def binding(self, layer_key, token_rows=None):
         _require(self.step is not None, "Runner must bind the current step before a layer executes")
