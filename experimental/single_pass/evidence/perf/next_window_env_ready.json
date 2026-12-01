@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-01 16:30",
+  "status": "NEXT_WINDOW_ENVIRONMENT_READY",
+  "machine_state": "Released — no NPU window. All NPU-free preparation completed on both nodes.",
+
+  "ready_items": {
+    "candidate_branch": "sfa-e2e-perf-candidate @ 81645f3 pulled to both nodes' repo (/tmp/sfa_merge_src_upload)",
+    "candidate_overlay": "Python candidates (idle-scan skip, H2D upload reuse, redundant-where removal) deployed to both nodes' overlay (40 files)",
+    "prefetch_library": "Built in SEPARATE dir /tmp/hot128_serving/reader-build-prefetch on both nodes. VERIFIED: TagPrefetchEnabled()=1, AbiVersion()=2, TilingBytes()=112, BuffersBytes()=160",
+    "s4_baseline_lib": "UNTOUCHED at /tmp/hot128_serving/reader-build (read-only baseline per task doc)",
+    "build_recipe": "cmake -DASC_DIR=/usr/local/Ascend/cann-9.2.1/aarch64-linux/lib64/cmake -DCMAKE_ASC_ARCHITECTURES=dav-3510 -DQSFA_BUILD_KV_SPLIT=ON -DQSFA_BUILD_BATCHED_SERVING=ON -DQSFA_BUILD_BATCHED_KV_SPLIT=ON -DQSFA_BATCHED_PREFETCH_TAGS=ON + LIBRARY_PATH=cann-9.2.1/aarch64-linux/lib64"
+  },
+
+  "build_notes": [
+    "Fresh cmake configure requires ASC_DIR + CMAKE_ASC_ARCHITECTURES=dav-3510 (CMakeLists.txt:3 find_package ASC and :21 arch check) — the copied-cache rebuild silently DROPPED -D options (cache dir mismatch error swallowed them); verified via Enabled()=0 then rebuilt fresh",
+    "Smoke interface confirmed: run_batched_smoke.py --library-dir ... --kernel batched_kv_split4 --graph --poison-invalid-topk [--topk-prefix 0|257] [--heads real-local-H] [--case b1_q1..b8_q4]"
+  ],
+
+  "next_window_plan": [
+    "Phase 1 (both libs x 3 topk variants): smoke gate on 178",
+    "Phase 2 (user starts services, all params matched with OFF, NO profiler during measurement): aiperf",
+    "Phase 3 (separate diagnostic window): 0.5s trace with 3-request step accumulation (delay_iterations=100)"
+  ]
+}
