@@ -1,0 +1,20 @@
+{
+  "date": "2026-12-01 16:55",
+  "status": "FATAL_CANDIDATE2_CRASH_ON_D_GRAPH_CAPTURE",
+  "branch": "sfa-e2e-perf-2cc1723 @ 81645f3 (candidate overlay deployed)",
+  "node": "D (178), FULL_DECODE_ONLY graph capture phase (dummy_run), first service start with candidate overlay",
+
+  "error": "AssertionError: Forward context is not set. Please use `set_forward_context` to set the forward context.",
+
+  "crash_chain": "compile_or_warm_up_model -> capture_model -> _warmup_and_capture -> _dummy_run -> _build_attention_metadata -> sfa_v1.build -> serving_runner.py:243 metadata_build -> bind_metadata:129 -> serving_state.py:343 bind_step -> _upload_request_tables:280 -> _table_upload_stream:263 -> getattr(context, 'capturing', None) -> AscendForwardContext.__getattr__ -> _ctx() -> get_forward_context() -> assert _forward_context is not None FAILS",
+
+  "root_cause_analysis": "The NEW candidate-2 code (_table_upload_stream in serving_state.py:263) calls getattr(context, 'capturing', None) intending a safe capture check. But context is the AscendForwardContext LAZY PROXY — getattr triggers __getattr__ which dereferences the forward context, which is NOT SET during dummy_run (graph capture warmup). The 'safe' getattr is not safe: the proxy explodes before returning None.",
+
+  "why_smoke_missed_it": "run_batched_smoke tests the kernel/bridge in isolation — it does NOT run the vllm dummy_run/graph-capture path where the forward context is unset.",
+
+  "fix_request": "The capture check in _table_upload_stream (and any similar context access in the new upload-reuse code) must not dereference the forward context when it is unset. Options: check the vendor capture state from a non-lazy source, or guard with try/except around get_forward_context, or check runner state instead. The original vendor code path this replaced did not access the context here.",
+
+  "current_state": "D crashed at startup (16:49). P likely started (eager, no graph capture on P). Services down on D. Candidate overlay active on both nodes; prefetch lib built and smoke-passed (22/22, 18/18, 18/18 + S4 control 22/22).",
+
+  "isolation_option_while_fixing": "Main-branch overlay (2cc1723 Python, no candidates 1-2) + candidate prefetch .so (kernel items 3-4 active, same ABI2) would isolate kernel-only changes while Python fix is prepared — if you confirm ABI/compatibility."
+}
