@@ -1,0 +1,32 @@
+{
+  "date": "2026-12-01 20:15",
+  "status": "HOST_REDUCE_BRANCH_BUILT_AND_SMOKE_PASSED",
+  "branch": "sfa-host-reduce-next @ 3efade7",
+
+  "build_fix_applied": {
+    "bug": "batched_kv_split_wrapper.asc:97 called QsfaSinglePassLaunchKvSplitReduceHead4 but the wrapper did not include kv_split_reduce_api.h (where both reducer declarations live). ASC compile failed: 'use of undeclared identifier'",
+    "fix": "Added #include \"kv_split_reduce_api.h\" after the batched_kv_split_api.h include (line 11). Please carry this include into the branch."
+  },
+
+  "build_config": "cmake -DASC_DIR=.../cann-9.2.1/aarch64-linux/lib64/cmake -DCMAKE_ASC_ARCHITECTURES=dav-3510 -DQSFA_BUILD_KV_SPLIT=ON -DQSFA_BUILD_BATCHED_SERVING=ON -DQSFA_BUILD_BATCHED_KV_SPLIT=ON -DQSFA_BATCHED_PREFETCH_TAGS=ON -DQSFA_BATCHED_REDUCE_HEAD4=ON",
+
+  "markers_verified": {
+    "QsfaBatchedKvSplitReduceHead4Enabled()": 1,
+    "QsfaBatchedKvSplitTagPrefetchEnabled()": 1,
+    "QsfaBatchedKvSplitAbiVersion()": 2
+  },
+
+  "smoke_results_no_services": {
+    "default_matrix": "DEVICE_BATCHED_READER_VALIDATED 22/22",
+    "topk_prefix_0": "DEVICE_BATCHED_READER_VALIDATED 18/18",
+    "topk_prefix_257": "DEVICE_BATCHED_READER_VALIDATED 18/18",
+    "flags": "--graph --poison-invalid-topk, library-dir reader-build-hostreduce"
+  },
+
+  "not_yet_tested": [
+    "Python serving switches SFA_RECENT128_FUSED_ROUTES=1 and SFA_RECENT128_FUSED_QUERY_PACK=1 need the serving path (services) — not exercised by smoke",
+    "A5 serving performance: user will schedule clean benchmark when ready"
+  ],
+
+  "note": "Git fetch on 178 intermittently failed DNS (proxy flaky) — branch synced via git bundle from 209."
+}
