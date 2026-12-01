@@ -1,0 +1,30 @@
+{
+  "date": "2026-12-01 15:45",
+  "status": "S4_SERVING_DEPLOYED_AND_MEASURED",
+  "summary": "S4 (batched_kv_split4) deployed to serving and traced under real benchmark load (aiperf 50-request run in progress). Reader combined cost dropped 29%.",
+
+  "v4_before": {
+    "kernel": "qsfa_recent128_batched_serving",
+    "count": 243, "avg_us": 154.77, "total_us": 37608, "ratio_pct": 26.5,
+    "per_step_ms": 12.4
+  },
+  "s4_after": {
+    "kernel": "qsfa_recent128_batched_kv_split_attention",
+    "count": 243, "avg_us": 90.86, "total_us": 22079, "ratio_pct": 16.2,
+    "reduce_kernel": "qsfa_kv_split_reduce_fp32_states",
+    "reduce_count": 243, "reduce_avg_us": 18.85, "reduce_total_us": 4581, "reduce_ratio_pct": 3.4,
+    "combined_avg_us": 109.7, "combined_ratio_pct": 19.6,
+    "per_step_ms": 8.9
+  },
+  "improvement": {
+    "per_launch_pct": -29.2,
+    "per_step_ms_saved": 3.5,
+    "expected_tpot": "23.5ms -> ~20ms (aiperf verification in progress)"
+  },
+
+  "notes": [
+    "Trace captured during real benchmark load (delay_iterations=100 required 3 requests to accumulate 100+ worker steps)",
+    "S4 in-serving 109.7us vs test 50.48us: the in-serving 2.2x factor persists (B1 serving vs test batch, larger C4 cache context 13500 vs 3790, scattered gather)",
+    "Remaining gap vs OFF baseline TPOT 14.6ms: reader 8.9ms/step vs native ~6.5ms — further reader optimization still valuable (hot-window caching, skip cold merge when query fits hot window)"
+  ]
+}
