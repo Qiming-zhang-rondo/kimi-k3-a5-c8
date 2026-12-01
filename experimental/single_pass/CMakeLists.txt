@@ -30,9 +30,16 @@ foreach(path "${CMAKE_ASC_COMPILER}" "${SFA_ASC_ROOT}")
 endforeach()
 find_path(ACL_INCLUDE acl/acl.h PATHS "${SFA_SDK_ROOT}/aarch64-linux/include" "${SFA_SDK_ROOT}/include" NO_DEFAULT_PATH)
 find_library(ACL_LIBRARY ascendcl PATHS "${SFA_SDK_ROOT}/aarch64-linux/lib64" "${SFA_SDK_ROOT}/lib64" NO_DEFAULT_PATH)
+find_library(ASCENDC_RUNTIME_LIBRARY ascendc_runtime PATHS
+    "${SFA_SDK_ROOT}/aarch64-linux/lib64" "${SFA_SDK_ROOT}/lib64"
+    "${SFA_ASC_ROOT}/lib64" "${SFA_ASC_ROOT}/lib" NO_DEFAULT_PATH)
 if(NOT ACL_INCLUDE OR NOT ACL_LIBRARY)
     message(FATAL_ERROR "No matched ACL headers/library in SFA_SDK_ROOT")
 endif()
+if(NOT ASCENDC_RUNTIME_LIBRARY)
+    message(FATAL_ERROR "No ascendc_runtime library inside the selected SDK. Check SFA_SDK_ROOT/SFA_ASC_ROOT; do not link another CANN installation via LIBRARY_PATH.")
+endif()
+message(STATUS "Matched ASC runtime: ${ASCENDC_RUNTIME_LIBRARY}")
 add_library(qsfa_recent128_direct SHARED single_pass_wrapper.asc original_c4_wrapper.asc
     routed_single_pass_wrapper.asc fast_pair_single_pass_wrapper.asc early_hot_single_pass_wrapper.asc
     load_tile8_single_pass_wrapper.asc load_stride416_single_pass_wrapper.asc
@@ -65,5 +72,9 @@ foreach(suffix "" "/include" "/include/basic_api" "/include/adv_api" "/include/i
         target_include_directories(qsfa_recent128_direct PRIVATE "${SFA_ASC_ROOT}${suffix}")
     endif()
 endforeach()
-target_link_libraries(qsfa_recent128_direct PRIVATE m "${ACL_LIBRARY}" ascendc_runtime)
+target_link_libraries(qsfa_recent128_direct PRIVATE m "${ACL_LIBRARY}" "${ASCENDC_RUNTIME_LIBRARY}")
+message(STATUS "QSFA capabilities: BATCHED_SERVING=${QSFA_BUILD_BATCHED_SERVING}; KV_SPLIT=${QSFA_BUILD_KV_SPLIT}; BATCHED_KV_SPLIT=${QSFA_BUILD_BATCHED_KV_SPLIT}")
+if(NOT QSFA_BUILD_BATCHED_KV_SPLIT)
+    message(STATUS "batched_kv_split4 is NOT included. Enable all three QSFA_BUILD_* options explicitly for the isolated S4 candidate.")
+endif()
 message(STATUS "Legacy ABI1 preserved; optional KV-split ABI2/112B; no device validation claimed")

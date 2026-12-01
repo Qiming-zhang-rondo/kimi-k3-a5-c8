@@ -74,6 +74,18 @@ def _probe_library(path, kernel="batched_v4"):
     if version() != 1 or size() != 160:
         raise RuntimeError("Reader requires additive serving ABI1/160B")
     if kernel == "batched_kv_split4":
+        names = ("QsfaBatchedKvSplitAbiVersion", "QsfaBatchedKvSplitBuffersBytes",
+                 "QsfaBatchedKvSplitTilingBytes", "QsfaBatchedKvSplitLaunch")
+        missing = [name for name in names if not hasattr(handle, name)]
+        if missing:
+            raise RuntimeError(
+                "Selected batched_kv_split4 but library " + str(Path(path).resolve()) +
+                " lacks exports: " + ", ".join(missing) +
+                ". Build in an isolated directory with -DQSFA_BUILD_BATCHED_KV_SPLIT=ON "
+                "-DQSFA_BUILD_KV_SPLIT=ON -DQSFA_BUILD_BATCHED_SERVING=ON "
+                "-DCMAKE_ASC_ARCHITECTURES=dav-3510 using the matched SDK/compiler, "
+                "then point library_dir at that validated build. Do not reuse a previously "
+                "loaded worker or silently switch the reader to batched_v4.")
         for name, expected in (("QsfaBatchedKvSplitAbiVersion", 2), ("QsfaBatchedKvSplitBuffersBytes", 160),
                                ("QsfaBatchedKvSplitTilingBytes", 112)):
             function = getattr(handle, name)

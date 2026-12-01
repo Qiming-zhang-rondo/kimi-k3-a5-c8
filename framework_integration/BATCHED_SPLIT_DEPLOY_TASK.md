@@ -12,6 +12,31 @@
 
 ## 1. 独立构建，先别加载模型
 
+### 2cd2cfb 后续：链接路径与库保护
+
+报告已确认新库编译成功、四项导出存在并同步两节点；这不等于已通过设备测试。本次CMake改为从选定`SFA_SDK_ROOT`/`SFA_ASC_ROOT`查找`ascendc_runtime`，用绝对路径链接；找不到则在configure阶段直接报错。无需靠全局`LIBRARY_PATH`碰巧选库，也不要混用9.1/9.2等安装。
+
+标准流程固定为：读取工作build的`CMakeCache.txt`获得真实SDK、ASC编译器、ASC包搜索路径/工具链；在**全新build目录**沿用这些参数，明确打开下面三项能力及dav-3510架构；构建、检查导出/ABI、独立NPU数学/Graph验证；通过后生成指向新目录的P/D候选JSON，由用户启动。若使用容器`docker exec`，在该shell中显式沿用这套匹配SDK环境，不能假设交互shell的bashrc已执行。新库启动和加载仍需要原来已验证的CANN运行环境。
+
+CMake/Make不保证原地重链失败后保留旧.so。**不要原地重建工作目录，也不要仅依赖备份后覆盖**；新build目录失败不影响工作库，配置路径切换才是发布动作。已经覆盖的库先保留其SHA/构建记录，不在活worker中反复替换文件或假设同路径重编就会热更新。两端当前工作库若已是新库，仍先执行下面独立门禁，未通过不启服务性能测试。
+
+### 73b09aa 构建报错的直接处理
+
+`undefined symbol: QsfaBatchedKvSplitAbiVersion` 表示实际加载的库尚未编入新batched入口，不是Attention数值错误。`QsfaSinglePassKvSplit*`是旧B1接口，不能代替`QsfaBatchedKvSplit*`。新增选项仍默认OFF，以保留原工作构建；候选显式开ON，不必升级CANN或修改APC/Graph/MTP配置。
+
+内网agent沿用已验证的SDK、ASC编译器和其余编译参数，自主在**新build目录**构建。不要覆盖正在工作的`/tmp/hot128_serving/reader-build`或已加载的.so。明确追加下列参数，避免CMake旧cache中有依赖项OFF：
+
+```text
+-DQSFA_BUILD_BATCHED_KV_SPLIT=ON
+-DQSFA_BUILD_KV_SPLIT=ON
+-DQSFA_BUILD_BATCHED_SERVING=ON
+-DCMAKE_ASC_ARCHITECTURES=dav-3510
+```
+
+配置日志必须显示三项能力ON；然后`cmake --build 新build目录 --target qsfa_recent128_direct -j16`。编后先用`nm -D --defined-only 新build目录/libqsfa_recent128_direct.so`检查四个`QsfaBatchedKvSplit*`导出及原`QsfaBatchedServing*`fallback导出，再执行下面的独立数学/Graph门禁。可直接复用`serving_preflight._probe_library(新库路径, "batched_kv_split4")`查询ABI（只查询host能力，不调用Launch）。两节点部署文件必须SHA一致，且各自SDK匹配。
+
+**不要编完立即重启服务**。独立门禁通过后再准备候选配置，最后由用户手动启动；禁止agent自动重启P/D。如果三项ON且构建成功后仍缺符号，检查正在读取的.so绝对路径、SHA和链接日志，不重复切换Python配置掩盖库错位。返回编译退出码、能力检查、独立用例结果和库SHA即可，不上传大dump。
+
 保留工作库，在新目录沿用已验证的SDK与ASC编译器；不改CANN/vendor、不升级、不覆盖现有.so。CMake配置`CMAKE_ASC_ARCHITECTURES=dav-3510`，显式启用：
 
 ```text

@@ -43,13 +43,20 @@ class ServingSplitSelectionTests(unittest.TestCase):
                QsfaBatchedServingLaunch=forbidden)
         with patch.object(module.ctypes,'CDLL',return_value=old):
             self.assertIn('ABI1',module._probe_library('/not-loaded-here'))
-            with self.assertRaises(AttributeError):module._probe_library('/not-loaded-here','batched_kv_split4')
+            with self.assertRaisesRegex(RuntimeError,'QSFA_BUILD_BATCHED_KV_SPLIT=ON') as error:
+                module._probe_library('/not-loaded-here','batched_kv_split4')
+            self.assertIn('/not-loaded-here',str(error.exception))
+            self.assertIn('QsfaBatchedKvSplitLaunch',str(error.exception))
         old.QsfaBatchedKvSplitAbiVersion=constant(2)
         old.QsfaBatchedKvSplitBuffersBytes=constant(160)
         old.QsfaBatchedKvSplitTilingBytes=constant(112)
         old.QsfaBatchedKvSplitLaunch=forbidden
         with patch.object(module.ctypes,'CDLL',return_value=old):
             self.assertIn('ABI2',module._probe_library('/not-loaded-here','batched_kv_split4'))
+            del old.QsfaBatchedKvSplitLaunch
+            with self.assertRaisesRegex(RuntimeError,'lacks exports: QsfaBatchedKvSplitLaunch'):
+                module._probe_library('/not-loaded-here','batched_kv_split4')
+            old.QsfaBatchedKvSplitLaunch=forbidden
             old.QsfaBatchedKvSplitTilingBytes=constant(72)
             with self.assertRaises(RuntimeError):module._probe_library('/not-loaded-here','batched_kv_split4')
 
