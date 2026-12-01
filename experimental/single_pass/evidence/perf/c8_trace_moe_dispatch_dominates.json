@@ -1,0 +1,31 @@
+{
+  "date": "2026-12-01 17:20",
+  "status": "C8_TRACE_BOTTLENECK_SHIFTS_TO_MOE_DISPATCH",
+  "context": "User running c8 aiperf (confirmed). Trace captured DURING the c8 run (profiler pollution applies to this benchmark run's numbers — a clean rerun needed for official results). Candidate 84cf181 deployed (fix verified: D graph capture passed, service running).",
+
+  "c8_trace_top": {
+    "MoeDistributeDispatchV3": "234 launches, 477.63us avg, 111765us total, 43.1% — DOMINANT. Was 19.05us/3.3% in the c1 S4 trace (25x per-launch increase at c8)",
+    "qsfa_recent128_batched_kv_split_attention": "243 launches, 83.79us avg, 20361us total, 7.86%",
+    "MoeDistributeCombineV3": "234 launches, 80.57us avg, 18853us total, 7.27%",
+    "GroupedMatmulSwigluQuantV2": "234, 74.10us, 17339us, 6.69%",
+    "QuantBatchMatmulV3": "795, 17.22us, 13690us, 5.28%",
+    "qsfa_kv_split_reduce_fp32_states": "243, 18.72us, 4549us, 1.76%"
+  },
+
+  "reader_improvement_at_c8": {
+    "c1_S4": "90.86 + 18.85 = 109.7us combined, 19.6% of device time",
+    "c8_candidate": "83.79 + 18.72 = 102.5us combined, 9.6% of device time",
+    "notes": "Reader per-launch at c8 (8 requests batched) is NEARLY FLAT vs c1 — batch amortization works. Candidate-3 mask removal visible: 90.86 -> 83.79us. The 2.2x in-serving penalty hypothesis (B1 vs B4 test batch) is now strongly supported: at c8 the reader approaches the historical multi-request test conditions."
+  },
+
+  "moe_dispatch_analysis": "DP8 all-to-all: at c1 only 1 rank active (dispatch 19us); at c8 all 8 ranks dispatch simultaneously (477us) — 25x per-launch explosion from cross-rank contention. 477us x 78 MoE layers ~= 37ms/step dominating c8 TPOT. This is framework MoE communication, NOT our reader — both ON and OFF pay it.",
+
+  "implications": [
+    "1. At c8, hot128's relative penalty shrinks (reader 19.6% -> 9.6% of device time)",
+    "2. c8 ON vs OFF comparison expected much closer than c1's +53% TPOT",
+    "3. The user runs OFF at c8 next for the fair pair; clean (no-profiler) reruns needed for official numbers",
+    "4. Further reader optimization has bounded value at c8 — the MoE dispatch wall is the target for c8 TPOT"
+  ],
+
+  "pollution_disclosure": "This trace was captured during the user's c8 benchmark run (start_profile 17:13, stop 17:13+8s). The aiperf_2026-12-01_17-10-45 numbers include profiler overhead."
+}
