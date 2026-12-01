@@ -1,0 +1,39 @@
+{
+  "date": "2026-12-01 09:30",
+  "status": "TPOT_DEGRADATION_ANALYSIS_REQUEST",
+  "benchmark": "aiperf via proxy (P->D full chain), concurrency 1, 50 requests, ISL 13513 (11452+2048 shared), OSL 720, ignore_eos",
+  "duration": "1046.47 sec total, 20.9 sec/request",
+
+  "per_request_breakdown": {
+    "TTFT_first_token": "4.03s (19%)",
+    "decode_720_tokens": "16.9s (81%, 23.5ms/token)"
+  },
+
+  "bottleneck_1_TTFT_4s": {
+    "root_cause": "chunk=1024 (ring memory workaround: 32 pools x maxQ=1024). 13513-token prompt = 14 forward passes vs original C4 chunk=32000 = 1 pass. 14x more prefill steps.",
+    "per_chunk": "~288ms per 1024-token chunk",
+    "fix": "Ring redesign (lazy/shared pools) to support chunk=32000 — already reported as top priority"
+  },
+
+  "bottleneck_2_TPOT_23.5ms": {
+    "measured": "inter_token_latency: 23.5ms = ~42.5 t/s/user decode speed",
+    "user_observation": "TPOT feels WORSE than pure C4 baseline",
+    "possible_causes": [
+      "1. hot128 reader per-layer per-step overhead: BF16 hot window (128 tokens) + C4 cold merge vs pure C4 read — extra kernel work per attention layer per decode step",
+      "2. BF16 ring write per decode step overhead",
+      "3. Reader possibly NOT captured in Graph: D uses FULL_DECODE_ONLY cudagraph mode. If the hot128 reader is not graph-captured, each layer falls back to eager execution → per-layer eager overhead per decode step",
+      "4. speculative decoding: D has num_speculative_tokens=3 (MTP), acceptance rate affects effective TPOT"
+    ],
+    "question": "Which cause dominates the TPOT degradation? How to verify: (a) check if reader runs inside graph capture or eager fallback, (b) profile per-layer step time hot128 vs pure C4, (c) does the new one-launch Triton capture/restore (from 5d90368) help the reader enter Graph?"
+  },
+
+  "throughput_data": {
+    "prefill_throughput_per_user": "3350 t/s (chunk=1024 prefill speed)",
+    "inter_token_latency": "23.5ms",
+    "output_token_throughput": "34.4 t/s",
+    "e2e_output_token_throughput_per_user": "43.5 t/s",
+    "reasoning_tokens": "~524/request (model reasons during decode)"
+  },
+
+  "request": "Please analyze TPOT degradation root cause. Priority: (1) is the hot128 reader graph-captured or eager per layer? (2) quantify per-layer reader overhead vs pure C4, (3) does 5d90368 Triton capture/restore fix the graph integration? (4) any other decode-step overhead from ring write / BF16 transfer?"
+}
