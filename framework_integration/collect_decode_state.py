@@ -1,0 +1,102 @@
+"""Read-only callback for the project's existing real-worker collective RPC.
+
+No Torch/vendor imports, device operations, host synchronization or hooks.
+Captured graph buckets are configuration evidence, NOT recent replay evidence.
+A fresh standalone interpreter cannot inspect a running HTTP server's workers.
+"""
+from collections import Counter
+from dataclasses import is_dataclass, fields
+import hashlib
+from pathlib import Path
+import sys
+
+
+def _scalar(value):
+    if value is None or type(value) in (str,int,float,bool):return value
+    name=getattr(value,"name",None)
+    return name if type(name) is str else type(value).__module__+"."+type(value).__qualname__
+
+
+def _bucket(key):
+    if is_dataclass(key):
+        return {field.name:_scalar(getattr(key,field.name)) for field in fields(key)}
+    if type(key) in (str,int,float,bool):return key
+    return {"type":type(key).__module__+"."+type(key).__qualname__}
+
+
+def _wrapper(value):
+    if value is None:return {"status":"ABSENT"}
+    result={"type":type(value).__module__+"."+type(value).__qualname__,
+            "runtime_mode":_scalar(getattr(value,"runtime_mode",None)),
+            "recent_replay_proven":False}
+    for attribute,proof in (("concrete_aclgraph_entries","aclgraph"),("entries","capture")):
+        entries=getattr(value,attribute,None)
+        if type(entries) is not dict:continue
+        result[attribute]=[{"bucket":_bucket(key),"captured":getattr(entry,proof,None) is not None}
+                           for key,entry in entries.items()]
+    return result
+
+
+def collect_live_decode_state(worker):
+    """Pass to the already-supported worker RPC; never create a new engine."""
+    runner=getattr(worker,"model_runner",None)
+    if runner is None:
+        return {"status":"UNKNOWN_NO_MODEL_RUNNER","recent_replay_proven":False}
+    vc=getattr(runner,"vllm_config",None)
+    drafter=getattr(runner,"drafter",None)
+    result=dict(status="LIVE_METADATA_ONLY",recent_replay_proven=False,
+        target=_wrapper(getattr(runner,"model",None)),
+        draft_runnable=_wrapper(getattr(drafter,"_runnable",None)),
+        draft_model=_wrapper(getattr(drafter,"model",None)),
+        observability_cudagraph_metrics=_scalar(getattr(getattr(vc,"observability_config",None),"cudagraph_metrics",None)),
+        configured_cudagraph_mode=_scalar(getattr(getattr(vc,"compilation_config",None),"cudagraph_mode",None)),
+        configured_speculative_tokens=_scalar(getattr(getattr(vc,"speculative_config",None),"num_speculative_tokens",None)),
+        states=[],errors=[])
+    module=sys.modules.get("sfa_recent128.serving_runtime")
+    if module is None:
+        result["overlay_module_status"]="NOT_LOADED"
+        return result
+    result["overlay_module_status"]="LOADED"
+    source=getattr(module,"__file__",None)
+    if type(source) is str:
+        result["module_path"]=source
+        try:result["disk_source_sha256"]=hashlib.sha256(Path(source).read_bytes()).hexdigest()
+        except OSError as error:result["errors"].append(type(error).__name__)
+    result["disk_hash_proves_loaded_code_identity"]=False
+    states=getattr(module,"_STATES",None)
+    if type(states) is not dict:
+        result["errors"].append("Loaded overlay has no reviewed _STATES registry")
+        return result
+    seen=set()
+    for state in states.values():
+        owner=getattr(state,"pool_owner",state)
+        if id(owner) in seen:continue
+        seen.add(id(owner))
+        runtimes=getattr(owner,"runtime_layers",())
+        producers=Counter();controllers=[];libraries={}
+        for runtime in runtimes:
+            producers[_scalar(getattr(runtime,"producer_kind",None))]+=1
+            controller=getattr(runtime,"native_controller",None)
+            # Reviewed configuration() only summarizes host plans and CP sizes.
+            describe=getattr(controller,"configuration",None)
+            if callable(describe):
+                detail=describe()
+                if detail not in controllers:controllers.append(detail)
+            reader=getattr(runtime,"reader",None)
+            identity=getattr(getattr(reader,"bridge",None),"_serving_build_identity",None)
+            if type(identity) is dict:
+                digest=identity.get("library_sha256")
+                if type(digest) is str:libraries[digest]=identity.get("library")
+        item=dict(layers=len(runtimes),producer_kinds=dict(producers),
+            request_pool_size=getattr(owner,"request_pool_size",None),
+            max_tokens=getattr(owner,"max_tokens",None),
+            max_query_per_request=getattr(owner,"max_query_per_request",None),
+            ring_capacity=getattr(owner,"capacity",None),
+            prefix_cache_slots=getattr(owner,"prefix_cache_slots",0),
+            native_controllers=controllers,libraries=libraries,
+            python_read_counts_prove_replay=False)
+        prefix=getattr(owner,"prefix_worker",None)
+        if prefix is not None and callable(getattr(prefix,"diagnostics",None)):
+            item["prefix"]=prefix.diagnostics()
+        result["states"].append(item)
+    return result

@@ -1,0 +1,30 @@
+{
+  "version": "ee90990-source-review-v1",
+  "date": "2026-12-01",
+  "reviewed_commit": "ee90990cff61f13a427784f578ba425ba11cc7d2",
+  "reviewed_runtime_candidate": "5d90368e8ca52a0e47ee8246a4238fdb6835a339",
+  "actual_deployed_commit": "UNKNOWN",
+  "measured_tpot_ms": 23.5,
+  "same_condition_c4_baseline": "MISSING",
+  "dominant_cause": "UNDETERMINED",
+  "confirmed_source_facts": [
+    "serving batched_v4 is the single mixed-precision reader, not old two-attention path",
+    "no silent capture-to-eager fallback in warmed ServingRuntime.read",
+    "FULL_DECODE_ONLY configuration does not prove actual request replay",
+    "APC Triton capture/restore does not enable reader graph integration",
+    "normal PD BF16 transfer occurs at request handoff, not every output token",
+    "request bank/epoch table H2D happens per metadata bind, not per attention layer"
+  ],
+  "unproven_claims": [
+    "all TTFT caused by14prefillchunks",
+    "288ms is measured per-chunk compute",
+    "23.5ms is slower than matched pureC4",
+    "reader was eager in this measurement",
+    "this benchmark exercised5d90368"
+  ],
+  "next_task": "framework_integration/DECODE_PERF_REVIEW_TASK.md",
+  "runtime_modified": false,
+  "service_actions": false,
+  "npu_runs": 0,
+  "host_callback_tests": 3
+}
