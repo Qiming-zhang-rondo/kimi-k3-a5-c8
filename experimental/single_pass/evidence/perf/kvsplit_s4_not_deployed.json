@@ -1,0 +1,17 @@
+{
+  "date": "2026-12-01 14:45",
+  "status": "OPTIMIZATION_OPPORTUNITY_S4_KVSPLIT_NOT_DEPLOYED",
+  "summary": "The KV-split S4 kernel (50.48us, 38% faster than V4) was measured and validated in earlier development but NEVER deployed to serving. Serving uses batched_v4 (82us in test, 155us in serving).",
+
+  "evidence": {
+    "kv_split_success_json": "w128_split4: V4 81.99us -> kvsplit 50.48us (ratio 0.616, -38%). vs installed two-pass 107.29us: 53% faster. Note: 'KV-split S4 (16 AIC) W128 = 50.48us. Massive improvement from V4 82us.'",
+    "serving_reader_line_106": "'Serving uses the explicit batched_v4 entry; it does not claim batched kv_split4' — S4 explicitly NOT wired into serving",
+    "config": "run scripts have single_pass_kernel: batched_v4",
+    "serving_trace": "qsfa_recent128_batched_serving at 155us/launch in serving (26.5% of device time, 12.4ms/step)"
+  },
+
+  "discrepancy_also_found": "Serving shows 155us vs the V4 test's 82us (2x). Test used shape [4,64,576...context 3790, top 2048] — possibly batch 4. Serving decode is B1 (concurrency 1). Also serving context ~13500 vs test 3790 (3.5x bigger C4 cache -> more scattered gather). Needs investigation but S4 deployment alone should help.",
+
+  "request": "Wire the KV-split S4 (kv_split4) kernel into the serving path: (1) verify libqsfa_recent128_direct.so exports the kv_split4 batched entry, (2) add serving support in serving_reader.py (config single_pass_kernel: kv_split4 or auto), (3) expected: reader 155us -> ~75-95us in serving (S4 measured 50us at test conditions; even with the in-serving 2x factor, ~100us — still -35%)",
+  "expected_impact": "Reader is 12.4ms/step (26.5%). At S4 serving-estimated ~100us/launch: 8.1ms/step. TPOT 23.5ms -> ~19.2ms (-18%). At ideal 50us: 4ms/step, TPOT -> ~15ms (near OFF baseline 14.6ms)."
+}
