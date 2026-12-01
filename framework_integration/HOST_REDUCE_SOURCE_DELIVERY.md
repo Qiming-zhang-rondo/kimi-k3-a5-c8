@@ -2,6 +2,12 @@
 
 用户明确不再为证明回退补测。本轮接受当前服务明显未达标，直接交付源码改动；不要求更干净的结果才开始修，不自动构建/运行NPU或启停服务。本文件是实现交付说明，不是新的压测清单。
 
+## a838170返回的进展
+
+内网已在开启Head4和tag-prefetch的库上报告ABI2、两个Enabled标记均1，独立设备default/empty-prefix/prefix257矩阵分别22/22、18/18、18/18通过，带Graph和poison-invalid-topk。这是已返回的设备证据；本地未自行运行NPU。报告中的wrapper漏加`kv_split_reduce_api.h`已按现场实际修复回补，不改数学或接口，现有已成功产物不需要仅为同步这个include重复编译。
+
+FUSED_ROUTES和FUSED_QUERY_PACK两项开关尚无设备验证或性能结果，不与上述归约通过混为一谈。Q/RoPE开关本身可由现有直接调用ServingReader的smoke触发，并非技术上必须先加载模型；但本轮不新增用户验证任务。
+
 ## 本轮实际修改
 
 ### 1. 恢复真正有效的请求表上传复用
