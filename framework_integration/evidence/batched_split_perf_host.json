@@ -1,0 +1,39 @@
+{
+  "version": "batched-kvsplit-serving-perf-candidate-v1",
+  "date": "2026-12-01",
+  "base_controller_hotfix": "c53736b13082024779a1b52487e2a6c7927dfb95",
+  "status": "HOST_TESTED_A5_PENDING",
+  "host_tests": {
+    "framework_run": 439,
+    "skipped": 1,
+    "standalone_split_header_tests": 1,
+    "standalone_split_math_tests": 11,
+    "batched_header_and_mapper_cpp_tests": 4
+  },
+  "implemented": [
+    "separate batched KVsplit ABI2/160B buffers/112B tiling",
+    "actual TND multi-request task mapping, empty partials and epoch fault preservation",
+    "padded total T<=4 S4;T<=8 S2;largeT or small cold pool explicit original fallback",
+    "independent old/new bridges and persistent-plan cache isolation",
+    "full-reader mathematical Graph mutation gate and10roundABBA benchmark",
+    "empty-prefix decode fast path",
+    "conservative same-lane same-stream bank/epoch upload reuse",
+    "bounded exact-c09 Graph branch probe plus actual head/draft/CP metadata"
+  ],
+  "npu_runs": 0,
+  "service_actions": false,
+  "performance_claim": false,
+  "not_validated": [
+    "ASC/A5 compilation of combined batched split kernel",
+    "A5 independent mathematical and empty-prefix controls",
+    "A5 graph mutation controls",
+    "actual serving TTFT/ITL/throughput/GPQA"
+  ],
+  "limitations": [
+    "64-head groups retained; actual head geometry must be collected",
+    "large prefill retains original batched reader;no TTFT gain promised",
+    "FULL native-wrapper replay classification does not alone establish reader task membership",
+    "historical prepared50.48us is not this new full-reader result"
+  ],
+  "task": "framework_integration/BATCHED_SPLIT_PERF_TASK.md"
+}

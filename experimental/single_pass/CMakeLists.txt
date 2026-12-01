@@ -46,6 +46,13 @@ option(QSFA_BUILD_BATCHED_SERVING "Build additive batched TND serving candidate"
 if(QSFA_BUILD_BATCHED_SERVING)
     target_sources(qsfa_recent128_direct PRIVATE batched_serving_wrapper.asc)
 endif()
+option(QSFA_BUILD_BATCHED_KV_SPLIT "Build separate batched KV-split ABI2 candidate (A5 validation pending)" OFF)
+if(QSFA_BUILD_BATCHED_KV_SPLIT)
+    if(NOT QSFA_BUILD_KV_SPLIT OR NOT QSFA_BUILD_BATCHED_SERVING)
+        message(FATAL_ERROR "Batched KV-split requires existing KV_SPLIT reducer and BATCHED_SERVING fallback")
+    endif()
+    target_sources(qsfa_recent128_direct PRIVATE batched_kv_split_wrapper.asc)
+endif()
 set_target_properties(qsfa_recent128_direct PROPERTIES POSITION_INDEPENDENT_CODE ON UNITY_BUILD OFF)
 target_compile_options(qsfa_recent128_direct PRIVATE
     $<$<COMPILE_LANGUAGE:ASC>:--npu-arch=dav-3510>

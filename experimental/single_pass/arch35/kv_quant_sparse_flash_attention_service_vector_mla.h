@@ -185,6 +185,18 @@ public:
         matmul::InitOutput<float>(softmaxMaxGm[row], s1BaseSize / CV_RATIO, 0.0f);
         matmul::InitOutput<float>(softmaxSumGm[row], s1BaseSize / CV_RATIO, 0.0f);
     }
+#if QSFA_RECENT_BATCHED
+    __aicore__ inline void ValidateBatchedKvSplitQuery(uint32_t globalRow, bool mapped)
+    {
+        // A valid query without a real TND owner is a contract failure, not
+        // a normal empty/padding row. Preserve the serving sticky fault path.
+        if (globalRow < recentServingQueries && !mapped &&
+            ReadServingScalar(recentQueryValidGm, globalRow) != 0) {
+            recentServingRow = globalRow;
+            MarkServingFault();
+        }
+    }
+#endif
 #endif
     // 初始化attentionOutGM
     __aicore__ inline void CleanOutput(__gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax,
@@ -1923,6 +1935,9 @@ public:
 #if QSFA_RECENT_KV_SPLIT
     __aicore__ inline void InitKvSplitWorkspace(__gm__ uint8_t *) {}
     __aicore__ inline void InitEmptyKvSplit(const ConstInfo &) {}
+#if QSFA_RECENT_BATCHED
+    __aicore__ inline void ValidateBatchedKvSplitQuery(uint32_t, bool) {}
+#endif
 #endif
     __aicore__ inline void CleanOutput(__gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax,
         __gm__ uint8_t *softmaxSum, ConstInfo &constInfo) {}

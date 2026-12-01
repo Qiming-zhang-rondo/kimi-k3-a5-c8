@@ -47,12 +47,27 @@ def _sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-@lru_cache(maxsize=4)
-def load_bridge(source_root, library_dir):
+def serving_split_count(tokens, keys=None):
+    """Explicit maximum-S4 policy; T is the padded static reader row count."""
+    _require(type(tokens) is int and tokens > 0, "Positive static token count required")
+    if keys is not None:
+        _require(type(keys) is int and keys >= 128 and keys % 128 == 0,
+                 "Page-aligned cold pool required")
+        if keys < 2048:
+            return 1
+    return 4 if tokens <= 4 else 2 if tokens <= 8 else 1
+
+
+@lru_cache(maxsize=8)
+def load_bridge(source_root, library_dir, kernel="batched_v4"):
+    _require(kernel in ("batched_v4", "batched_kv_split4"), "Unknown serving bridge kernel")
     source = Path(source_root).expanduser().resolve()/"experimental/single_pass"
     library = Path(library_dir).expanduser().resolve()/"libqsfa_recent128_direct.so"
-    files = [source/name for name in ("batched_serving_bridge.cpp", "batched_serving_api.h",
-                                      "single_pass_api.h", "single_pass_tiling.h")]
+    bridge_source = "batched_kv_split_bridge.cpp" if kernel == "batched_kv_split4" else "batched_serving_bridge.cpp"
+    names = [bridge_source, "batched_serving_api.h", "single_pass_api.h", "single_pass_tiling.h"]
+    if kernel == "batched_kv_split4":
+        names += ["batched_kv_split_api.h", "kv_split_tiling.h", "kv_split_reduce_api.h"]
+    files = [source/name for name in names]
     _require(library.is_file() and all(p.is_file() for p in files),
              "Rebuild the additive batched serving library and provide its public bridge files")
     # Reuse the existing matched-toolkit discovery; no ASC compilation occurs.
@@ -71,7 +86,7 @@ def load_bridge(source_root, library_dir):
     from torch.utils.cpp_extension import load
     npu = Path(torch_npu.__file__).resolve().parent
     hashes = {p.name: _sha(p) for p in files}
-    identity = dict(library=str(library), library_sha256=_sha(library), source_sha256=hashes,
+    identity = dict(kernel=kernel, library=str(library), library_sha256=_sha(library), source_sha256=hashes,
                     sdk_root=str(sdk), device_validation="PENDING")
     key = json.dumps(identity, sort_keys=True)
     build = Path(tempfile.mkdtemp(prefix="qsfa-serving-bridge-"))
@@ -82,8 +97,12 @@ def load_bridge(source_root, library_dir):
                   extra_cflags=["-O2", "-std=c++17"], extra_ldflags=link,
                   build_directory=str(build), verbose=False)
     actual = dict(bridge.configuration())
-    _require(actual.get("abi_version") == 1 and actual.get("buffers_bytes") == 160,
-             "Serving bridge requires additive ABI1/160B, not the legacy B1 ABI")
+    expected_abi = 2 if kernel == "batched_kv_split4" else 1
+    _require(actual.get("abi_version") == expected_abi and actual.get("buffers_bytes") == 160,
+             "Serving bridge ABI or160B buffers differ from the explicitly selected reader")
+    if kernel == "batched_kv_split4":
+        _require(actual.get("tiling_bytes") == 112 and actual.get("kv_split") is True,
+                 "Batched KV-split requires ABI2/112B tiling and explicit split support")
     identity["configuration"] = actual
     bridge._serving_build_identity = identity
     return bridge
@@ -102,8 +121,8 @@ class ServingExecutionLane:
 class ServingReader:
     def __init__(self, config, impl, *, execution_lane=None):
         _require(config.window == 128 and config.execution == "serving", "Serving reader requires execution=serving/W128")
-        _require(config.single_pass_kernel == "batched_v4",
-                 "Serving uses the explicit batched_v4 entry; it does not claim batched kv_split4")
+        _require(config.single_pass_kernel in ("batched_v4", "batched_kv_split4"),
+                 "Serving requires an explicit batched reader entry")
         _require(impl.kv_lora_rank == 512 and impl.qk_rope_head_dim == 64 and impl.num_kv_heads == 1,
                  "Serving ABI requires MLA latent512/RoPE64/KV-head1")
         _require(math.isfinite(float(impl.scale)) and float(impl.scale) > 0, "Invalid attention scale")
@@ -111,7 +130,9 @@ class ServingReader:
                  "execution_lane must be an explicit ServingExecutionLane reservation")
         self._execution_lane = execution_lane
         self.config, self.impl = config, impl
-        self.bridge = load_bridge(config.source_root, config.library_dir)
+        self.bridge = (load_bridge(config.source_root, config.library_dir)
+                       if config.single_pass_kernel == "batched_v4" else
+                       load_bridge(config.source_root, config.library_dir, config.single_pass_kernel))
         self.heads = int(impl.local_num_heads)
         _require(self.heads > 0, "Positive local attention head count required")
         self.prepared = {}
@@ -144,13 +165,21 @@ class ServingReader:
                  "Ring capacity must protect every query in the configured per-request chunk")
         lane = self._plan_lane(device)
         local_key = (str(device), lane, t, b, pages, columns, pools, capacity)
-        key = (str(self.config.library_dir), str(self.config.source_root), *local_key, self.heads, float(self.impl.scale))
+        key = (self.config.single_pass_kernel, str(self.config.library_dir), str(self.config.source_root), *local_key, self.heads, float(self.impl.scale))
         with _LOCK:
             if key not in _PLANS:
                 groups = (self.heads + 63)//64
                 query = torch.zeros((groups,t,64,576), device=device, dtype=torch.bfloat16)
                 plans = tuple(self.bridge.prepare_batched(query[g], b, pages*128, columns,
                               capacity, pools, float(self.impl.scale)) for g in range(groups))
+                if self.config.single_pass_kernel == "batched_kv_split4":
+                    expected_splits = serving_split_count(t, pages * 128)
+                    for plan in plans:
+                        actual = dict(plan.configuration())
+                        _require(actual.get("split_count") == expected_splits and
+                                 actual.get("aic_count") == min(16, t * expected_splits) and
+                                 actual.get("selected_path") == ("kv_split" if expected_splits > 1 else "batched_v4"),
+                                 "Prepared split scheduler does not match the explicit padded-row policy")
                 _PLANS[key] = dict(query=query, plans=plans,
                     indices=torch.empty((t,1,2048), device=device, dtype=torch.int32),
                     index_pad=torch.full((1,1,1), -1, device=device, dtype=torch.int32),
@@ -164,8 +193,10 @@ class ServingReader:
                     output=torch.empty((t,self.heads,512), device=device, dtype=torch.bfloat16))
                 _PLANS[key]["valid_view"] = _PLANS[key]["valid"].view(t,1,1)
             self.prepared[local_key] = _PLANS[key]
+        splits = serving_split_count(t, pages * 128) if self.config.single_pass_kernel == "batched_kv_split4" else 1
         return dict(tokens=t, requests=b, table_columns=columns, pools=pools, ring_capacity=capacity,
-                    kernel="batched_load_tile32", prepared_before_capture=True)
+                    kernel=self.config.single_pass_kernel, split_count=splits,
+                    aic_count=min(16,t*splits), prepared_before_capture=True)
 
     def is_prepared(self, query, cold, table):
         import torch
@@ -246,7 +277,9 @@ class ServingReader:
             torch.where(valid_view, result[:,:width], scratch["output_zero"],
                         out=scratch["output"][:,start:start+width])
         self.last_faults = tuple(plan.faults() for plan in scratch["plans"])
-        self.last_call_metadata = dict(kernel="batched_load_tile32", tokens=t, requests=b,
+        splits = serving_split_count(t, int(cold.shape[0]) * 128) if self.config.single_pass_kernel == "batched_kv_split4" else 1
+        self.last_call_metadata = dict(kernel=self.config.single_pass_kernel, tokens=t, requests=b,
+            split_count=splits, aic_count=min(16,t*splits),
             head_groups=len(scratch["plans"]), sticky_faults=True, original_topk_unchanged=True,
             cpu_device_value_reads=0, new_plans_created=0, validation="A5_PENDING")
         return scratch["output"]

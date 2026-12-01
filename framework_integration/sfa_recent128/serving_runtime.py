@@ -21,13 +21,15 @@ _STATES = {}
 
 
 @lru_cache(maxsize=4)
-def _preflight_serving(source_root, library_dir):
+def _preflight_serving(source_root, library_dir, kernel="batched_v4"):
     """Host-only capability symbols, before loading the model's weight shards."""
     import ctypes
     library = Path(library_dir).expanduser().resolve() / "libqsfa_recent128_direct.so"
     root = Path(source_root).expanduser().resolve()
-    if not library.is_file() or not (root / "experimental/single_pass/batched_serving_bridge.cpp").is_file():
-        raise RuntimeError("Build the isolated batched_v4 reader and point source_root/library_dir at it before loading model weights")
+    split = kernel == "batched_kv_split4"
+    bridge_name = "batched_kv_split_bridge.cpp" if split else "batched_serving_bridge.cpp"
+    if not library.is_file() or not (root / "experimental/single_pass" / bridge_name).is_file():
+        raise RuntimeError("Build the explicitly selected isolated serving reader before loading model weights")
     # Weight preparation selects Native versus Prolog. Do not require a
     # Prolog-only writer for a Native/DSACP worker before that decision.
     producer = dict(status="CHECK_AFTER_ORIGINAL_WEIGHT_PREPARATION", routes=("native", "prolog"))
@@ -39,19 +41,29 @@ def _preflight_serving(source_root, library_dir):
         abi.restype = size.restype = ctypes.c_uint32
         if abi() != 1 or size() != 160:
             raise RuntimeError("batched_v4 library requires serving ABI1/160B")
+        if split:
+            for symbol, expected in (("QsfaBatchedKvSplitAbiVersion", 2),
+                                     ("QsfaBatchedKvSplitBuffersBytes", 160),
+                                     ("QsfaBatchedKvSplitTilingBytes", 112)):
+                function = getattr(handle, symbol)
+                function.argtypes, function.restype = [], ctypes.c_uint32
+                if function() != expected:
+                    raise RuntimeError("Batched KV-split host capability mismatch: " + symbol)
+            getattr(handle, "QsfaBatchedKvSplitLaunch")
     except (OSError, AttributeError) as error:
         raise RuntimeError("Cannot load the new batched_v4 host exports before model loading: " + str(error)) from error
     # Compile/load the thin current-Torch-ABI host bridge here as well. A missing
     # compiler/ninja or mismatched SDK must not wait until after weight loading.
     from .serving_reader import load_bridge
-    bridge = load_bridge(str(root), str(library.parent))
+    bridge = (load_bridge(str(root), str(library.parent), kernel) if split else
+              load_bridge(str(root), str(library.parent)))
     # Retain the dlopen handle; this uses no stream or device-launch ABI.
-    return dict(producer=producer, library=str(library), abi_version=1, buffers_bytes=160,
+    return dict(producer=producer, library=str(library), kernel=kernel, abi_version=2 if split else 1, buffers_bytes=160,
                 bridge_configuration=dict(bridge.configuration())), handle
 
 
 def preflight_serving(config):
-    return _preflight_serving(config.source_root, config.library_dir)[0]
+    return _preflight_serving(config.source_root, config.library_dir, config.single_pass_kernel)[0]
 
 
 def state_key(vllm_config, config, device):
@@ -59,7 +71,7 @@ def state_key(vllm_config, config, device):
             int(vllm_config.scheduler_config.max_num_seqs),
             int(vllm_config.scheduler_config.max_num_batched_tokens),
             config.max_query_chunk, str(config.source_root), str(config.library_dir),
-            config.prefix_cache_slots, config.prefix_copy_backend)
+            config.prefix_cache_slots, config.prefix_copy_backend, config.single_pass_kernel)
 
 
 def get_state(vllm_config, config, device, *, create=False):
@@ -226,7 +238,7 @@ class ServingRuntime:
     def flush(self):
         self.report.parent.mkdir(parents=True, exist_ok=True)
         value = dict(execution="serving", status=("EXERCISED_NOT_DEVICE_VALIDATED" if self.read_calls else "WIRED_NOT_DEVICE_VALIDATED"),
-            layer=self.layer_key, producer=self.producer, kernel="batched_v4",
+            layer=self.layer_key, producer=self.producer, kernel=self.config.single_pass_kernel,
             producer_kind=self.producer_kind,
             layer_contract=self.layer_contract,
             ring_capacity=self.state.capacity, request_pool_size=self.state.request_pool_size,

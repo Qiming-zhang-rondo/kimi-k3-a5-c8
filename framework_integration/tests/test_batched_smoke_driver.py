@@ -22,6 +22,19 @@ class BatchedSmokeDriverTests(unittest.TestCase):
         for names in ([],["b8_q4","b8_q4"],["b8_q1"]):
             with self.assertRaises(ValueError):driver.selected_cases(names)
 
+    def test_split_matrix_and_empty_valid_prefix_use_actual_head_geometry(self):
+        import numpy as np
+        driver=load_driver()
+        self.assertIn((2,2),driver.SPLIT_CASES)
+        self.assertIn((2,4),driver.SPLIT_CASES)
+        for phase in (0,1):
+            data,reference,_=driver.make_data(2,2,phase,keys=2048,heads=8,topk_prefix=0)
+            self.assertEqual(data["query"].shape,(4,8,576))
+            self.assertEqual(reference.shape,(4,8,512))
+            self.assertTrue(np.all(data["indices"]==-1))
+            self.assertTrue(np.isfinite(reference).all())
+            self.assertTrue(np.all(reference==0))
+
     def test_negative_control_mutations_and_drain_own_inference_mode(self):
         import numpy as np
         driver = load_driver()

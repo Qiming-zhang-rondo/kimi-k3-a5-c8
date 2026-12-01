@@ -78,11 +78,12 @@ def check_config(document,role):
         allowed={"window","execution","preprocess","max_query_chunk","reader","library_dir",
             "source_root","diagnostics_path","single_pass_kernel","prefix_cache_slots","prefix_copy_backend"}
         require("recent.keys",not(set(recent)-allowed),"Reject unknown runtime settings",sorted(set(recent)-allowed))
-        for name,expected in (("window",128),("execution","serving"),("reader","single_pass"),
-                              ("single_pass_kernel","batched_v4")):
+        for name,expected in (("window",128),("execution","serving"),("reader","single_pass")):
             actual=recent.get(name)
             require("recent."+name,type(actual) is type(expected) and actual==expected,
                 "Retain the integrated serving/V4 path",actual)
+        require("recent.single_pass_kernel",recent.get("single_pass_kernel") in ("batched_v4","batched_kv_split4"),
+            "Select original batched V4 or the isolated batched split candidate",recent.get("single_pass_kernel"))
         require("recent.preprocess",recent.get("preprocess","preserve")=="preserve",
             "Preserve native framework preprocessing selection",recent.get("preprocess","preserve"))
         backend=recent.get("prefix_copy_backend","torch_reference")

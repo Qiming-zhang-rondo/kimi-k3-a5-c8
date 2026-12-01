@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT/"framework_integration"))
 sys.path.insert(0, str(HERE))
 
 
-def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference=True):
+def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference=True, heads=64, topk_prefix=2048):
     import numpy as np
     from host_contract import bf16_round, decode_c4_rows
     rng = np.random.default_rng(seed + 313*batch + queries)
@@ -46,13 +46,13 @@ def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference
     cumulative = np.cumsum(counts,dtype=np.int32)
     valid = np.arange(t) < int(cumulative[-1])
     position = np.full(t,-1,np.int64)
-    query = np.zeros((t,64,576),np.float32)
+    query = np.zeros((t,heads,576),np.float32)
     ids = np.full((t,1,2048),-1,np.int32)
     hot = np.full((batch,capacity,512),-7.,np.float32)
     hot_rope = np.full((batch,capacity,64),-11.,np.float32)
     tags = np.full((batch,capacity),-1,np.int64)
     epoch_tags = np.full((batch,capacity),-1,np.int64)
-    reference = np.zeros((t,64,512),np.float64)
+    reference = np.zeros((t,heads,512),np.float64)
     start = 0
     scale = 1/(576**.5)
     for req,count in enumerate(counts.tolist()):
@@ -71,13 +71,14 @@ def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference
             row = start+local
             pos = first_q+local
             position[row] = pos
-            query[row] = bf16_round(rng.normal(0,.3,(64,576)).astype(np.float32))
-            cold_ids = rng.choice(pos-127,1920,replace=False)
+            query[row] = bf16_round(rng.normal(0,.3,(heads,576)).astype(np.float32))
+            cold_ids = rng.choice(pos-127,min(1920,pos-127),replace=False)
             hot_ids = np.arange(pos-127,pos+1)
             selected = np.concatenate((cold_ids,hot_ids)).astype(np.int32)
             rng.shuffle(selected)
-            ids[row,0] = selected
-            if not compute_reference:
+            selected = selected[:topk_prefix]
+            ids[row,0,:len(selected)] = selected
+            if not compute_reference or len(selected) == 0:
                 continue
             latent = decoded[req,selected].copy()
             k_rope = decoded_rope[req,selected].copy()
@@ -117,7 +118,8 @@ def metric(actual, expected):
 
 
 DEFAULT_CASES = ((1,1),(1,4),(8,4))
-CASE_NAMES = {f"b{batch}_q{queries}":(batch,queries) for batch,queries in DEFAULT_CASES}
+SPLIT_CASES = ((1,1),(1,4),(2,1),(2,2),(2,4),(8,4))
+CASE_NAMES = {f"b{batch}_q{queries}":(batch,queries) for batch,queries in SPLIT_CASES}
 
 
 def selected_cases(names=None):
@@ -157,19 +159,27 @@ def main(argv=None):
     parser.add_argument("--device",default="npu:0")
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--graph",action="store_true")
+    parser.add_argument("--kernel",choices=("batched_v4","batched_kv_split4"),default="batched_v4")
+    parser.add_argument("--heads",type=int,default=64,help="Actual rank-local reader heads, never infer from TP size")
+    parser.add_argument("--keys",type=int,default=4096)
+    parser.add_argument("--topk-prefix",type=int,default=2048,help="Real valid prefix: include257 and0 to test empty split states")
+    parser.add_argument("--benchmark",action="store_true",help="After controls, pair full reader vs old batched_v4")
     parser.add_argument("--case",action="append",choices=tuple(CASE_NAMES),
                         help="Repeat for a subset; omit to run B1Q1/B1Q4/B8Q4")
     args = parser.parse_args(argv)
     try:
-        cases = selected_cases(args.case)
+        cases = SPLIT_CASES if args.case is None and args.kernel == "batched_kv_split4" else selected_cases(args.case)
+        if args.heads <= 0: raise ValueError("Positive actual local head count required")
+        if args.keys < 2048 or args.keys % 128: raise ValueError("keys must be page-aligned and>=2048")
+        if args.topk_prefix < 0 or args.topk_prefix > 2048: raise ValueError("topk-prefix must be in[0,2048]")
     except ValueError as error:
         parser.error(str(error))
     if args.output.exists():parser.error("Use a fresh isolated output directory")
     args.output.mkdir(parents=True)
     report = dict(status="STARTED",scope="isolated_batched_reader_not_prolog_or_service",
         native_quantizer_tested=False,prolog_validated=False,latency="NOT_MEASURED",
-        graph_requested=args.graph,selected_shapes=[dict(batch=b,queries=q) for b,q in cases],
-        full_matrix_selected=cases==DEFAULT_CASES,cases={})
+        graph_requested=args.graph,kernel=args.kernel,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix,benchmark_requested=args.benchmark,selected_shapes=[dict(batch=b,queries=q) for b,q in cases],
+        full_matrix_selected=cases==(SPLIT_CASES if args.kernel == "batched_kv_split4" else DEFAULT_CASES),cases={},timings={})
     def persist():
         (args.output/"results.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
     persist()
@@ -180,12 +190,12 @@ def main(argv=None):
         from sfa_recent128.serving_reader import ServingReader
         from sfa_recent128.prolog_provider import RingBinding
         torch.npu.set_device(args.device)
-        config = SimpleNamespace(window=128,execution="serving",single_pass_kernel="batched_v4",
+        config = SimpleNamespace(window=128,execution="serving",single_pass_kernel=args.kernel,
             source_root=str(args.source_root),library_dir=str(args.library_dir))
         for batch,queries in cases:
-            data,reference,scale = make_data(batch,queries,0)
+            data,reference,scale = make_data(batch,queries,0,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix)
             impl = SimpleNamespace(kv_lora_rank=512,qk_rope_head_dim=64,num_kv_heads=1,
-                                   local_num_heads=64,scale=scale)
+                                   local_num_heads=args.heads,scale=scale)
             reader = ServingReader(config,impl)
             device = torch.device(args.device)
             dtypes = dict(query=torch.bfloat16,cold=torch.int8,indices=torch.int32,
@@ -218,6 +228,7 @@ def main(argv=None):
                 output = call()
                 check(f"b{batch}_q{queries}_eager",reference)
                 report["bridge"] = reader.configuration()
+                timing_reference = reference
                 if args.graph:
                     graph = torch.npu.NPUGraph()
                     # Passing this stream explicitly is essential: graph() with
@@ -232,24 +243,31 @@ def main(argv=None):
                         with torch.npu.graph(graph,stream=stream):output = call()
                     torch.npu.current_stream().wait_stream(stream)
                     for phase in (0,1):
-                        updated,expected,_ = make_data(batch,queries,phase)
+                        updated,expected,_ = make_data(batch,queries,phase,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix)
                         for key,value in updated.items():
                             array = value.view(np.int8) if key=="cold" else value
                             buffers[key].copy_(torch.as_tensor(array,device=device,dtype=dtypes[key]))
                         output.fill_(float("nan"))
                         graph.replay()
                         check(f"b{batch}_q{queries}_graph_phase{phase}",expected)
+                        timing_reference = expected
+            if args.benchmark:
+                from benchmark_batched_readers import benchmark_pair
+                report["timings"][f"b{batch}_q{queries}"] = benchmark_pair(
+                    torch,config,impl,reader,buffers,ring,timing_reference,graph=args.graph)
+                report["latency"] = "FULL_READER_ABBA_MEASURED_AFTER_CONTROLS"
+                persist()
             # These plans may have been allocated by capture warmup under
             # inference_mode. The helper owns that mode for every mutation and
             # its explicit fault drain, even when this caller is outside it.
-            if queries>1:
+            if queries>1 and args.topk_prefix == 2048:
                 result = stale_epoch_control(torch,reader,buffers,data,call=call,
                                              device=device,dtypes=dtypes)
                 report["cases"][f"b{batch}_q{queries}_stale_epoch_latch"] = result
                 persist()
                 if not result["passed"]:
                     raise RuntimeError("Missing-hot epoch did not latch a fault")
-        report["status"] = ("DEVICE_BATCHED_READER_VALIDATED" if cases==DEFAULT_CASES else
+        report["status"] = ("DEVICE_BATCHED_READER_VALIDATED" if report["full_matrix_selected"] else
                             "DEVICE_BATCHED_READER_SELECTED_CASES_VALIDATED")
         persist()
         print(args.output/"results.json")

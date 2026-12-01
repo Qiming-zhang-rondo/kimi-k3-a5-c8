@@ -51,6 +51,10 @@ def collect_live_decode_state(worker):
         observability_cudagraph_metrics=_scalar(getattr(getattr(vc,"observability_config",None),"cudagraph_metrics",None)),
         configured_cudagraph_mode=_scalar(getattr(getattr(vc,"compilation_config",None),"cudagraph_mode",None)),
         configured_speculative_tokens=_scalar(getattr(getattr(vc,"speculative_config",None),"num_speculative_tokens",None)),
+        draft_type=type(drafter).__module__+"."+type(drafter).__qualname__ if drafter is not None else None,
+        draft_use_cuda_graph=_scalar(getattr(drafter,"use_cuda_graph",None)),
+        glm_draft_graph_supported=_scalar(getattr(drafter,"_glm_draft_graph_supported",None)),
+        configured_draft_enforce_eager=_scalar(getattr(getattr(vc,"speculative_config",None),"enforce_eager",None)),
         states=[],errors=[])
     module=sys.modules.get("sfa_recent128.serving_runtime")
     if module is None:
@@ -73,7 +77,7 @@ def collect_live_decode_state(worker):
         if id(owner) in seen:continue
         seen.add(id(owner))
         runtimes=getattr(owner,"runtime_layers",())
-        producers=Counter();controllers=[];libraries={}
+        producers=Counter();controllers=[];libraries={};geometries=Counter()
         for runtime in runtimes:
             producers[_scalar(getattr(runtime,"producer_kind",None))]+=1
             controller=getattr(runtime,"native_controller",None)
@@ -83,6 +87,11 @@ def collect_live_decode_state(worker):
                 detail=describe()
                 if detail not in controllers:controllers.append(detail)
             reader=getattr(runtime,"reader",None)
+            impl=getattr(runtime,"impl",None)
+            heads=getattr(impl,"local_num_heads",None)
+            if type(heads) is int and heads>0:
+                selected=getattr(getattr(runtime,"config",None),"single_pass_kernel",None)
+                geometries[(heads,(heads+63)//64,selected)]+=1
             identity=getattr(getattr(reader,"bridge",None),"_serving_build_identity",None)
             if type(identity) is dict:
                 digest=identity.get("library_sha256")
@@ -93,6 +102,14 @@ def collect_live_decode_state(worker):
             max_query_per_request=getattr(owner,"max_query_per_request",None),
             ring_capacity=getattr(owner,"capacity",None),
             prefix_cache_slots=getattr(owner,"prefix_cache_slots",0),
+            reader_geometries=[dict(local_heads=h,head_groups=g,kernel=k,layers=n,
+                padded_heads=g*64) for (h,g,k),n in geometries.items()],
+            route_table_uploads=getattr(owner,"request_table_uploads",None),
+            route_table_reuses=getattr(owner,"request_table_reuses",None),
+            routing_lanes=[dict(uploads=getattr(lane,"request_table_uploads",None),
+                reuses=getattr(lane,"request_table_reuses",None),
+                capture_cache_disabled=getattr(lane,"_request_table_capture_seen",None))
+                for lane in getattr(owner,"_routing_lanes",{}).values()],
             native_controllers=controllers,libraries=libraries,
             python_read_counts_prove_replay=False)
         prefix=getattr(owner,"prefix_worker",None)

@@ -202,11 +202,15 @@ class PrefixWorker:
         self._generations = [0] * slots
         self._last_drops = [None] * slots
         self._queued = []
+        # READY snapshots have already completed their immutable copy event.
+        # Keep the ordinary decode path independent of their slot/layer count.
+        self._pending = False
         self._copy_order = 0
         self._restores = {}
         self._restored = OrderedDict()
         self._recent_limit = max(64, slots * 4)
         self._ready_receipts, self._restore_receipts, self._failures = [], [], []
+        self._empty_receipt = Receipt(worker_id)
         self.stats = dict(capture_queued=0, capture_ready=0, restore_complete=0, failures=0)
         _require(getattr(state, "prefix_worker", self) is self,
                  "One serving state cannot have independent prefix worker catalogs")
@@ -261,6 +265,8 @@ class PrefixWorker:
         query ready. New generations cannot overwrite such a slot. A stale Drop
         is reported as failure and cannot remove the current generation.
         """
+        if not ops and not self._queued and not self._pending:
+            return
         self.backend.outside_capture()
         self._check_layers()
         self._advance()
@@ -271,11 +277,12 @@ class PrefixWorker:
         # and restored local history until these earlier operations complete,
         # using GPU stream waits rather than a host synchronization.
         for entry in self._entries:
-            if entry is not None and entry.event is not None and not entry.event.query():
+            # _advance has just queried every COPYING event. Remaining ones
+            # still need a stream dependency; READY/failed events are complete.
+            if entry is not None and entry.phase == "copying":
                 entry.event.wait()
         for task in self._restores.values():
-            if not task.event.query():
-                task.event.wait()
+            task.event.wait()
         for plan in ops:
             try:
                 self._validate_plan(plan)
@@ -317,7 +324,7 @@ class PrefixWorker:
                  "Stale Drop does not own the current prefix generation")
         _require(entry.drop is None or entry.drop == plan, "Conflicting Drop for prefix generation")
         entry.drop = plan
-        if entry.event is not None and not entry.event.query():
+        if entry.phase == "copying":
             entry.event.wait()
         for restore in tuple(entry.restores):
             self._restores[restore].event.wait()
@@ -326,7 +333,7 @@ class PrefixWorker:
     def _try_drop(self, entry):
         if entry.drop is None or entry.restores:
             return
-        if entry.event is not None and not entry.event.query():
+        if entry.phase == "copying" and not entry.event.query():
             return
         slot = entry.capture.slot
         if self._entries[slot] is entry:
@@ -371,6 +378,7 @@ class PrefixWorker:
         task = _RestoreTask(plan, entry, event, lease.bank, lease.epoch)
         self._restores[plan] = task
         entry.restores.add(plan)
+        self._pending = True
 
     @_serialized
     def restore_barrier(self, plan):
@@ -404,6 +412,8 @@ class PrefixWorker:
         Validation and its pinned CPU flag copy are ordered after all layers'
         payload/tag copies; no readiness receipt is emitted by this method.
         """
+        if not self._queued:
+            return
         self.backend.outside_capture()
         self._check_layers()
         queued, self._queued = self._queued, []
@@ -432,6 +442,7 @@ class PrefixWorker:
                 self._copy_order += 1
                 entry.copy_order = self._copy_order
                 entry.phase = "copying"
+                self._pending = True
                 continue
             positions = t.arange(start, end, dtype=t.int64, device=state.device)
             positions.remainder_(state.capacity)
@@ -448,6 +459,7 @@ class PrefixWorker:
             self._copy_order += 1
             entry.copy_order = self._copy_order
             entry.phase = "copying"
+            self._pending = True
 
     @_serialized
     def source_release_event(self, request_id):
@@ -458,6 +470,8 @@ class PrefixWorker:
         Its latest event therefore covers the source's earlier captures too.
         A queued plan without a producer callback cannot certify safe release.
         """
+        if not self._pending and not self._queued:
+            return None
         self.backend.outside_capture()
         pending = []
         for entry in self._entries:
@@ -465,7 +479,7 @@ class PrefixWorker:
                 continue
             _require(entry.phase != "queued",
                      "Cannot release a source with captures lacking the post-producer callback")
-            if entry.event is not None and not entry.event.query():
+            if entry.phase == "copying" and not entry.event.query():
                 pending.append(entry)
         return max(pending, key=lambda entry: entry.copy_order).event if pending else None
 
@@ -479,6 +493,8 @@ class PrefixWorker:
         self._queued = []
 
     def _advance(self):
+        if not self._pending:
+            return
         for entry in tuple(self._entries):
             if entry is None:
                 continue
@@ -508,10 +524,14 @@ class PrefixWorker:
         for entry in tuple(self._entries):
             if entry is not None:
                 self._try_drop(entry)
+        self._pending = bool(self._restores) or any(entry is not None
+            and (entry.phase == "copying" or entry.drop is not None) for entry in self._entries)
 
     @_serialized
     def poll(self):
         """Drain receipts only after their own copy/import event queries ready."""
+        if not self._pending and not (self._ready_receipts or self._restore_receipts or self._failures):
+            return self._empty_receipt
         self.backend.outside_capture()
         self._advance()
         receipt = Receipt(self.worker_id, tuple(self._ready_receipts),

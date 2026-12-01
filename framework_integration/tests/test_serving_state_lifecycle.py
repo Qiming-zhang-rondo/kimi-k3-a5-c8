@@ -1,8 +1,10 @@
 """Host tests for request ownership and tensor routing; no Torch/NPU import."""
 from pathlib import Path
 import sys
+import types
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -13,6 +15,7 @@ from sfa_recent128.serving_state import ServingState, ServingStateError
 class Tensor:
     def __init__(self, data, dtype, device="npu:0"):
         self.data, self.dtype, self.device = data, dtype, device
+        self.copy_count = 0
 
     @property
     def shape(self):
@@ -29,6 +32,7 @@ class Tensor:
         return self
 
     def copy_(self, value):
+        self.copy_count += 1
         self.data[...] = value.data
         return self
 
@@ -266,6 +270,130 @@ class ServingStateLifecycleTests(unittest.TestCase):
         self.assertIs(state.routing_lane(("builder", 0), allow_create=False), first)
         with self.assertRaisesRegex(ServingStateError, "preallocated"):
             state.routing_lane("new-capture-lane", allow_create=False)
+
+
+class RequestTableUploadCacheTests(unittest.TestCase):
+    """Submission/lifecycle checks only; these timings are not A5 results."""
+    def setUp(self):
+        self.t = HostTorch()
+        self.handle,self.native_capture = 11,False
+        self.extra = SimpleNamespace(capturing=False)
+        module = types.ModuleType("vllm_ascend.ascend_forward_context")
+        module._EXTRA_CTX = self.extra
+        self.modules = patch.dict(sys.modules,{module.__name__:module})
+        self.modules.start()
+        self.addCleanup(self.modules.stop)
+        self.t.npu = SimpleNamespace(is_current_stream_capturing=lambda:self.native_capture,
+            current_stream=lambda device:SimpleNamespace(npu_stream=self.handle,device=device))
+        self.state = self.new_state()
+
+    def new_state(self):
+        state = ServingState(request_pool_size=4,request_table_capacity=8,
+            max_tokens=8,max_query_per_request=4,device="npu:0",torch_module=self.t)
+        state.register_layer("layer")
+        return state
+
+    def step(self,ids,positions=None,*,state=None,valid=None):
+        state = state or self.state
+        positions = [0]*len(ids) if positions is None else positions
+        starts = {rid:0 for rid in ids}
+        return state.bind_step(ids,positions=self.t.tensor(positions),
+            query_start_loc=self.t.tensor(list(range(len(ids)+1))),
+            request_starts=starts,valid=valid,num_actual_tokens=len(ids))
+
+    def copies(self,state=None):
+        state = state or self.state
+        self.assertEqual(state.request_banks.copy_count,state.request_epochs.copy_count)
+        return state.request_banks.copy_count
+
+    def test_same_tables_skip_upload_but_positions_and_validity_still_change(self):
+        self.step(["a"],[0])
+        self.assertEqual(self.copies(),1)
+        invalid = self.t.tensor([False],dtype=self.t.bool)
+        step = self.step(["a"],[7],valid=invalid)
+        self.assertEqual(self.copies(),1)
+        self.assertEqual(step.token_positions.data.tolist(),[-1])
+        self.assertEqual(step.token_valid.data.tolist(),[False])
+        step = self.step(["a"],[9])
+        self.assertEqual(self.copies(),1)
+        self.assertEqual(step.token_positions.data.tolist(),[9])
+        self.assertEqual(step.token_valid.data.tolist(),[True])
+
+    def test_reorder_padding_shrink_and_bank_reuse_require_fresh_uploads(self):
+        self.step(["a","b"])
+        self.step(["b","a"])
+        self.assertEqual(self.copies(),2)
+        self.assertEqual(self.state.request_banks.data.tolist(),[1,0,-1,-1,-1,-1,-1,-1])
+        self.step(["a"])
+        self.assertEqual(self.copies(),3)
+        self.assertEqual(self.state.request_banks.data.tolist(),[0,-1,-1,-1,-1,-1,-1,-1])
+        self.step(["a"])
+        self.assertEqual(self.copies(),3)
+        self.state.release_request("a")
+        self.step(["c"])
+        self.assertEqual(self.copies(),4)
+        self.assertEqual(self.state.request_epochs.data.tolist(),[2,-1,-1,-1,-1,-1,-1,-1])
+
+    def test_each_routing_lane_keeps_its_own_upload_history(self):
+        first,second = self.state.routing_lane("target"),self.state.routing_lane("draft")
+        self.step(["a"],state=first)
+        self.step(["a"],state=second)
+        self.step(["a"],[1],state=first)
+        self.assertEqual((self.copies(first),self.copies(second)),(1,1))
+        self.assertIsNot(first.request_banks,second.request_banks)
+
+    def test_stream_changes_always_resubmit_even_when_returning_to_prior_stream(self):
+        self.step(["a"])
+        self.step(["a"])
+        self.assertEqual(self.copies(),1)
+        self.handle = 22
+        self.step(["a"])
+        self.handle = 11
+        self.step(["a"])
+        self.assertEqual(self.copies(),3)
+        self.step(["a"])
+        self.assertEqual(self.copies(),3)
+        self.handle = None  # Unknown stream retains the old submission path.
+        self.step(["a"])
+        self.handle = 11
+        self.step(["a"])
+        self.assertEqual(self.copies(),5)
+
+    def test_capture_preserves_upload_nodes_and_disables_future_skips(self):
+        for guard in ("native","vendor"):
+            state = self.new_state()
+            self.step(["a"],state=state)
+            self.step(["a"],state=state)
+            self.assertEqual(self.copies(state),1)
+            if guard == "native": self.native_capture = True
+            else: self.extra.capturing = True
+            self.step(["a"],state=state)
+            self.native_capture,self.extra.capturing = False,False
+            # Future replay may write captured tables without a Python bind.
+            self.step(["a"],state=state)
+            self.step(["a"],state=state)
+            self.assertEqual(self.copies(state),4)
+
+    def test_dummy_padding_invalidates_prior_signature_without_dropping_lease(self):
+        self.step(["a"])
+        self.step(["a"])
+        self.step([],[-1])
+        self.assertEqual(self.state.request_banks.data.tolist(),[-1]*8)
+        self.assertEqual(self.copies(),2)
+        self.step([],[-1])
+        self.step(["a"])
+        self.assertEqual(self.copies(),4)
+        self.step(["a"])
+        self.assertEqual(self.copies(),4)
+        self.assertIn("a",self.state.requests)
+
+    def test_unknown_capture_state_never_assumes_prior_graph_nodes_absent(self):
+        self.t.npu.is_current_stream_capturing = None
+        self.step(["a"])
+        self.t.npu.is_current_stream_capturing = lambda:False
+        self.step(["a"])
+        self.step(["a"])
+        self.assertEqual(self.copies(),3)
 
 
 if __name__ == "__main__":
