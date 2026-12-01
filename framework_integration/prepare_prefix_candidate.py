@@ -73,7 +73,7 @@ def prepare_candidate(current, original, *, slots=8, copy_backend="triton"):
     recent = additional.get("sfa_recent128")
     if not isinstance(recent, dict) or any(recent.get(key) != value for key, value in (
             ("window", 128), ("execution", "serving"), ("reader", "single_pass"),
-            ("single_pass_kernel", "batched_v4"))):
+            )) or recent.get("single_pass_kernel") not in ("batched_v4", "batched_kv_split4"):
         raise ValueError("Start from the actually working serving/V4 hot-window configuration")
     recent["prefix_cache_slots"] = slots
     recent["prefix_copy_backend"] = copy_backend

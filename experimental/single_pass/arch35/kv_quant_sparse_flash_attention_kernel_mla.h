@@ -29,6 +29,9 @@
 #include "lib/matrix/matmul/tiling.h"
 #include "../../../native_c4_source/source/ascendc/kv_quant_sparse_flash_attention/arch35/kv_quant_sparse_flash_attention_service_cube_mla.h"
 #include "kv_quant_sparse_flash_attention_service_vector_mla.h"
+#if QSFA_RECENT_KV_SPLIT && QSFA_RECENT_BATCHED
+#include "../batched_kv_split_task_map.h"
+#endif
 #include "../../../native_c4_source/source/ascendc/kv_quant_sparse_flash_attention/arch35/kv_quant_sparse_flash_attention_common_arch35.h"
 #include "../../../native_c4_source/source/ascendc/kv_quant_sparse_flash_attention/arch35/kv_quant_sparse_flash_attention_kvcache.h"
 #if __has_include("common/op_kernel/CopyInL1.h")
@@ -94,6 +97,30 @@ public:
             vecBlock.InitServingBatch(requestBanks, requestEpochs, ringEpochs,
                 queryValid, faults, pools, queries);
         }
+#if QSFA_RECENT_KV_SPLIT
+        // InitCalcParamsEach mapped this task's GLOBAL TND row through qcum.
+        // The input mask, like the native qcum input, is stable for this
+        // launch. Both Cube and Vector must take the same no-work branch.
+        const bool valid = kvSplitGlobalRow < queries &&
+            reinterpret_cast<__gm__ uint8_t *>(queryValid)[kvSplitGlobalRow] != 0;
+        if ASCEND_IS_AIV {
+            vecBlock.ValidateBatchedKvSplitQuery(kvSplitGlobalRow, kvSplitBatchedMapped);
+        }
+        // Under the valid-prefix TopK contract, a -1 in this piece's first
+        // column proves zero mass. Both core types take the same branch from
+        // the existing immutable input metadata; no new SSBUF state is used.
+        const bool selected = kvSplitBatchedMapped && valid &&
+            recent128_single_pass::BatchedKvSplitHasSelectedPrefix(
+                kvSplitSparseIndicesAddr,queries,kvSplitGlobalRow,kvSplitColumnBegin);
+        kvSplitBatchedMapped = kvSplitBatchedMapped && valid && selected;
+        if (!kvSplitBatchedMapped) {
+            if ASCEND_IS_AIV {
+                // Every unused task owns a real FP32 partial slice. Never
+                // leave a previous graph replay's mass/output in that slice.
+                vecBlock.InitEmptyKvSplit(constInfo);
+            }
+        }
+#endif
     }
 #endif
     __aicore__ inline void Process();
@@ -141,6 +168,11 @@ private:
     uint32_t kvSplitCount = 1;
     uint32_t kvSplitColumnBegin = 0;
     uint32_t kvSplitColumns = 0;
+#if QSFA_RECENT_BATCHED
+    uint32_t kvSplitGlobalRow = 0;
+    bool kvSplitBatchedMapped = false;
+    __gm__ int32_t *kvSplitSparseIndicesAddr = nullptr;
+#endif
 #endif
 
     /* workspace 空间 */
@@ -241,10 +273,24 @@ __aicore__ inline void Recent128KvQuantSparseFlashAttentionMla<CubeBlockType, Ve
         return;
     }
     const uint32_t query = static_cast<uint32_t>(aicIdx) / kvSplitCount;
+#if QSFA_RECENT_BATCHED
+    // The partial layout stays [GLOBAL row,split,head,512]. Attention routing
+    // instead needs the real batch and its LOCAL query index. Native TND
+    // metadata is cumulative and can contain zero-length request rows.
+    kvSplitGlobalRow = query;
+    const auto mapped = recent128_single_pass::MapBatchedKvSplitQuery(
+        actualSeqQlenAddr,constInfo.bSize,constInfo.s1Size,query);
+    kvSplitBatchedMapped = mapped.valid;
+    constInfo.bN2Start = kvSplitBatchedMapped ? static_cast<uint32_t>(mapped.batch) : 0;
+    constInfo.bN2End = constInfo.bN2Start;
+    constInfo.gS1Start = kvSplitBatchedMapped ? mapped.localQuery : 0;
+    constInfo.gS1End = constInfo.gS1Start;
+#else
     constInfo.bN2Start = 0;
     constInfo.bN2End = 0;
     constInfo.gS1Start = query;
     constInfo.gS1End = query;
+#endif
     constInfo.s2Start = 0;
     constInfo.s2End = 0;
 #else
@@ -395,6 +441,9 @@ __aicore__ inline void Recent128KvQuantSparseFlashAttentionMla<CubeBlockType, Ve
     if (actualSeqLengths != nullptr) {
         actualSeqKvlenAddr = (__gm__ int32_t *)actualSeqLengths;
     }
+#if QSFA_RECENT_KV_SPLIT && QSFA_RECENT_BATCHED
+    kvSplitSparseIndicesAddr = reinterpret_cast<__gm__ int32_t *>(sparseIndices);
+#endif
 
     vecBlock.InitGlobalBuffer(key, value, sparseIndices, blockTable);
     cubeBlock.InitCubeInput(actualSeqLengthsQ, constInfo);
@@ -552,6 +601,9 @@ __aicore__ inline void Recent128KvQuantSparseFlashAttentionMla<CubeBlockType, Ve
 template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline void Recent128KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockType>::ProcessMainLoop()
 {
+#if QSFA_RECENT_KV_SPLIT && QSFA_RECENT_BATCHED
+    if (!kvSplitBatchedMapped) return;
+#endif
     bool hasLoad = aicIdx < usedCoreNum;
     if (!hasLoad) {
         if ASCEND_IS_AIV {

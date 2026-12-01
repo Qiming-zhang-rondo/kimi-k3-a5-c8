@@ -46,4 +46,20 @@ class CollectDecodeStateTests(unittest.TestCase):
         self.assertEqual(result['states'][0]['native_controllers'][0]['cp_tp_sizes'],[8])
         self.assertFalse(result['disk_hash_proves_loaded_code_identity'])
 
+    def test_prepared_shape_is_reported_without_calling_old_plan_configuration(self):
+        class OldPlan:
+            def configuration(self):raise AssertionError('Old plan has no supported configuration API')
+        reader=NS(prepared={('npu:0',object(),4,8,128,16,8,256):{'plans':(OldPlan(),)}},
+            last_call_metadata={'kernel':'batched_load_tile32','tokens':4,'requests':8,'head_groups':1})
+        runtime=NS(producer_kind='prolog',native_controller=None,reader=reader,
+            impl=NS(local_num_heads=32),config=NS(single_pass_kernel='batched_v4'))
+        state=NS(runtime_layers=[runtime])
+        with patch.dict(sys.modules,{'sfa_recent128.serving_runtime':NS(_STATES={'owner':state})}):
+            result=M.collect_live_decode_state(self.worker())
+        item=result['states'][0]
+        self.assertEqual(item['reader_geometries'][0]['local_heads'],32)
+        self.assertEqual(item['prepared_buckets_not_replay_evidence'][0]['tokens'],4)
+        self.assertEqual(item['prepared_buckets_not_replay_evidence'][0]['derived_old_aic'],4)
+        self.assertFalse(result['recent_replay_proven'])
+
 if __name__=='__main__':unittest.main()

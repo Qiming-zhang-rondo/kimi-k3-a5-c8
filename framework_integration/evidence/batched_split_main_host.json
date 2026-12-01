@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "status": "HOST_VALIDATED_A5_PENDING",
+  "base_commit": "166655d6000f81b69d6de15856ea3a5abe4fa235",
+  "scope": "Optional batched_kv_split4 serving reader; old batched_v4 remains default",
+  "preserves": [
+    "C4 cache and BF16 ring layout",
+    "APC paired cache lifecycle",
+    "chunked prefill continuation",
+    "PD bank/epoch transfer",
+    "c53736b controller bootstrap hotfix"
+  ],
+  "excluded": [
+    "prefix_worker idle fast path",
+    "serving_state bank/epoch upload cache"
+  ],
+  "host_validation": {
+    "command": "/opt/anaconda3/bin/python -m unittest discover -s framework_integration/tests -q",
+    "tests_run": 436,
+    "skipped": 1,
+    "result": "OK",
+    "stage": "isolated exact main variant, with the existing main prefix_worker/serving_state and their tests"
+  },
+  "device_validation": {
+    "a5_compiled": false,
+    "npu_tests_run": 0,
+    "graph_validated": false,
+    "service_deployed": false,
+    "performance_claim": null
+  },
+  "required_deployment_proof": [
+    "actual imported source and library SHA",
+    "ABI 2 / buffers 160 / tiling 112",
+    "cached plan path, T/B/H, split and AIC count",
+    "real split/reduce trace for eligible small-T; explicit fallback reason otherwise"
+  ]
+}

@@ -52,13 +52,13 @@ class Recent128Config:
             raise ContractError("preprocess must be preserve or native_accuracy; the explicit override is offline accuracy only")
         if self.reader not in ("native", "fused_eligible", "fused_required", "single_pass"):
             raise ContractError("reader must be native, fused_eligible, fused_required or single_pass")
-        if self.single_pass_kernel not in ("overlay", "fast_pair", "load_tile4", "kv_split4", "batched_v4"):
+        if self.single_pass_kernel not in ("overlay", "fast_pair", "load_tile4", "kv_split4", "batched_v4", "batched_kv_split4"):
             raise ContractError("Unsupported single_pass_kernel")
         if self.execution == "serving":
-            if self.preprocess != "preserve" or self.reader != "single_pass" or self.single_pass_kernel != "batched_v4":
-                raise ContractError("serving requires preprocess=preserve, reader=single_pass, single_pass_kernel=batched_v4")
-        elif self.single_pass_kernel == "batched_v4":
-            raise ContractError("batched_v4 requires execution=serving")
+            if self.preprocess != "preserve" or self.reader != "single_pass" or self.single_pass_kernel not in ("batched_v4", "batched_kv_split4"):
+                raise ContractError("serving requires preprocess=preserve, reader=single_pass, single_pass_kernel=batched_v4 or batched_kv_split4")
+        elif self.single_pass_kernel in ("batched_v4", "batched_kv_split4"):
+            raise ContractError(self.single_pass_kernel + " requires execution=serving")
         for name in ("library_dir", "source_root", "diagnostics_path"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):

@@ -64,7 +64,7 @@ def _probe_native_runtime():
     return "Triton module is discoverable; actual Native writer A5 compilation and Graph/CP execution remain pending"
 
 
-def _probe_library(path):
+def _probe_library(path, kernel="batched_v4"):
     handle = ctypes.CDLL(str(path), mode=ctypes.RTLD_LOCAL)
     version = handle.QsfaBatchedServingAbiVersion
     size = handle.QsfaBatchedServingBuffersBytes
@@ -73,6 +73,15 @@ def _probe_library(path):
     version.restype = size.restype = ctypes.c_uint32
     if version() != 1 or size() != 160:
         raise RuntimeError("Reader requires additive serving ABI1/160B")
+    if kernel == "batched_kv_split4":
+        for name, expected in (("QsfaBatchedKvSplitAbiVersion", 2), ("QsfaBatchedKvSplitBuffersBytes", 160),
+                               ("QsfaBatchedKvSplitTilingBytes", 112)):
+            function = getattr(handle, name)
+            function.argtypes, function.restype = [], ctypes.c_uint32
+            if function() != expected:
+                raise RuntimeError("Batched KV-split host capability mismatch: " + name)
+        getattr(handle, "QsfaBatchedKvSplitLaunch")
+        return "Batched KV-split ABI2/112B tiling and160B buffers present; device pending"
     return "Reader host exports and ABI1/160B present; no device launch or bridge compilation"
 
 
@@ -149,7 +158,7 @@ def build_report(engine, *, check_host=False, environ=None):
     require("config.keys", not (set(config) - CONFIG_KEYS), "Only implemented configuration fields are accepted",
             sorted(set(config) - CONFIG_KEYS))
     for field, expected in (("window", 128), ("execution", "serving"), ("preprocess", "preserve"),
-                            ("reader", "single_pass"), ("single_pass_kernel", "batched_v4")):
+                            ("reader", "single_pass")):
         # Config defaults match contract.py; this command checks the serving arm.
         default = {"window": 0, "execution": "accuracy_eager", "preprocess": "preserve",
                    "reader": "native", "single_pass_kernel": "overlay"}[field]
@@ -157,6 +166,9 @@ def build_report(engine, *, check_host=False, environ=None):
         require("config." + field, actual == expected and
                 (type(actual) is int if field == "window" else isinstance(actual, str)),
                 "Serving requires " + field + "=" + str(expected), actual)
+    kernel = config.get("single_pass_kernel", "overlay")
+    require("config.single_pass_kernel", kernel in ("batched_v4", "batched_kv_split4"),
+            "Explicit original batched V4 or isolated batched KV-split candidate required", kernel)
     max_q = config.get("max_query_chunk", 1024)
     prefix_slots = config.get("prefix_cache_slots", 0)
     prefix_copy = config.get("prefix_copy_backend", "torch_reference")
@@ -207,7 +219,12 @@ def build_report(engine, *, check_host=False, environ=None):
         if valid:
             roots[field] = Path(value).expanduser()
     source = roots.get("source_root")
-    for relative in REQUIRED_SOURCE_FILES:
+    required_files = REQUIRED_SOURCE_FILES
+    if kernel == "batched_kv_split4":
+        required_files += ("experimental/single_pass/batched_kv_split_bridge.cpp",
+            "experimental/single_pass/batched_kv_split_api.h", "experimental/single_pass/kv_split_tiling.h",
+            "experimental/single_pass/kv_split_reduce_api.h")
+    for relative in required_files:
         add("source." + relative, "UNKNOWN" if source is None else
             ("PASS" if (source / relative).is_file() else "BLOCKED"),
             "Required public reader/bridge source file")
@@ -343,7 +360,7 @@ def build_report(engine, *, check_host=False, environ=None):
         if library is None:
             add("host.reader_abi", "UNKNOWN", "library_dir is absent; independent provider/tool checks still ran")
         else:
-            run("host.reader_abi", lambda: _probe_library(library))
+            run("host.reader_abi", lambda: _probe_library(library, kernel))
         require("host.cxx_compiler", any(shutil.which(name) for name in ("c++", "g++", "clang++")),
                 "A host C++ compiler is needed for the matched Torch bridge")
         require("host.ninja", shutil.which("ninja") is not None, "Ninja must be available for the Torch bridge")
