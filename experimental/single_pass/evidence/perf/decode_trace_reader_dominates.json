@@ -1,0 +1,32 @@
+{
+  "date": "2026-12-01 14:35",
+  "status": "DECODE_TRACE_ANALYZED_READER_IS_1_CONSUMER",
+  "trace": "torch_npu profiler analyse on D node (dp3 rank), ON (window=128), captured ~3 decode steps during a proxy request. Files: kernel_details.csv + op_statistic.csv",
+
+  "key_findings": {
+    "reader_qsfa_recent128_batched_serving": {
+      "count": 243,
+      "avg_us": 154.77,
+      "total_us": 37608,
+      "ratio_pct_of_total_device_time": 26.54,
+      "per_step": "81 launches/step (80 layers + 1) x 155us = 12.4ms per decode step",
+      "note": "THE #1 device time consumer"
+    },
+    "CloudMlaPrologV3": {
+      "count": 243, "avg_us": 35.63, "ratio_pct": 6.11,
+      "per_step": "81 x 36us = 2.9ms (runs during decode too — per-token preprocessing)"
+    },
+    "other_top_ops": "QuantBatchMatmulV3 9.6%, SwiGlu 5.55%, DynamicMxQuant 5.17%, MoeDistributeDispatchV3 3.11%"
+  },
+
+  "tpot_reconciliation": {
+    "on_tpot_ms": 23.5, "off_tpot_ms": 14.55, "delta_ms": 8.9,
+    "reader_cost": "reader 12.4ms/step REPLACES the native C4 read (~80us/layer per your earlier note = ~6.5ms/step for 81 layers)",
+    "net_reader_overhead": "~155-80=75us/layer x 81 = ~6ms + ring-write/prolog extra ~= the 8.9ms delta",
+    "conclusion": "The reader kernel's 2x cost vs native read is the PRIMARY TPOT degradation source. Not graph/eager — the KERNEL EXECUTION TIME itself dominates."
+  },
+
+  "graph_note": "Individual kernel entries visible in trace (each qsfa_recent128_batched_serving has own Task ID + start time ~400us apart = per-layer launches). Whether replayed in-graph or eager-launched, the 155us EXECUTION time dominates — optimization must reduce kernel cost, not just launch overhead.",
+
+  "optimization_request": "The reader at 155us/launch (2x native 80us) is the #1 target. Options to analyze: (1) why 2x — the BF16 hot window (128x512 BF16) + C4 cold merge — profile inside the kernel (MIX_AIC: cube 24% mte2 16% scalar 13%); (2) reduce data movement — the hot window re-read per decode token is 128 tokens of BF16 latent (128x512x2B=128KB) + C4; (3) cache/persist hot window across tokens (only 1 new token per step — the previous 127 rows are unchanged!); (4) can the reader skip the cold merge when the query only attends the hot window (recent 128 covers the full query context for decode)?"
+}
