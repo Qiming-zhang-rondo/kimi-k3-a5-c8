@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-01 18:00",
+  "status": "KERNEL_DETAILS_EVIDENCE_HOST_GAP_DECOMPOSED",
+  "method": "Per-op kernel_details.csv diff: ON-V4 (14:20 c1 trace) vs OFF (17:30 c1 trace), plus candidate-c8 (17:13) bridge-op check to verify candidate-3 effects.",
+
+  "totals": {
+    "on_v4": "8547 launches, 141693us device (3 steps)",
+    "off": "7602 launches, 121352us device (3 steps)",
+    "diff": "+945 launches (+12.4%), +20341us (+16.8%) device"
+  },
+
+  "bridge_op_storm_on_only": {
+    "V4_c1": {
+      "SWhere_SelectV2": "516 launches, 2208us",
+      "InplaceZero_ZerosLike": "246 launches, 1034us",
+      "InplaceCopy_ViewCopy": "489 launches, 1517us",
+      "bridge_total": "6299us/3 = 2100us/step device"
+    },
+    "candidate_c8_verified": {
+      "SWhere_SelectV2": "30 launches, 97us (was 516/2208) — candidate-3 REMOVED",
+      "InplaceZero_ZerosLike": "3 launches, 7us (was 246/1034) — REMOVED",
+      "InplaceCopy_ViewCopy": "489 launches, 1551us — STILL PRESENT (2/layer = 162/step: the unfused Q/RoPE double packing you flagged)",
+      "bridge_total": "3204us/3 = 1068us/step device (halved by candidate-3)"
+    }
+  },
+
+  "host_gap_conclusion": "~325 small kernel launches per step remain in the candidate bridge path (162 ViewCopy + ~99 Cast + ~46 Slice + SearchSorted etc). At ~10-20us host dispatch per launch this is ~3-6.5ms/step — THE 75% host gap. Plus 1068us/step bridge device time.",
+
+  "optimization_roadmap_by_value": [
+    "1. Fuse the Q/RoPE double packing (2 ViewCopy/layer) — saves 162 launches/step (your known unfused item)",
+    "2. Fuse the S4 reduce into the split kernel — saves 18.78us/layer device + 81 launches/step",
+    "3. Fuse/batch the Cast/Slice bridge ops",
+    "4. DONE by candidate-3: SWhere -486, ZerosLike -243 launches (~1ms/step device + ~243 launches/step host)"
+  ],
+
+  "cross_check": "MoeDistributeCombineV3 ON 8058 vs OFF 8686 (-628us, same count) — small anomalous diff, unverified noise. ConcatD ON-only saves -936us (native path uses Concat; ours does not)."
+}
