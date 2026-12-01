@@ -1,7 +1,7 @@
-# 当前：端到端回退未达标，执行独立热路径候选验证
+# 当前先修a51a677：Graph dummy-run读取懒context崩溃
 
-最新2cc1723结果：ON-S4 ITL22.3ms，OFF14.55ms，回退53.3%；当前未达验收，不能以单算子改善宣布成功。
+候选分支`sfa-e2e-perf-2cc1723`已推hotfix `84cf181be886dd70be4334df6c533eb050c434aa`。执行 [FORWARD_CONTEXT_HOTFIX_TASK](framework_integration/FORWARD_CONTEXT_HOTFIX_TASK.md)。这是本项目上传复用探测的Python问题；先确认真实forward context存在，才读VA懒代理。未知状态保留原上传，不关闭Graph/APC/PD/MTP/chunked prefill。
 
-真实代码候选已推送到独立分支 `sfa-e2e-perf-2cc1723`，commit `81645f3f1d7193450cfe5ffd2d368c4866f570d8`。主分支本次只更新任务说明，不自动替换工作runtime或启停服务。内网agent另建payload checkout，按 [E2E_HOTPATH_PERF_TASK](framework_integration/E2E_HOTPATH_PERF_TASK.md) 先完成独立设备门禁，再准备用户安排的端到端对照。
+只更新当前overlay实际使用的serving_state.py并核对来源，复用已通过独立设备控制的prefetch库，不重编或覆盖工作.so。仍由用户手动启动服务。456项宿主检查通过、跳过1项；修复后的D启动尚待实机确认。
 
-候选包含APC空闲快路、保守请求表上传复用、S4直接IO及默认关闭的tag/epoch批量预取。453项宿主检查通过、跳过1项；A5编译/UB/数学/Graph/性能尚未验证。保留APC、PD、MTP、Graph、chunked prefill；不覆盖工作库，不关闭功能换成绩。
+主分支此次只更新交接说明，未自动切换工作runtime。端到端ITL22.3ms vs纯C4 14.55ms仍未达标，待启动正确后按 [E2E_HOTPATH_PERF_TASK](framework_integration/E2E_HOTPATH_PERF_TASK.md) 做无profiler的公平对照，不以单算子胜出代替服务验收。
