@@ -1,0 +1,27 @@
+{
+  "date": "2026-12-02 09:50",
+  "status": "HOST_REDUCE_BIGWIN_TPOT_GAP_FROM_53PCT_TO_9_9PCT",
+  "run": "aiperf_2026-12-02_09-39-03, c1, host-reduce branch 3efade7 (fused routes + fused query pack + head4 reducer + upload reuse fix + prefetch + mask removal), both switches ON, no profiler during run, full PD serving",
+
+  "results_c1": {
+    "tpot_ms": {"v4": 23.5, "s4": 22.3, "host_reduce": 16.0, "off": 14.55, "hr_vs_off": "+9.9%"},
+    "ttft_ms": {"v4": 3932.8, "s4": 3641.9, "host_reduce": 3801.1, "off": 2855.8, "hr_vs_off": "+33.1%"},
+    "request_latency_ms": {"v4": 20803, "s4": 19657, "host_reduce": 15272, "off": 13302, "hr_vs_off": "+14.8%"},
+    "output_throughput_tps": {"v4": 34.5, "s4": 36.6, "host_reduce": 47.1, "off": 54.1, "hr_vs_off": "-13.0%"},
+    "duration_s": {"v4": 1040.4, "s4": 983.1, "host_reduce": 763.9, "off": 665.3}
+  },
+
+  "progression": "TPOT gap vs OFF: V4 +61.7% -> S4 +53.3% -> HOST-REDUCE +9.9%. User's ~14ms prediction nearly landed (16.0ms); remaining 1.45ms matches the reduce estimate (18.78us x 81 layers = 1.52ms).",
+
+  "remaining_gaps": {
+    "tpot_1_45ms": "Matches the unfused-reduce estimate. Fusing reduce into the split kernel (or the head4 benefits) could close most of it.",
+    "ttft_945ms_plus33pct": "Structural prefill costs with no current optimization: ring writes (81 layers x 14 chunks = 1134 producer writes), P-side reader delta (~22us x 81 x 14 ~ 25ms), possible DSACP TP8 gather, PD pin. User predicted this ('TTFT will degrade because of the ring'). P-side prefill trace never captured — needed to decompose."
+  },
+
+  "next_steps": [
+    "1. Push the c8 comparison (user may run c8 on this build for the high-concurrency picture)",
+    "2. P-side prefill trace to decompose the 945ms TTFT gap (ring writer kernels + DSACP gather visibility)",
+    "3. Reduce fusion remains the TPOT endgame (1.5ms/step)",
+    "4. GPQA accuracy comparison still pending after perf stabilizes"
+  ]
+}
