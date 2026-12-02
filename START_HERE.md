@@ -1,23 +1,11 @@
-# 当前：P侧融合整包，一次拉取完成构建和验证
+# 当前紧急修复：NoPack格式门禁
 
-实现已推 `sfa-host-reduce-next`，精确commit：`6b576b628032468e413d672f8bd855e6f823eb70`。
+代码已推`sfa-host-reduce-next`：`8e1534ace21d9cf0bdc30a1b5136bd023d3ac6cc`。本分支只同步任务，runtime取该精确源码commit。
 
-执行 [P_PREFILL_NOPACK_TASK](framework_integration/P_PREFILL_NOPACK_TASK.md)。本分支此次仅同步交接说明和宿主证据，**工作runtime在上述源码commit，不能只拉本分支就当优化接入**。
+执行 [FORMAT_GATE_FIX_TASK](framework_integration/FORMAT_GATE_FIX_TASK.md)。根因是Python `type(value) is int`误拒绝Torch-NPU 2.10返回的Format(IntEnum)。Python与C++格式策略已一起修，保留原stride/对齐/storage检查，接受ND2/NCHW0，拒绝私有格式和未知值。
 
-本轮一起交付：
-- P大T原生S1 NoPack，Q/RoPE直接搬入既有L1，取消外部pack；
-- 新P入口启用已有标签预取，按实际硬件最多32 AIC；单次attention，无外部reduce；
-- 完整DSACP分片直接使用缓存路由视图，取消每层4次route copy；尾分片继续补齐；
-- 同时启用每步路由融合，大T形状的外部pack仅作不支持直接读取时的融合fallback；
-- 保留小T/D已验证S4/S2，保留APC/PD/Graph/MTP/chunk生命周期和缓存布局。
+**复用现有已构建的P NoPack库，不要重新编译ASC、升级CANN或重新搭环境。** 更新源码后只会按hash自动编译薄C++ bridge。用提交中的原版runner，撤销现场临时.contiguous改动；参数与原门禁相同，改新输出目录即可。实际入口必须带_nopack，失败时原始format值/类型已经自动落盘。
 
-一次取得这份匹配的源码、Python与构建选项：
-```bash
-git fetch origin sfa-host-reduce-next
-git worktree add --detach /tmp/qsfa-p-nopack-src-6b576b6 6b576b628032468e413d672f8bd855e6f823eb70
-```
-目录已存在时检查HEAD后复用，不覆盖现有工作目录。进入该目录按任务文档独立构建并跑完整门禁；内网agent自行处理常规构建问题、保存最小错误/diff，避免反复让用户中转。通过后准备P overlay和新library_dir供用户一次手动重启，不自动停止服务。D无需为这轮P优化反复重启。
+506项宿主检查完成：504通过、2项旧fixture跳过；10个发布blob逐项SHA核对。A5门禁仍需内网结果。用户当前D TPOT15.6ms对纯C4 14.95ms作为有效基线保留，无需重做整轮性能；之后若测现有性能，先确认实际NoPack入口。
 
-499项宿主回归完成（497通过、2项旧fixture跳过），另1项实际Head4 VF检查通过；23个发布Git blob逐项匹配本地SHA。新P的A5编译、设备数学/Graph及TTFT收益尚待结果，不能宣称已达到纯C4性能。
-
-BF16 ring写入仍是独立有序调用；S1 mask/多head组输出拼接仍保留，不把它们冒称已融合。新的性能修复不是GPQA问题已解决的证据。
+全部P融合6b576b6保留，不拆分追加候选；内网agent自行处理普通编译/API问题。不要自动启停服务，由用户控制重启。
