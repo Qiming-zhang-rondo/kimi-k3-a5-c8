@@ -1,7 +1,7 @@
-# 当前：修P侧大chunk仍走旧reader
+# 当前：NoPack格式门禁已修；复用已编译P库
 
-执行 [P_PREFILL_NOPACK_TASK](framework_integration/P_PREFILL_NOPACK_TASK.md)。本轮一次交付P整套：原生S1 NoPack（Q/RoPE→L1）、标签批量预取、实际核数最多32 AIC、每步路由融合、完整DSACP路由视图复用、大T外部pack融合回退。P单次attention、72B tiling、无外部归约；T<=8已验证S4/S2路径保留。
+执行 [FORMAT_GATE_FIX_TASK](framework_integration/FORMAT_GATE_FIX_TASK.md)。直接原因是Python精确类型判断误拒绝Torch-NPU 2.10的`Format(IntEnum)`。本轮同时修Python/C++ plain格式策略，保留stride/对齐/storage检查，并补上首例失败也能落盘的原始格式诊断。
 
-新库可选能力使旧724库仍能跑小T，但大T旧库fallback不算本轮优化生效。请先在独立构建/输出目录完成数学、空侧、Graph更新门禁，再交付P侧使用；服务仍由用户手动启停。
+无需再编译ASC或升级CANN：复用已编译的P NoPack库，更新源码后仅自动重编薄C++ bridge。用本次原版runner，撤销现场临时`.contiguous()`改动，沿用已有独立数学/Graph门禁即可。全部P融合仍在同一份源码里；不自动重启服务。
 
-源码/宿主检查已完成，A5构建与P侧收益尚待返回证据。不预报TTFT降幅，也不将本次优化误称为GPQA问题已修复。
+当前D TPOT15.6ms对纯C4 14.95ms作为有效基线保留。实际NoPack是否选中用完整kernel名及选路元数据确认，不能从延迟或已设置开关推断。

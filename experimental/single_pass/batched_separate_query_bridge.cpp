@@ -34,8 +34,10 @@ NoPackQuerySpan CheckQuery(const at::Tensor &value,c10::Device device,int64_t to
     // TorchNPU logical strides alone do not describe private NZ storage.
     // The verified v2.10 API reads its host storage descriptor only: no format
     // cast, NPU kernel, synchronization or tensor-value extraction occurs.
-    TORCH_CHECK(at_npu::native::get_npu_format(value)==ACL_FORMAT_ND,
-                name," must have physical ACL_FORMAT_ND for direct raw addressing; use packed fallback otherwise");
+    const auto physicalFormat=at_npu::native::get_npu_format(value);
+    TORCH_CHECK(recent128_single_pass::NoPackIsPlainQueryFormat(physicalFormat,ACL_FORMAT_ND,ACL_FORMAT_NCHW),
+                name," requires physical ND or unpadded NCHW base storage for direct raw addressing, got format=",
+                physicalFormat,"; retain packed fallback for private/unknown formats");
     const auto layout=recent128_single_pass::MakeNoPackQuerySpan(tokens,heads,width,
         value.stride(0),value.stride(1),value.stride(2),reinterpret_cast<uintptr_t>(value.data_ptr()));
     TORCH_CHECK(value.storage_offset()>=0,"NoPack raw query requires a nonnegative storage offset");
@@ -59,7 +61,7 @@ pybind11::dict Configuration()
     result["direct_query_inputs"]=true;
     result["query_pack_kernel_launches"]=0;
     result["query_strides_unit"]="BF16_elements";
-    result["required_raw_query_format"]="ACL_FORMAT_ND";
+    result["required_raw_query_format"]="ACL_FORMAT_ND_or_NCHW";
     result["head4_reducer_enabled"]=QsfaBatchedKvSplitNoPackReduceHead4Enabled()==1;
     result["tag_prefetch_enabled"]=QsfaBatchedKvSplitNoPackTagPrefetchEnabled()==1;
     result["reduction_entry"]=ReductionEntry(QsfaBatchedKvSplitNoPackReduceHead4Enabled()==1);
@@ -227,7 +229,7 @@ public:
         result["workspace_bytes"]=workspaceBytes_;result["tiling_bytes"]=splits_>1?112:72;
         result["abi_version"]=3;result["buffers_bytes"]=208;
         result["direct_query_inputs"]=true;result["raw_query_strides_per_call"]=true;
-        result["required_raw_query_format"]="ACL_FORMAT_ND";
+        result["required_raw_query_format"]="ACL_FORMAT_ND_or_NCHW";
         result["query_pack_kernel_launches"]=0;
         result["attention_launches"]=1;result["reduction_launches"]=splits_>1?1:0;
         result["native_output_zero_init"]=splits_==1;

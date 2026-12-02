@@ -6,6 +6,15 @@
 // Host-only guards for the deliberately narrow first NoPack candidate.
 // These eligibility bounds are not a claim about broader SDK capabilities.
 namespace recent128_single_pass {
+inline bool NoPackIsPlainQueryFormat(int64_t actual,int64_t nd,int64_t nchw)
+{
+    // TorchNPU v2.10 FormatHelper marks both as unpadded base formats.
+    // NCHW rank3 merely adds a leading singleton storage dimension; base
+    // format casting changes descriptor tags only, not the linear payload.
+    // Private formats (NZ/NC1HWC0/etc.) remain excluded despite logical
+    // Tensor contiguity. SDK enum values are supplied by the real bridge.
+    return actual==nd || actual==nchw;
+}
 struct NoPackQuerySpan {
     uint64_t tokenStride;
     uint64_t headStride;

@@ -71,12 +71,15 @@ def direct_query_eligibility(query, rope, heads, splits, format_probe=None, *, l
     maximum = (1 << 64) - 1
     for name, tensor, width in (("query", query, 512), ("rope", rope, 64)):
         try:
-            # Verified Torch-NPU host descriptor query; ACL_FORMAT_ND is 2.
+            # Torch-NPU 2.10 returns Format(IntEnum), not an exact builtin int.
+            # ND(2) and NCHW(0) have plain, unpadded storage for these rank3
+            # views. Stride/span guards below still apply; private NZ does not.
             physical_format = format_probe(tensor)
         except Exception:
             return False, name + "_physical_format_unknown"
-        if type(physical_format) is not int or physical_format != 2:
-            return False, name + "_requires_nd_format"
+        if (not isinstance(physical_format, int) or isinstance(physical_format, bool)
+                or int(physical_format) not in (0, 2)):
+            return False, name + "_requires_plain_format"
         strides = tuple(tensor.stride())
         if len(strides) != 3 or strides[2] != 1:
             return False, name + "_feature_stride"
@@ -224,6 +227,7 @@ class ServingReader:
                     direct_query=dict(enabled=self.direct_query, activation="SFA_RECENT128_DIRECT_QUERY",
                         configuration=dict(self.direct_bridge.configuration()) if self.direct_bridge is not None else None,
                         nd_format_probe_available=callable(self._direct_format_probe),
+                        raw_query_format_policy="ND2_or_NCHW0; int_and_IntEnum; private_or_unknown_rejected",
                         fallback="existing_packed_reader", device_validation="PENDING"),
                     fused_query_pack=dict(enabled=self.fused_query_pack,
                         activation="SFA_RECENT128_FUSED_QUERY_PACK", prepared_buckets=len(self._query_packers),

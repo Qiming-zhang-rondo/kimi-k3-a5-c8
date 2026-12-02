@@ -98,6 +98,29 @@ int main(){
              "QsfaBatchedServingNoPackTagPrefetchEnabled","QsfaBatchedServingLaunchNoPack",
              "QsfaBatchedServingNoPackMaxAic"))
 
+    def test_plain_base_format_policy_admits_nchw_without_admitting_private_layouts(self):
+        self.compile_run(r'''
+#include "batched_separate_query_host_span.h"
+#include <cassert>
+using namespace recent128_single_pass;
+int main(){
+ // Official TorchNPU public format values: ND2/NCHW0/NZ29.
+ constexpr int64_t nd=2,nchw=0;
+ assert(NoPackIsPlainQueryFormat(nd,nd,nchw));
+ assert(NoPackIsPlainQueryFormat(nchw,nd,nchw));
+ const int64_t formats[]={-1,1,3,4,12,29,50,51,100};
+ for(int64_t format:formats)
+  assert(!NoPackIsPlainQueryFormat(format,nd,nchw));
+ // Admitting a plain base tag does not relax direct stride/alignment guards.
+ bool rejected=false;
+ try{MakeNoPackQuerySpan(4,64,512,32768,512,2,0x1000);}
+ catch(const std::invalid_argument&){rejected=true;}
+ assert(rejected);
+ auto q=MakeNoPackQuerySpan(4,64,512,64*576,576,1,0x1000);
+ assert(q.bytes==(4ULL*64*576-64)*2);
+}
+''')
+
     def test_partial_additive_s1_exports_do_not_claim_launch_capability(self):
         self.compile_run(r'''
 #include "batched_separate_query_optional_capabilities.h"

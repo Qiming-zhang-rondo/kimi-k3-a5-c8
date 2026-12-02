@@ -1,5 +1,6 @@
 """Exercise reader orchestration and ABI selection without an NPU claim."""
 from pathlib import Path
+from enum import IntEnum
 import importlib.util
 import os
 import sys
@@ -174,7 +175,7 @@ class ServingDirectQueryTests(unittest.TestCase):
 
     def test_non_nd_or_unavailable_physical_format_probe_keeps_pack_fallback(self):
         for probe,reason in ((None,"physical_format_probe_unavailable"),
-                             (lambda value:29,"query_requires_nd_format")):
+                             (lambda value:29,"query_requires_plain_format")):
             with self.subTest(reason=reason):
                 torch,reader,args,scratch,old,plans=self.fixture()
                 reader._direct_format_probe=probe
@@ -182,6 +183,40 @@ class ServingDirectQueryTests(unittest.TestCase):
                 self.assertFalse(any(plan.calls for plan in plans))
                 self.assertEqual(reader.last_call_metadata["direct_query_fallback_reason"],reason)
                 np.testing.assert_array_equal(output.data[:-1],5)
+
+    def test_torch_npu_210_format_enum_admits_plain_storage_without_copy(self):
+        class Format(IntEnum):
+            NCHW=0
+            ND=2
+            FRACTAL_NZ=29
+        for format_value in (Format.ND,Format.NCHW,2,0):
+            for tokens in (4,32):
+                with self.subTest(format_value=format_value,tokens=tokens):
+                    torch,reader,args,scratch,old,plans=self.fixture(tokens=tokens)
+                    reader._direct_format_probe=lambda value:format_value
+                    scratch["large_t_direct_query"]=tokens>8
+                    with patch.dict(sys.modules,{"torch":torch}), \
+                         patch.object(Tensor,"copy_",side_effect=AssertionError("Format normalization launched a copy")):
+                        output=reader.read(*args)
+                    self.assertTrue(reader.last_call_metadata["direct_query"])
+                    self.assertTrue(plans[0].calls)
+                    self.assertIs(plans[0].calls[0][0],args[0])
+                    self.assertIs(plans[0].calls[0][1],args[1])
+                    np.testing.assert_array_equal(output.data[:-1],5)
+                    np.testing.assert_array_equal(output.data[-1],0)
+
+    def test_format_policy_does_not_coerce_unknown_private_or_boolean_values(self):
+        class Format(IntEnum):
+            FRACTAL_NZ=29
+        for format_value in (Format.FRACTAL_NZ,3,1,30,-1,True,False,2.0,"2",None):
+            with self.subTest(format_value=format_value):
+                torch,reader,args,scratch,old,plans=self.fixture()
+                reader._direct_format_probe=lambda value:format_value
+                with patch.dict(sys.modules,{"torch":torch}):
+                    reader.read(*args)
+                self.assertFalse(reader.last_call_metadata["direct_query"])
+                self.assertFalse(plans[0].calls)
+                self.assertEqual(reader.last_call_metadata["direct_query_fallback_reason"],"query_requires_plain_format")
 
     def test_preflight_requires_explicit_new_abi_without_launching_device(self):
         spec=importlib.util.spec_from_file_location("direct_preflight",Path(__file__).resolve().parents[1]/"serving_preflight.py")

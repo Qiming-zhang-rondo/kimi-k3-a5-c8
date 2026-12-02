@@ -6,7 +6,9 @@ FP64 mathematical mixed-KV reference, and mutation of fixed-address graph
 inputs. It does not test the native quantizer or claim serving/TPOT readiness.
 """
 import argparse
+import enum
 import json
+import numbers
 from pathlib import Path
 import sys
 import traceback
@@ -16,6 +18,99 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT/"framework_integration"))
 sys.path.insert(0, str(HERE))
+
+
+def _qualified_type(value):
+    return type(value).__module__ + "." + type(value).__qualname__
+
+
+def _host_scalar(value):
+    """Never repr/item/cpu an unexpected tensor returned by a probe."""
+    if value is None or type(value) in (str, bool, int):
+        return value
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, enum.Enum) and type(value.value) in (str, bool, int):
+        return value.value
+    return None
+
+
+def query_input_diagnostics(reader, query, rope):
+    """Compact host-descriptor evidence, outside capture and timed replay.
+
+    Logical contiguity is recorded independently of the NPU physical format.
+    This diagnostic does not decide eligibility or change/materialize inputs.
+    """
+    probe = getattr(reader, "_direct_format_probe", None)
+    result = dict(scope="host_metadata_only_no_device_value_reads",
+                  snapshot_is_not_recent_graph_replay_proof=True,
+                  inputs_materialized_by_diagnostic=False, tensors={})
+    for name, tensor in (("query", query), ("rope", rope)):
+        item = dict(tensor_type=_qualified_type(tensor))
+        for field, getter in (("shape", lambda: tuple(tensor.shape)),
+                              ("strides", lambda: tuple(tensor.stride())),
+                              ("storage_offset", lambda: tensor.storage_offset()),
+                              ("logical_contiguous", lambda: tensor.is_contiguous())):
+            try:
+                value = getter()
+                item[field] = ([_host_scalar(part) for part in value] if type(value) is tuple
+                               else _host_scalar(value))
+            except Exception as error:
+                item[field + "_error_type"] = _qualified_type(error)
+        for field in ("dtype", "device"):
+            value = getattr(tensor, field, None)
+            label = _host_scalar(value)
+            # torch.dtype/device stringify descriptor metadata, not tensor data.
+            if label is None and _qualified_type(value) in ("torch.dtype", "torch.device"):
+                label = str(value)
+            item[field] = label if label is not None else _qualified_type(value)
+        try:
+            address = tensor.data_ptr()
+            if isinstance(address, numbers.Integral):
+                item["data_ptr_positive"] = address > 0
+                item["data_ptr_alignment_mod32"] = int(address % 32)
+        except Exception as error:
+            item["data_ptr_error_type"] = _qualified_type(error)
+        physical = dict(probe_available=callable(probe))
+        if callable(probe):
+            module = getattr(probe, "__module__", None)
+            qualname = getattr(probe, "__qualname__", getattr(probe, "__name__", None))
+            if type(module) is str and type(qualname) is str:
+                physical["probe_name"] = module + "." + qualname
+            try:
+                value = probe(tensor)
+                physical.update(status="RETURNED", returned_type=_qualified_type(value),
+                                raw_host_scalar=_host_scalar(value))
+            except Exception as error:
+                arguments = getattr(error, "args", ())
+                message = arguments[0][:400] if arguments and type(arguments[0]) is str else None
+                physical.update(status="ERROR", error_type=_qualified_type(error),
+                                error=message)
+        else:
+            physical["status"] = "UNAVAILABLE"
+        item["physical_format"] = physical
+        result["tensors"][name] = item
+    return result
+
+
+def record_reader_entry(report, name, result, reader, query, rope, persist, **requirements):
+    """A required-entry failure must retain the case and its raw descriptors."""
+    result["reader_entry_not_replay_evidence"] = dict(reader.last_call_metadata)
+    result["query_inputs"] = query_input_diagnostics(reader,query,rope)
+    result["query_input_storage"] = "fixed_views_into_merged_query_buffer"
+    result["entry_validation"] = "PENDING"
+    report["cases"][name] = result
+    persist()
+    try:
+        result["reader_entry_not_replay_evidence"] = direct_entry_evidence(
+            reader.last_call_metadata,**requirements)
+    except RuntimeError:
+        result["entry_validation"] = "FAILED"
+        result["passed"] = False
+        persist()
+        raise
+    result["entry_validation"] = "PASSED"
+    persist()
 
 
 def direct_entry_evidence(metadata, *, required, tokens, heads, keys, large_t_required=False):
@@ -257,8 +352,13 @@ def main(argv=None):
                 token_banks,buffers["positions"],token_epochs,buffers["valid"],queries)
             reader.prepare(device=device,cold_pages=data["cold"].shape[0],
                 token_capacity=t,request_capacity=batch,ring_binding=ring,table_columns=data["table"].shape[1])
+            # These are views into the SAME fixed merged input storage. Phase
+            # updates below and the stale-epoch restore update that storage.
+            # Do not insert .contiguous() allocations/copies inside call().
+            query_input = buffers["query"][:,:,:512]
+            rope_input = buffers["query"][:,:,512:]
             def call():
-                return reader.read(buffers["query"][:,:,:512],buffers["query"][:,:,512:],buffers["cold"],
+                return reader.read(query_input,rope_input,buffers["cold"],
                     buffers["indices"],buffers["table"],buffers["qcum"],buffers["kvlen"],ring,
                     buffers["banks"],buffers["epochs"])
             def host(value):return value.detach().float().cpu().numpy()
@@ -267,11 +367,11 @@ def main(argv=None):
                 result = metric(host(output),expected)
                 result["faults_zero"] = all(not bool(v.cpu().any()) for v in reader.fault_buffers())
                 result["passed"] &= result["faults_zero"]
-                result["reader_entry_not_replay_evidence"] = direct_entry_evidence(reader.last_call_metadata,
+                # Persist the raw decision and descriptor evidence BEFORE a
+                # required-entry assertion can abort this first failing case.
+                record_reader_entry(report,name,result,reader,query_input,rope_input,persist,
                     required=args.require_direct_query,tokens=t,heads=args.heads,keys=args.keys,
                     large_t_required=args.require_large_t_direct_query)
-                report["cases"][name] = result
-                persist()
                 if not result["passed"]:raise RuntimeError(name+" failed independent mathematical control")
             with torch.inference_mode():
                 output = call()

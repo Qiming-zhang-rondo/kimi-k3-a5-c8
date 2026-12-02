@@ -1,0 +1,31 @@
+{
+  "status": "HOST_REGRESSION_PASSED_A5_GATE_PENDING",
+  "date": "2026-12-02",
+  "base": "6b576b628032468e413d672f8bd855e6f823eb70",
+  "report": "8a9feca240b1eac8a29b7e1496d8725d868d6fc1",
+  "root_cause": "Exact Python type check rejects Torch-NPU Format(IntEnum), including valid ND2",
+  "fix": [
+    "Accept int/IntEnum excluding bool; only ND2/NCHW0",
+    "C++ plain-format policy matches Python; original stride/alignment/storage guards preserved",
+    "Required-entry failure persists raw format/type and fixed-input-storage descriptors"
+  ],
+  "host_tests": {
+    "total": 506,
+    "passed": 504,
+    "skipped": 2,
+    "exit_code": 0,
+    "skips": "Existing archived mxllm and PR199 source fixtures unavailable"
+  },
+  "asc_library_rebuild_required": false,
+  "thin_cpp_bridge_rebuild": "automatic via source hash",
+  "reuse_library": "/tmp/hot128_serving/reader-build-p-nopack/libqsfa_recent128_direct.so",
+  "user_reported_current_d_tpot_ms": {
+    "recent": 15.6,
+    "c4": 14.95,
+    "delta": 0.65,
+    "scope": "Current deployed baseline; does not prove NoPack activation"
+  },
+  "device_math_graph_after_fix": "PENDING",
+  "service_actions": false,
+  "primary_source": "https://github.com/Ascend/pytorch/blob/304cdca09979f491610628ac3099ccdf6994f8e2/torch_npu/npu/_format.py"
+}
