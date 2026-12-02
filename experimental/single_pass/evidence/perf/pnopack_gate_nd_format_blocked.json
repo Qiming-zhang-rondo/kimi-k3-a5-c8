@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-02 20:15",
+  "status": "P_NOPACK_GATE_BLOCKED_ND_PHYSICAL_FORMAT",
+  "branch": "sfa-host-reduce-next @ 6b576b6 (P prefill NoPack bundle)",
+
+  "build_success": "reader-build-p-nopack on 178: ALL 5 markers verified (NoPackLargeTEnabled=1, NoPackTilingBytes=72, NoPackTagPrefetchEnabled=1, NoPackMaxAic=32, NoPackAbiVersion=3, LaunchNoPack present)",
+
+  "gate_failure": {
+    "command": "SFA_RECENT128_DIRECT_QUERY=1 python3 run_batched_smoke.py --library-dir /tmp/hot128_serving/reader-build-p-nopack --kernel batched_kv_split4 --heads 64 --keys 4096 --graph --poison-invalid-topk --require-direct-query --require-large-t-direct-query --case b1_q4 --case b1_q32 --case b1_q128 --case b8_q4 --output /tmp/p-nopack-first-check",
+    "error": "NoPack entry required for this bucket but packed fallback ran: query_requires_nd_format",
+    "fails_at": "first case b1_q4_eager — the reader's direct_query_eligibility format probe rejects the query",
+    "reason_chain": "direct_entry_evidence -> reader.last_call_metadata shows direct_query=False with fallback_reason=query_requires_nd_format (serving_reader.py:79 physical_format != 2 / ACL_FORMAT_ND)"
+  },
+
+  "our_fix_attempt_still_fails": "The runner fed buffers['query'][:,:,:512] and [:,:,512:] SLICED VIEWS (non-ND). We patched the runner to use .contiguous() separate tensors (query_nope/query_rope) — the error REMAINS query_requires_nd_format. So even freshly contiguous bfloat16 NPU tensors (torch.as_tensor(numpy, device, dtype=bf16).contiguous() slices) fail the physical format probe.",
+
+  "questions": [
+    "1. What exactly does your format_probe query, and what does it return for a fresh contiguous torch_npu bfloat16 tensor on CANN 9.2.1 / torch 2.10? Our result suggests the probe returns non-2 for ordinary contiguous NPU tensors on this stack — is the probe API/version-compatible (the 'Verified Torch-NPU host descriptor query' may not hold on this wheel)?",
+    "2. If the probe needs a specific call or fallback (e.g., descriptor query unavailable -> default ND for contiguous), should eligibility treat is_contiguous() as sufficient when the descriptor query is unavailable?",
+    "3. Production serving path: was the small-T NoPack (deployed yesterday) actually ACTIVE in production, or silently falling back the same way? This morning's D trace (during the accuracy run) showed qsfa_recent128_batched_kv_split_attention at 74.80us — we could not tell from the op name whether that was the NoPack path or the fallback. If the fallback ran, yesterday's TPOT 16.0ms was achieved BY the fallback, and the real NoPack gain is unmeasured."
+  ],
+
+  "requested_action": "Fix the format probe / eligibility so the gate can validate the P NoPack path (and clarify whether production small-T NoPack ever activated). We can re-run the gate + capture the direct-path metadata immediately after."
+}
