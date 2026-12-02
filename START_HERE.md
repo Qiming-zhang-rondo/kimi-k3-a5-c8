@@ -1,7 +1,7 @@
-# 当前：按已有14ms对23ms回退直接交付源码优化
+# 当前：Q/RoPE打包融入attention reader的NoPack源码候选
 
-本轮阅读 [HOST_REDUCE_SOURCE_DELIVERY](framework_integration/HOST_REDUCE_SOURCE_DELIVERY.md)。用户明确不追加机测：不要求补测证明回退，不自动部署、构建NPU或启停服务。
+阅读 [DIRECT_QUERY_FUSION_TASK](framework_integration/DIRECT_QUERY_FUSION_TASK.md)。新ABI3/208B入口直接加载原Q512/RoPE64到既有L1，取消独立pack kernel和中间GM写入。原ABI2、C4/BF16缓存、S4/S2计算、Head4归约及所有生命周期功能保留。
 
-已写：真实native capture判定下的bank/epoch上传复用（含空DP步）；可选一次kernel的路由构造；可选四head批量归约器；Q/RoPE两次打包融合一次。原主attention、缓存布局、APC/PD/MTP/Graph/chunked prefill保留。
+初版优化仅适用于T<=8/full64-head组/ND且满足stride对齐，其他形状明确回退旧packed路径；NoPack默认关闭，选用时加载权重前检查新库。源码和本地数学/布局测试不代表A5编译/数值/Graph或性能已通过，不承诺完整省掉17.21us。
 
-本次交付是源码和本地验证，没有新A5性能结论；不声称23ms已恢复14ms。默认开关与已实现入口详见说明。
+本次只交付代码，不自动构建NPU、部署、启停服务或索要新的机测。当前16.0ms对纯C4 14.55ms的差距仍待实际改进。

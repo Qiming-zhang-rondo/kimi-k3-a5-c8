@@ -27,7 +27,11 @@
 #include "kernel_tiling/kernel_tiling.h"
 #include "lib/matmul_intf.h"
 #include "lib/matrix/matmul/tiling.h"
+#if defined(QSFA_RECENT_SEPARATE_QUERY) && QSFA_RECENT_SEPARATE_QUERY
+#include "kv_quant_sparse_flash_attention_service_cube_separate_query_mla.h"
+#else
 #include "../../../native_c4_source/source/ascendc/kv_quant_sparse_flash_attention/arch35/kv_quant_sparse_flash_attention_service_cube_mla.h"
+#endif
 #include "kv_quant_sparse_flash_attention_service_vector_mla.h"
 #if QSFA_RECENT_KV_SPLIT && QSFA_RECENT_BATCHED
 #include "../batched_kv_split_task_map.h"
@@ -88,6 +92,19 @@ public:
         }
     }
 #if QSFA_RECENT_BATCHED
+    #if defined(QSFA_RECENT_SEPARATE_QUERY) && QSFA_RECENT_SEPARATE_QUERY
+    __aicore__ inline void InitSeparateQuery(__gm__ uint8_t *rope,
+        uint64_t queryTokenStride, uint64_t queryHeadStride,
+        uint64_t ropeTokenStride, uint64_t ropeHeadStride, uint32_t headBegin)
+    {
+        if ASCEND_IS_AIC {
+            // InitCalcParamsEach has already mapped this task to a GLOBAL
+            // TND row; runInfo.s1oIdx is request-local and cannot replace it.
+            cubeBlock.InitSeparateQuery(rope, queryTokenStride, queryHeadStride,
+                ropeTokenStride, ropeHeadStride, kvSplitGlobalRow, headBegin);
+        }
+    }
+    #endif
     __aicore__ inline void InitServingBatch(__gm__ uint8_t *requestBanks,
         __gm__ uint8_t *requestEpochs, __gm__ uint8_t *ringEpochs,
         __gm__ uint8_t *queryValid, __gm__ uint8_t *faults,

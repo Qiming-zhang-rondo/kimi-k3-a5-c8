@@ -21,12 +21,14 @@ _STATES = {}
 
 
 @lru_cache(maxsize=4)
-def _preflight_serving(source_root, library_dir, kernel="batched_v4"):
+def _preflight_serving(source_root, library_dir, kernel="batched_v4", direct_query=False):
     """Host-only capability symbols, before loading the model's weight shards."""
     import ctypes
     library = Path(library_dir).expanduser().resolve() / "libqsfa_recent128_direct.so"
     root = Path(source_root).expanduser().resolve()
     split = kernel == "batched_kv_split4"
+    if direct_query and not split:
+        raise RuntimeError("Direct query requires the batched_kv_split4 reader")
     bridge_name = "batched_kv_split_bridge.cpp" if split else "batched_serving_bridge.cpp"
     if not library.is_file() or not (root / "experimental/single_pass" / bridge_name).is_file():
         raise RuntimeError("Build the explicitly selected isolated serving reader before loading model weights")
@@ -50,6 +52,15 @@ def _preflight_serving(source_root, library_dir, kernel="batched_v4"):
                 if function() != expected:
                     raise RuntimeError("Batched KV-split host capability mismatch: " + symbol)
             getattr(handle, "QsfaBatchedKvSplitLaunch")
+        if direct_query:
+            for symbol, expected in (("QsfaBatchedKvSplitNoPackAbiVersion", 3),
+                                     ("QsfaBatchedKvSplitNoPackBuffersBytes", 208),
+                                     ("QsfaBatchedKvSplitNoPackTilingBytes", 112)):
+                function = getattr(handle, symbol)
+                function.argtypes, function.restype = [], ctypes.c_uint32
+                if function() != expected:
+                    raise RuntimeError("NoPack host capability mismatch: " + symbol)
+            getattr(handle, "QsfaBatchedKvSplitLaunchNoPack")
     except (OSError, AttributeError) as error:
         raise RuntimeError("Cannot load the selected " + kernel + " host exports from " + str(library) +
                            " before model loading: " + str(error)) from error
@@ -58,9 +69,12 @@ def _preflight_serving(source_root, library_dir, kernel="batched_v4"):
     from .serving_reader import load_bridge
     bridge = (load_bridge(str(root), str(library.parent), kernel) if split else
               load_bridge(str(root), str(library.parent)))
+    direct_bridge = (load_bridge(str(root), str(library.parent), "_batched_kv_split_nopack")
+                     if direct_query else None)
     # Retain the dlopen handle; this uses no stream or device-launch ABI.
     return dict(producer=producer, library=str(library), kernel=kernel, abi_version=2 if split else 1, buffers_bytes=160,
-                bridge_configuration=dict(bridge.configuration())), handle
+                bridge_configuration=dict(bridge.configuration()),
+                direct_query_configuration=dict(direct_bridge.configuration()) if direct_bridge is not None else None), handle
 
 
 def preflight_serving(config):
@@ -76,9 +90,18 @@ def preflight_serving(config):
     fused_pack = os.environ.get("SFA_RECENT128_FUSED_QUERY_PACK", "0")
     if fused_pack not in ("0", "1"):
         raise RuntimeError("SFA_RECENT128_FUSED_QUERY_PACK must be 0 or 1")
+    pack_layout = os.environ.get("SFA_RECENT128_QUERY_PACK_LAYOUT", "flat")
+    if pack_layout not in ("flat", "rows4", "native_concat"):
+        raise RuntimeError("SFA_RECENT128_QUERY_PACK_LAYOUT must be flat, rows4 or native_concat")
     if fused_pack == "1":
-        from .serving_query_pack import _default_kernel_factory as query_pack_kernel
+        from .serving_query_pack import _default_kernel_factory, _row_kernel_factory
+        query_pack_kernel = _row_kernel_factory if pack_layout == "rows4" else _default_kernel_factory
         query_pack_kernel()
+    direct_query = os.environ.get("SFA_RECENT128_DIRECT_QUERY", "0")
+    if direct_query not in ("0", "1"):
+        raise RuntimeError("SFA_RECENT128_DIRECT_QUERY must be 0 or 1")
+    if direct_query == "1":
+        return _preflight_serving(config.source_root, config.library_dir, config.single_pass_kernel, True)[0]
     return _preflight_serving(config.source_root, config.library_dir, config.single_pass_kernel)[0]
 
 

@@ -18,6 +18,16 @@ sys.path.insert(0, str(ROOT/"framework_integration"))
 sys.path.insert(0, str(HERE))
 
 
+def direct_entry_evidence(metadata, *, required, tokens, heads, keys):
+    """Do not let an ABI2 fallback masquerade as a tested NoPack entry."""
+    expected = tokens <= 8 and heads % 64 == 0 and keys >= 2048
+    if required and expected and not metadata.get("direct_query",False):
+        raise RuntimeError("NoPack entry required for this bucket but packed fallback ran: " +
+                           str(metadata.get("direct_query_fallback_reason")))
+    return dict(metadata, snapshot_scope="Python launch/capture metadata; not recent replay proof",
+                direct_query_required_here=required and expected)
+
+
 def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference=True, heads=64, topk_prefix=2048):
     import numpy as np
     from host_contract import bf16_round, decode_c4_rows
@@ -182,6 +192,8 @@ def main(argv=None):
     parser.add_argument("--topk-prefix",type=int,default=2048,help="Real valid prefix: include257 and0 to test empty split states")
     parser.add_argument("--poison-invalid-topk",action="store_true",
                         help="Give inactive rows positive in-range IDs to verify device query_valid handling")
+    parser.add_argument("--require-direct-query",action="store_true",
+                        help="Require actual NoPack use for S2/S4 full-64-head cases; large-T fallback remains explicit")
     parser.add_argument("--benchmark",action="store_true",help="After controls, pair full reader vs old batched_v4")
     parser.add_argument("--case",action="append",choices=tuple(CASE_NAMES),
                         help="Repeat for a subset; omit to run B1Q1/B1Q4/B8Q4")
@@ -191,6 +203,8 @@ def main(argv=None):
         if args.heads <= 0: raise ValueError("Positive actual local head count required")
         if args.keys < 2048 or args.keys % 128: raise ValueError("keys must be page-aligned and>=2048")
         if args.topk_prefix < 0 or args.topk_prefix > 2048: raise ValueError("topk-prefix must be in[0,2048]")
+        if args.require_direct_query and args.kernel != "batched_kv_split4":
+            raise ValueError("require-direct-query needs kernel=batched_kv_split4")
     except ValueError as error:
         parser.error(str(error))
     if args.output.exists():parser.error("Use a fresh isolated output directory")
@@ -199,6 +213,7 @@ def main(argv=None):
         native_quantizer_tested=False,prolog_validated=False,latency="NOT_MEASURED",
         graph_requested=args.graph,kernel=args.kernel,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix,
         poison_invalid_topk=args.poison_invalid_topk,benchmark_requested=args.benchmark,selected_shapes=[dict(batch=b,queries=q) for b,q in cases],
+        require_direct_query=args.require_direct_query,
         full_matrix_selected=cases==(SPLIT_CASES if args.kernel == "batched_kv_split4" else DEFAULT_CASES),cases={},timings={})
     def persist():
         (args.output/"results.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
@@ -243,6 +258,8 @@ def main(argv=None):
                 result = metric(host(output),expected)
                 result["faults_zero"] = all(not bool(v.cpu().any()) for v in reader.fault_buffers())
                 result["passed"] &= result["faults_zero"]
+                result["reader_entry_not_replay_evidence"] = direct_entry_evidence(reader.last_call_metadata,
+                    required=args.require_direct_query,tokens=t,heads=args.heads,keys=args.keys)
                 report["cases"][name] = result
                 persist()
                 if not result["passed"]:raise RuntimeError(name+" failed independent mathematical control")

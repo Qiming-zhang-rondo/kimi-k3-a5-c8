@@ -104,7 +104,7 @@ class ServingQueryPackTests(unittest.TestCase):
             prepared.pack(strided_query,strided_rope)
         self.assertEqual(self.kernel.launches,before)
 
-    def reader_fixture(self, *, tokens=4, heads=64, enabled=True):
+    def reader_fixture(self, *, tokens=4, heads=64, enabled=True, layout="flat"):
         torch,reader,args,scratch,plans = direct_io.ServingReaderDirectIOTests().fixture(tokens=tokens,heads=heads)
         torch.npu = NS(is_current_stream_capturing=lambda:self.capture)
         def convert(value):
@@ -119,9 +119,10 @@ class ServingQueryPackTests(unittest.TestCase):
             if hasattr(value,"data"):
                 scratch[name] = convert(value)
         reader.fused_query_pack = enabled
+        reader.query_pack_layout = layout
         key = next(iter(reader.prepared))
         reader._query_packers = {key:pack.PreparedQueryPack(torch_module=torch,output=scratch["query"],
-            heads=heads,kernel_factory=lambda:self.kernel)} if enabled and tokens<=8 else {}
+            heads=heads,kernel_factory=lambda:self.kernel,layout=layout)} if enabled and tokens<=8 else {}
         return torch,reader,tuple(converted),scratch,plans
 
     def test_reader_uses_one_pack_and_no_view_copy_for_all_groups_only_on_split_path(self):
@@ -160,25 +161,139 @@ class ServingQueryPackTests(unittest.TestCase):
         impl = NS(kv_lora_rank=512,qk_rope_head_dim=64,num_kv_heads=1,local_num_heads=64,scale=.04)
         bridge = NS(configuration=lambda:dict(abi_version=2))
         with patch.object(reader_module,"load_bridge",return_value=bridge):
-            with patch.dict(os.environ,{"SFA_RECENT128_FUSED_QUERY_PACK":"1"}):
+            with patch.dict(os.environ,{"SFA_RECENT128_FUSED_QUERY_PACK":"1",
+                                       "SFA_RECENT128_QUERY_PACK_LAYOUT":"rows4"}):
                 enabled = reader_module.ServingReader(config,impl)
-            with patch.dict(os.environ,{"SFA_RECENT128_FUSED_QUERY_PACK":"0"}):
+            with patch.dict(os.environ,{"SFA_RECENT128_FUSED_QUERY_PACK":"0",
+                                       "SFA_RECENT128_QUERY_PACK_LAYOUT":"flat"}):
                 disabled = reader_module.ServingReader(config,impl)
         self.assertTrue(enabled.fused_query_pack)
         self.assertFalse(disabled.fused_query_pack)
         self.assertIsNot(enabled._query_packers,disabled._query_packers)
         self.assertTrue(enabled.configuration()["fused_query_pack"]["enabled"])
+        self.assertEqual(enabled.query_pack_layout,"rows4")
+        self.assertEqual(disabled.query_pack_layout,"flat")
+
+    def row_kernel(self):
+        with patch.object(routes,"_default_kernel_factory",pack._row_kernel_factory):
+            return real_body_kernel()
+
+    def test_rows4_body_matches_reference_and_zeroes_all_padding_for_strided_reuse(self):
+        kernel = self.row_kernel()
+        for tokens in (1,4):
+            for heads in (16,64,65,128):
+                for strided in (False,True):
+                    with self.subTest(tokens=tokens,heads=heads,strided=strided):
+                        query,rope = self.inputs(tokens,heads,strided=strided)
+                        output = QueryTensor(np.full(((heads+63)//64,tokens,64,576),np.nan,np.float32),self.torch.bfloat16)
+                        prepared = pack.PreparedQueryPack(torch_module=self.torch,output=output,heads=heads,
+                                                         kernel_factory=lambda:kernel,layout="rows4")
+                        first = kernel.launches
+                        prepared.pack(query,rope)
+                        self.assertEqual(kernel.launches,first+1)
+                        np.testing.assert_array_equal(output.data,self.expected(query,rope,heads))
+                        output.data.fill(np.nan)
+                        query.data *= -1
+                        rope.data += 2
+                        self.capture = True
+                        prepared.pack(query,rope)
+                        self.capture = False
+                        np.testing.assert_array_equal(output.data,self.expected(query,rope,heads))
+                        self.assertEqual(prepared.configuration()["implementation"],"fused_serving_query_pack_rows")
+                        self.assertEqual(prepared.configuration()["layout"],"rows4")
+
+    def test_reader_rows4_uses_one_launch_without_restoring_view_copies(self):
+        self.kernel = self.row_kernel()
+        for heads in (64,65,128):
+            with self.subTest(heads=heads):
+                torch,reader,args,scratch,plans = self.reader_fixture(heads=heads,layout="rows4")
+                QueryTensor.copies = 0
+                first = self.kernel.launches
+                with patch.dict(sys.modules,{"torch":torch}):
+                    output = reader.read(*args)
+                self.assertEqual(self.kernel.launches,first+1)
+                self.assertEqual(QueryTensor.copies,0)
+                self.assertEqual(reader.last_call_metadata["query_pack_layout"],"rows4")
+                np.testing.assert_array_equal(scratch["query"].data,self.expected(args[0],args[1],heads))
+                np.testing.assert_array_equal(output.data[:-1],5)
+                np.testing.assert_array_equal(output.data[-1],0)
+
+    def test_native_concat_h64_uses_preallocated_out_and_reports_actual_path(self):
+        calls = []
+        def cat(values, *, dim, out):
+            calls.append((dim,out.data.ctypes.data))
+            out.data[...] = np.concatenate(tuple(value.data for value in values),axis=dim)
+            return out
+        self.torch.cat = cat
+        query,rope = self.inputs(4,64,strided=False)
+        output = QueryTensor(np.full((1,4,64,576),np.nan,np.float32),self.torch.bfloat16)
+        prepared = pack.PreparedQueryPack(torch_module=self.torch,output=output,heads=64,
+                                         kernel_factory=lambda:self.kernel,layout="native_concat")
+        before = self.kernel.launches
+        prepared.pack(query,rope)
+        self.capture = True
+        query.data += 1
+        output.data.fill(np.nan)
+        prepared.pack(query,rope)
+        self.capture = False
+        self.assertEqual(self.kernel.launches,before)
+        self.assertEqual(calls,[(-1,output.data.ctypes.data)]*2)
+        np.testing.assert_array_equal(output.data,self.expected(query,rope,64))
+        self.assertEqual(prepared.configuration()["last_implementation"],"native_concat")
+        torch,reader,args,scratch,plans = self.reader_fixture(layout="native_concat")
+        torch.cat = cat
+        with patch.dict(sys.modules,{"torch":torch}):
+            result = reader.read(*args)
+        self.assertEqual(reader.last_call_metadata["query_pack_layout"],"native_concat")
+        self.assertEqual(reader.last_call_metadata["query_pack_implementation"],"native_concat")
+        self.assertIsNone(reader.last_call_metadata["query_pack_kernel_launches"])
+        np.testing.assert_array_equal(result.data[:-1],5)
+        np.testing.assert_array_equal(result.data[-1],0)
+
+    def test_native_concat_unsupported_heads_or_strides_use_explicit_flat_fallback(self):
+        self.torch.cat = lambda *a,**k: self.fail("Unsupported geometry must not claim native concat")
+        for heads,strided in ((16,False),(64,True),(65,False),(128,True)):
+            with self.subTest(heads=heads,strided=strided):
+                query,rope = self.inputs(4,heads,strided=strided)
+                output = QueryTensor(np.full(((heads+63)//64,4,64,576),np.nan,np.float32),self.torch.bfloat16)
+                prepared = pack.PreparedQueryPack(torch_module=self.torch,output=output,heads=heads,
+                    kernel_factory=lambda:self.kernel,layout="native_concat")
+                before = self.kernel.launches
+                prepared.pack(query,rope)
+                self.assertEqual(self.kernel.launches,before+1)
+                self.assertEqual(prepared.configuration()["layout"],"native_concat")
+                self.assertEqual(prepared.configuration()["last_implementation"],"fused_serving_query_pack")
+                self.assertEqual(prepared.configuration()["native_concat_calls_last_pack"],0)
+                np.testing.assert_array_equal(output.data,self.expected(query,rope,heads))
 
     def test_preflight_imports_optional_pack_compiler_api_without_a_device_launch(self):
         from sfa_recent128 import serving_runtime
         config = NS(source_root="/source",library_dir="/library",single_pass_kernel="batched_kv_split4")
         for setting in ("0","1"):
             with self.subTest(setting=setting), patch.dict(os.environ,
-                    {"SFA_RECENT128_FUSED_QUERY_PACK":setting,"SFA_RECENT128_FUSED_ROUTES":"0"}), \
+                    {"SFA_RECENT128_FUSED_QUERY_PACK":setting,"SFA_RECENT128_FUSED_ROUTES":"0",
+                     "SFA_RECENT128_QUERY_PACK_LAYOUT":"flat"}), \
                  patch.object(pack,"_default_kernel_factory",return_value=object()) as factory, \
                  patch.object(serving_runtime,"_preflight_serving",return_value=({"checked":True},None)):
                 self.assertEqual(serving_runtime.preflight_serving(config),{"checked":True})
                 self.assertEqual(factory.call_count,int(setting))
+        for layout in ("flat","rows4","native_concat"):
+            with self.subTest(layout=layout), patch.dict(os.environ,
+                    {"SFA_RECENT128_FUSED_QUERY_PACK":"1","SFA_RECENT128_FUSED_ROUTES":"0",
+                     "SFA_RECENT128_QUERY_PACK_LAYOUT":layout}), \
+                 patch.object(pack,"_default_kernel_factory",return_value=object()) as flat, \
+                 patch.object(pack,"_row_kernel_factory",return_value=object()) as rows, \
+                 patch.object(serving_runtime,"_preflight_serving",return_value=({"checked":True},None)):
+                serving_runtime.preflight_serving(config)
+                self.assertEqual(rows.call_count,int(layout=="rows4"))
+                self.assertEqual(flat.call_count,int(layout!="rows4"))
+        with patch.dict(os.environ,{"SFA_RECENT128_FUSED_QUERY_PACK":"1",
+                                   "SFA_RECENT128_FUSED_ROUTES":"0",
+                                   "SFA_RECENT128_QUERY_PACK_LAYOUT":"invalid"}), \
+             patch.object(serving_runtime,"_preflight_serving") as cached:
+            with self.assertRaisesRegex(RuntimeError,"QUERY_PACK_LAYOUT must be"):
+                serving_runtime.preflight_serving(config)
+            cached.assert_not_called()
         with patch.dict(os.environ,{"SFA_RECENT128_FUSED_QUERY_PACK":"invalid",
                                    "SFA_RECENT128_FUSED_ROUTES":"0"}), \
              patch.object(serving_runtime,"_preflight_serving") as cached:

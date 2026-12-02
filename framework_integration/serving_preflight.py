@@ -64,7 +64,9 @@ def _probe_native_runtime():
     return "Triton module is discoverable; actual Native writer A5 compilation and Graph/CP execution remain pending"
 
 
-def _probe_library(path, kernel="batched_v4"):
+def _probe_library(path, kernel="batched_v4", direct_query=False):
+    if direct_query and kernel != "batched_kv_split4":
+        raise RuntimeError("NoPack requires the batched_kv_split4 reader with ABI2 fallback")
     handle = ctypes.CDLL(str(path), mode=ctypes.RTLD_LOCAL)
     version = handle.QsfaBatchedServingAbiVersion
     size = handle.QsfaBatchedServingBuffersBytes
@@ -93,6 +95,20 @@ def _probe_library(path, kernel="batched_v4"):
             if function() != expected:
                 raise RuntimeError("Batched KV-split host capability mismatch: " + name)
         getattr(handle, "QsfaBatchedKvSplitLaunch")
+        if direct_query:
+            try:
+                for name, expected in (("QsfaBatchedKvSplitNoPackAbiVersion", 3),
+                                       ("QsfaBatchedKvSplitNoPackBuffersBytes", 208),
+                                       ("QsfaBatchedKvSplitNoPackTilingBytes", 112)):
+                    function = getattr(handle,name)
+                    function.argtypes, function.restype = [], ctypes.c_uint32
+                    if function() != expected:
+                        raise RuntimeError("NoPack host capability mismatch: " + name)
+                getattr(handle,"QsfaBatchedKvSplitLaunchNoPack")
+            except AttributeError as error:
+                raise RuntimeError("Direct query requires an isolated ABI3/208B library built with "
+                    "-DQSFA_BUILD_BATCHED_SEPARATE_QUERY=ON: " + str(path)) from error
+            return "NoPack ABI3/208B and ABI2 fallback present; device pending"
         return "Batched KV-split ABI2/112B tiling and160B buffers present; device pending"
     return "Reader host exports and ABI1/160B present; no device launch or bridge compilation"
 
@@ -230,6 +246,13 @@ def build_report(engine, *, check_host=False, environ=None):
         require("paths." + field, valid, "Serving requires a nonempty " + field, value)
         if valid:
             roots[field] = Path(value).expanduser()
+    direct_setting = environ.get("SFA_RECENT128_DIRECT_QUERY", "0")
+    require("config.direct_query_activation", direct_setting in ("0", "1"),
+            "SFA_RECENT128_DIRECT_QUERY must be 0 or 1", direct_setting)
+    direct_query = direct_setting == "1"
+    if direct_query:
+        require("config.direct_query_kernel", kernel == "batched_kv_split4",
+                "Direct Q/RoPE input requires batched_kv_split4 with ABI2 fallback")
     source = roots.get("source_root")
     required_files = REQUIRED_SOURCE_FILES
     if kernel == "batched_kv_split4":
@@ -237,6 +260,11 @@ def build_report(engine, *, check_host=False, environ=None):
             "experimental/single_pass/batched_kv_split_api.h", "experimental/single_pass/kv_split_tiling.h",
             "experimental/single_pass/kv_split_reduce_api.h",
             "experimental/single_pass/batched_optional_capabilities.h")
+    if direct_query:
+        required_files += ("experimental/single_pass/batched_separate_query_bridge.cpp",
+            "experimental/single_pass/batched_separate_query_api.h",
+            "experimental/single_pass/batched_separate_query_layout.h",
+            "experimental/single_pass/batched_separate_query_host_span.h")
     for relative in required_files:
         add("source." + relative, "UNKNOWN" if source is None else
             ("PASS" if (source / relative).is_file() else "BLOCKED"),
@@ -373,7 +401,7 @@ def build_report(engine, *, check_host=False, environ=None):
         if library is None:
             add("host.reader_abi", "UNKNOWN", "library_dir is absent; independent provider/tool checks still ran")
         else:
-            run("host.reader_abi", lambda: _probe_library(library, kernel))
+            run("host.reader_abi", lambda: _probe_library(library, kernel, True) if direct_query else _probe_library(library, kernel))
         require("host.cxx_compiler", any(shutil.which(name) for name in ("c++", "g++", "clang++")),
                 "A host C++ compiler is needed for the matched Torch bridge")
         require("host.ninja", shutil.which("ninja") is not None, "Ninja must be available for the Torch bridge")

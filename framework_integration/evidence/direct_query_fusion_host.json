@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "status": "NOPACK_SOURCE_AND_HOST_CHECKS_COMPLETE_A5_PENDING",
+  "base_commit": "d3fb5ece1cf66e8c3abf8783ee34cf6b5fd0996f",
+  "source_request": "Fuse independent Q/RoPE pack into existing attention Q-to-L1 load",
+  "implementation": {
+    "abi_version": 3,
+    "descriptor_bytes": 208,
+    "tiling_bytes": 112,
+    "kernel_entry": "qsfa_recent128_batched_kv_split_attention_nopack",
+    "separate_pack_launches": 0,
+    "packed_query_gm_write": false,
+    "additional_ub_or_l1_buffers": false,
+    "attention_launches": 1,
+    "reduction_launches": 1,
+    "original_abi2_preserved": true,
+    "original_native_cube_unchanged": true
+  },
+  "eligibility": [
+    "S2/S4 T<=8 and physical cold pool>=2048",
+    "local H multiple64; each full64 group",
+    "BF16 ND physical storage, feature stride1",
+    "positive 16-element aligned T/H strides;32B addresses; checked spans"
+  ],
+  "fallback": "existing packed ABI2 path with explicit reason; APC/PD/MTP/Graph/chunked-prefill not disabled",
+  "host_validation": {
+    "framework_tests_run": 487,
+    "skipped": 2,
+    "result": "OK",
+    "stage": "Complete baseline Python tree plus exact candidate whitelist; existing damaged test fixture restored from local tested source",
+    "extra_head4_actual_vf_tests": 1,
+    "extra_result": "OK",
+    "checks": [
+      "actual208B ABI offsets",
+      "fullD576 NZ image equivalence across globalrows/headgroups/strides",
+      "sameinputstoragevaluechanges",
+      "rawstoragebounds/overflow/overlap",
+      "zeroexternalpack/copyorcatonselectedPythonpath",
+      "fallbackandnewABIearlypreflight",
+      "actualentryrequiredbyisolatedrunner"
+    ]
+  },
+  "skipped_context": "Existing unavailable local source/archive fixtures; no NoPack hardware check represented as passed",
+  "publication_fixture_repair": "framework_integration/tests/test_serving_reader_direct_io.py repaired incomplete previously published test content",
+  "activation": {
+    "cmake": "QSFA_BUILD_BATCHED_SEPARATE_QUERY=ON (default OFF)",
+    "worker": "SFA_RECENT128_DIRECT_QUERY=1 (default 0)"
+  },
+  "a5": {
+    "asc_compiled": false,
+    "torch_npu_bridge_compiled": false,
+    "math_validated": false,
+    "graph_validated": false,
+    "performance_measured": false
+  },
+  "performance_claim": null,
+  "service_actions": false
+}

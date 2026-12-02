@@ -8,7 +8,7 @@ def benchmark_pair(torch,config,impl,candidate,buffers,ring,reference,*,graph):
     from sfa_recent128.serving_reader import ServingReader
     from run_batched_smoke import metric
     old_config=SimpleNamespace(**vars(config));old_config.single_pass_kernel="batched_v4"
-    baseline=ServingReader(old_config,impl)
+    baseline=ServingReader(old_config,impl,direct_query=False)
     device=buffers["query"].device
     t=buffers["query"].shape[0];b,columns=buffers["table"].shape
     def prepare(reader):
