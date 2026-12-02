@@ -1,0 +1,31 @@
+{
+  "date": "2026-12-02 19:30",
+  "status": "P_SIDE_TRACE_CAPTURED_TTFT_DECOMPOSITION",
+  "trace": "P rank0, captured during aiperf load (12 requests, concurrency 8, real prefill steps, NoPack build with DIRECT_QUERY on)",
+
+  "p_side_op_statistics": {
+    "deep_gemm_mega_moe_impl": "228 launches, 2156.82us avg, 491756us total, 54.1% — native MoE GEMM (both ON/OFF)",
+    "qsfa_recent128_batched_serving": "237 launches, 870.22us avg, 206243us total, 22.7% — OUR READER ON P. NOTE: prefill large-T uses the batched_serving (V4) path, NOT kv_split/NoPack (large-T fallback per your design)",
+    "TransData": "237x, 316.38us, 8.2%",
+    "HcclLaunchAicpuKernel": "252x, 104.06us, 2.9%",
+    "native_bf16_ring_copy": "237x, 14.11us, 0.37% — THE RING WRITER IS CHEAP",
+    "fused_serving_routes": "6x, 4.9us, negligible",
+    "bridge_small_ops_still_on_P": "ViewCopy 948x 4.19us, SelectV2 495x, Slice 1347x — the packing fallback path on P (large-T uses the original 2-copy packing since NoPack is decode-only)"
+  },
+
+  "ttft_gap_decomposition": {
+    "measured_gap": "ON 3801ms vs OFF 2856ms = +945ms per request (c1)",
+    "ring_writes": "DISPROVED as the TTFT cause: 81 layers x 14 chunks x 14.11us ~= 16ms per request (~1.7% of the gap)",
+    "p_side_reader": "PRIMARY SUSPECT: 870us/layer/chunk x 81 layers = 70ms per chunk x 14 chunks ~= 980ms per request — matches the 945ms gap almost exactly",
+    "caveat": "The native prefill attention (CloudKvQuantSparseFlashAttention at large T) on OFF-P is UNMEASURED — need the P-side OFF trace to confirm the per-launch delta (our 870us vs native ?)",
+    "also_note": "The prefill large-T path still uses the OLD batched_serving kernel + the original 2-copy packing (the S4/NoPack/fused-pack optimizations are decode-small-T only) — the P prefill path is UNOPTIMIZED"
+  },
+
+  "optimization_request": [
+    "1. The P-side prefill reader path (large-T batched_serving) is unoptimized: can the kv-split/NoPack machinery extend to large T, or can the large-T path get the same fusion treatment (the packing ViewCopys are still 2-per-group on P)?",
+    "2. P-side OFF trace still needed to quantify the reader-vs-native prefill delta — user may capture when convenient",
+    "3. The ring copy at 14.11us/layer is fine — no action needed"
+  ],
+
+  "related_accuracy_context": "User also ran full GPQA accuracy on this build: 79.80% vs C4 baseline 82.98% (-3.18). Error analysis: 29/198 = 14.6% runaway reasoning loops (no answer, 370K-615K chars) vs ~11 genuinely wrong. The 2 overlapping questions from a partial 11-28 baseline flipped right->wrong with loops. User's design expectation: BF16 hot window should IMPROVE accuracy (more precise than C4) — the drop suggests a corruption path (suspects: APC prefix-hit BF16 snapshot restoration, fused routes mapping, NoPack direct loads), not precision loss. Accuracy investigation ongoing separately."
+}
