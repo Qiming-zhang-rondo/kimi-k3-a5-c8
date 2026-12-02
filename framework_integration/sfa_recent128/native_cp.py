@@ -255,6 +255,18 @@ class NativeQueryRoutes:
             _tensor_metadata(source, name, shape=(layout.global_tokens,), dtype=dtype, device=device)
         if layout.tp_size == 1:
             return cls(layout, ring_binding, ring_binding, (), (), ())
+        count = layout.local_input_rows
+        if count == layout.local_rows:
+            # A full physical shard is already represented by a contiguous
+            # slice of the stable global device routes. Keep those views
+            # alive with source_binding instead of copying four tiny tensors
+            # again in every layer. Validity still comes from the original
+            # global device mask; actual MTP/APC values refresh in place.
+            routes = tuple(source[layout.local_start:layout.local_end_with_pad] for source in sources)
+            binding = RingBinding(ring_binding.recent_latent, ring_binding.recent_rope,
+                ring_binding.recent_position_tags, ring_binding.recent_epoch_tags,
+                *routes, ring_binding.max_query_per_request)
+            return cls(layout, ring_binding, binding, (), (), ())
         t = torch_module
         routes = tuple(t.full((layout.local_rows,), fill,
                        dtype=getattr(t, dtype), device=device)
@@ -262,7 +274,6 @@ class NativeQueryRoutes:
         binding = RingBinding(ring_binding.recent_latent, ring_binding.recent_rope,
             ring_binding.recent_position_tags, ring_binding.recent_epoch_tags,
             *routes, ring_binding.max_query_per_request)
-        count = layout.local_input_rows
         source_views = tuple(source[layout.local_start:layout.local_start + count] for source in sources)
         target_views = tuple(target[:count] for target in routes)
         padding_views = tuple(target[count:] for target in routes)

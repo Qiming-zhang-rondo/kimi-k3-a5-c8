@@ -122,7 +122,7 @@ class ServingQueryPackTests(unittest.TestCase):
         reader.query_pack_layout = layout
         key = next(iter(reader.prepared))
         reader._query_packers = {key:pack.PreparedQueryPack(torch_module=torch,output=scratch["query"],
-            heads=heads,kernel_factory=lambda:self.kernel,layout=layout)} if enabled and tokens<=8 else {}
+            heads=heads,kernel_factory=lambda:self.kernel,layout=layout)} if enabled else {}
         return torch,reader,tuple(converted),scratch,plans
 
     def test_reader_uses_one_pack_and_no_view_copy_for_all_groups_only_on_split_path(self):
@@ -143,8 +143,8 @@ class ServingQueryPackTests(unittest.TestCase):
                 np.testing.assert_array_equal(output.data[-1],0)
                 np.testing.assert_array_equal(scratch["query"].data,self.expected(args[0],args[1],heads))
 
-    def test_disabled_and_large_t_fallback_keep_original_two_copies_per_group(self):
-        for tokens,enabled in ((4,False),(9,True)):
+    def test_disabled_pack_keeps_original_two_copies_per_group(self):
+        for tokens,enabled in ((4,False),(32,False)):
             with self.subTest(tokens=tokens,enabled=enabled):
                 torch,reader,args,scratch,plans = self.reader_fixture(tokens=tokens,heads=65,enabled=enabled)
                 QueryTensor.copies = 0
@@ -154,6 +154,22 @@ class ServingQueryPackTests(unittest.TestCase):
                 self.assertEqual(self.kernel.launches,before)
                 self.assertEqual(QueryTensor.copies,4)
                 self.assertFalse(reader.last_call_metadata["fused_query_pack"])
+
+    def test_large_t_packed_fallback_uses_one_prepared_pack_for_all_groups(self):
+        for tokens,heads in ((32,65),(128,128)):
+            with self.subTest(tokens=tokens,heads=heads):
+                torch,reader,args,scratch,plans=self.reader_fixture(tokens=tokens,heads=heads)
+                QueryTensor.copies=0
+                before=self.kernel.launches
+                with patch.dict(sys.modules,{"torch":torch}):
+                    output=reader.read(*args)
+                self.assertEqual(self.kernel.launches,before+1)
+                self.assertEqual(QueryTensor.copies,0)
+                self.assertEqual(reader.last_call_metadata["selected_path"],"batched_v4")
+                self.assertEqual(reader.last_call_metadata["reduction_launches"],0)
+                np.testing.assert_array_equal(output.data[:-1],5)
+                np.testing.assert_array_equal(output.data[-1],0)
+                np.testing.assert_array_equal(scratch["query"].data,self.expected(args[0],args[1],heads))
 
     def test_environment_is_read_once_and_packer_maps_are_per_reader(self):
         config = NS(window=128,execution="serving",single_pass_kernel="batched_kv_split4",

@@ -58,14 +58,14 @@ def serving_split_count(tokens, keys=None):
     return 4 if tokens <= 4 else 2 if tokens <= 8 else 1
 
 
-def direct_query_eligibility(query, rope, heads, splits, format_probe=None):
+def direct_query_eligibility(query, rope, heads, splits, format_probe=None, *, large_t=False):
     """Host metadata only; unsupported layouts keep the existing packed path."""
-    if splits <= 1:
+    if splits <= 1 and not large_t:
         return False, "not_a_split_bucket"
     if heads <= 0 or heads > (1 << 31) - 1 or heads % 64:
         return False, "requires_full_64_head_groups"
-    if not 0 < int(query.shape[0]) <= 8:
-        return False, "requires_small_split_bucket"
+    if not 0 < int(query.shape[0]) <= ((1 << 31) - 1 if large_t else 8):
+        return False, "requires_supported_token_bucket"
     if not callable(format_probe):
         return False, "physical_format_probe_unavailable"
     maximum = (1 << 64) - 1
@@ -93,6 +93,17 @@ def direct_query_eligibility(query, rope, heads, splits, format_probe=None):
     return True, None
 
 
+def native_nopack_aic_limit(torch_module, device):
+    """Read host device metadata during preparation, never during replay."""
+    try:
+        value = torch_module.npu.get_device_properties(device).cube_core_num
+        if type(value) is int and value > 0:
+            return min(value, 32)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        pass
+    return 16
+
+
 @lru_cache(maxsize=8)
 def load_bridge(source_root, library_dir, kernel="batched_v4"):
     _require(kernel in ("batched_v4", "batched_kv_split4", "_batched_kv_split_nopack"), "Unknown serving bridge kernel")
@@ -107,7 +118,7 @@ def load_bridge(source_root, library_dir, kernel="batched_v4"):
                   "batched_optional_capabilities.h"]
     if separate:
         names += ["batched_separate_query_api.h", "batched_separate_query_layout.h",
-                  "batched_separate_query_host_span.h"]
+                  "batched_separate_query_host_span.h", "batched_separate_query_optional_capabilities.h"]
     files = [source/name for name in names]
     _require(library.is_file() and all(p.is_file() for p in files),
              "Rebuild the additive batched serving library and provide its public bridge files")
@@ -196,6 +207,9 @@ class ServingReader:
                               if self.direct_query else None)
         self._direct_format_probe = (getattr(sys.modules.get("torch_npu"), "get_npu_format", None)
                                      if self.direct_query else None)
+        self._large_t_direct_query = (self.direct_bridge is not None and
+            dict(self.direct_bridge.configuration()).get("large_t_direct_query") is True)
+        self._native_aic_limits = {}
         self.heads = int(impl.local_num_heads)
         _require(self.heads > 0, "Positive local attention head count required")
         self.prepared = {}
@@ -214,7 +228,7 @@ class ServingReader:
                     fused_query_pack=dict(enabled=self.fused_query_pack,
                         activation="SFA_RECENT128_FUSED_QUERY_PACK", prepared_buckets=len(self._query_packers),
                         layout=self.query_pack_layout,
-                        active_only_for="batched_kv_split4_S_gt_1", device_validation="PENDING"),
+                        active_only_for="batched_kv_split4_packed_fallback", device_validation="PENDING"),
                     scratch_lane="explicit_serialized_reservation" if self._execution_lane is not None else "current_npu_stream")
 
     def _plan_lane(self, device):
@@ -237,8 +251,15 @@ class ServingReader:
         lane = self._plan_lane(device)
         local_key = (str(device), lane, t, b, pages, columns, pools, capacity)
         key = (self.config.single_pass_kernel, str(self.config.library_dir), str(self.config.source_root), *local_key, self.heads, float(self.impl.scale))
+        large_t = (t > 8 and pages*128 >= 2048 and getattr(self, "_large_t_direct_query", False))
+        max_aic = 16
+        if large_t:
+            limits = self._native_aic_limits
+            if str(device) not in limits:
+                limits[str(device)] = native_nopack_aic_limit(torch, device)
+            max_aic = limits[str(device)]
         if getattr(self, "direct_query", False):
-            key += ("separate_query_abi3",)
+            key += ("separate_query_abi3", large_t, max_aic)
         with _LOCK:
             if key not in _PLANS:
                 groups = (self.heads + 63)//64
@@ -255,18 +276,25 @@ class ServingReader:
                                  actual.get("selected_path") == ("kv_split" if expected_splits > 1 else "batched_v4"),
                                  "Prepared split scheduler does not match the explicit padded-row policy")
                 direct_plans = ()
+                direct_configurations = ()
                 if (getattr(self, "direct_query", False) and self.heads % 64 == 0 and
-                        serving_split_count(t, pages * 128) > 1):
+                        (serving_split_count(t, pages * 128) > 1 or large_t)):
+                    options = (max_aic,) if large_t else ()
                     direct_plans = tuple(self.direct_bridge.prepare_direct(query[g], b, pages*128, columns,
-                        capacity, pools, float(self.impl.scale), g*64, self.heads) for g in range(groups))
+                        capacity, pools, float(self.impl.scale), g*64, self.heads, *options) for g in range(groups))
                     descriptions = tuple(dict(plan.configuration()) for plan in direct_plans)
+                    direct_configurations = descriptions
                     for actual in descriptions:
+                        expected_aic = (min(t, max_aic, int(actual.get("native_max_aic", 16)))
+                                        if large_t else t * serving_split_count(t, pages*128))
                         _require(actual.get("split_count") == serving_split_count(t, pages*128) and
-                                 actual.get("aic_count") == t * serving_split_count(t, pages*128) and
-                                 actual.get("selected_path") == "kv_split_nopack",
+                                 actual.get("aic_count") == expected_aic and
+                                 actual.get("selected_path") == ("batched_v4_nopack" if large_t else "kv_split_nopack") and
+                                 (not large_t or actual.get("reduction_launches") == 0),
                                  "NoPack plan does not match the prepared split bucket")
                     plan_configurations += descriptions
                 _PLANS[key] = dict(query=query, plans=plans, direct_plans=direct_plans,
+                    direct_configurations=direct_configurations, large_t_direct_query=large_t,
                     plan_configurations=plan_configurations,
                     indices=torch.empty((t,1,2048), device=device, dtype=torch.int32),
                     index_pad=torch.full((1,1,1), -1, device=device, dtype=torch.int32),
@@ -281,15 +309,17 @@ class ServingReader:
                 _PLANS[key]["valid_view"] = _PLANS[key]["valid"].view(t,1,1)
             self.prepared[local_key] = _PLANS[key]
         splits = serving_split_count(t, pages * 128) if self.config.single_pass_kernel == "batched_kv_split4" else 1
-        if self.fused_query_pack and splits > 1 and local_key not in self._query_packers:
+        if self.fused_query_pack and self.config.single_pass_kernel == "batched_kv_split4" and local_key not in self._query_packers:
             from .serving_query_pack import PreparedQueryPack
             self._query_packers[local_key] = PreparedQueryPack(torch_module=torch,
                 output=self.prepared[local_key]["query"], heads=self.heads, layout=self.query_pack_layout)
         return dict(tokens=t, requests=b, table_columns=columns, pools=pools, ring_capacity=capacity,
                     kernel=self.config.single_pass_kernel, split_count=splits,
-                    fused_query_pack=self.fused_query_pack and splits > 1,
+                    fused_query_pack=self.fused_query_pack and self.config.single_pass_kernel == "batched_kv_split4",
                     direct_query_prepared=bool(self.prepared[local_key].get("direct_plans")),
-                    aic_count=min(16,t*splits), prepared_before_capture=True)
+                    aic_count=(self.prepared[local_key]["direct_configurations"][0]["aic_count"]
+                               if self.prepared[local_key].get("direct_configurations") else min(16,t*splits)),
+                    prepared_before_capture=True)
 
     def is_prepared(self, query, cold, table):
         import torch
@@ -372,11 +402,12 @@ class ServingReader:
         use_direct, direct_reason = False, "not_requested"
         if getattr(self, "direct_query", False):
             use_direct, direct_reason = direct_query_eligibility(query, q_rope, heads, splits,
-                getattr(self, "_direct_format_probe", None))
+                getattr(self, "_direct_format_probe", None), large_t=scratch.get("large_t_direct_query", False))
             if use_direct:
                 _require(bool(scratch.get("direct_plans")), "Prepare NoPack plans before Graph capture")
         active_plans = scratch["direct_plans"] if use_direct else scratch["plans"]
-        packed_once = not use_direct and split_owns_padding and getattr(self,"fused_query_pack",False)
+        packed_once = (not use_direct and self.config.single_pass_kernel == "batched_kv_split4" and
+                       getattr(self,"fused_query_pack",False))
         if packed_once:
             _require(key in self._query_packers,
                      "Prepare this fused query pack bucket during warmup before capture")
@@ -404,11 +435,13 @@ class ServingReader:
         self.last_faults = tuple(plan.faults() for plan in active_plans)
         pack_implementation = ("inside_attention_l1" if use_direct else
                                self._query_packers[key].last_implementation if packed_once else "original_view_copies")
+        direct_configuration = (scratch.get("direct_configurations") or ({},))[0] if use_direct else {}
         self.last_call_metadata = dict(kernel=self.config.single_pass_kernel, tokens=t, requests=b,
-            split_count=splits, aic_count=min(16,t*splits),
-            selected_path="kv_split_nopack" if use_direct else "kv_split" if splits>1 else "batched_v4",
-            kernel_entry=("qsfa_recent128_batched_kv_split_attention_nopack" if use_direct else
+            split_count=splits, aic_count=direct_configuration.get("aic_count", min(16,t*splits)),
+            selected_path=("kv_split_nopack" if splits>1 else "batched_v4_nopack") if use_direct else "kv_split" if splits>1 else "batched_v4",
+            kernel_entry=(("qsfa_recent128_batched_kv_split_attention_nopack" if splits>1 else "qsfa_recent128_batched_serving_nopack") if use_direct else
                           "qsfa_recent128_batched_kv_split_attention" if splits>1 else "qsfa_recent128_batched_serving"),
+            reduction_launches=1 if splits>1 else 0,
             direct_query_requested=getattr(self,"direct_query",False), direct_query=use_direct,
             direct_query_fallback_reason=direct_reason,
             direct_topk=direct_indices, direct_output=direct_output,

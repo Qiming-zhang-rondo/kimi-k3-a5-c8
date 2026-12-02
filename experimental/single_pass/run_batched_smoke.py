@@ -18,14 +18,18 @@ sys.path.insert(0, str(ROOT/"framework_integration"))
 sys.path.insert(0, str(HERE))
 
 
-def direct_entry_evidence(metadata, *, required, tokens, heads, keys):
+def direct_entry_evidence(metadata, *, required, tokens, heads, keys, large_t_required=False):
     """Do not let an ABI2 fallback masquerade as a tested NoPack entry."""
-    expected = tokens <= 8 and heads % 64 == 0 and keys >= 2048
-    if required and expected and not metadata.get("direct_query",False):
+    expected = (tokens <= 8 or large_t_required) and heads % 64 == 0 and keys >= 2048
+    required_here = (required or large_t_required) and expected
+    if required_here and not metadata.get("direct_query",False):
         raise RuntimeError("NoPack entry required for this bucket but packed fallback ran: " +
                            str(metadata.get("direct_query_fallback_reason")))
+    if large_t_required and tokens > 8 and (metadata.get("selected_path") != "batched_v4_nopack" or
+            metadata.get("reduction_launches") != 0):
+        raise RuntimeError("Large-T NoPack must use native S1 without an external reduction")
     return dict(metadata, snapshot_scope="Python launch/capture metadata; not recent replay proof",
-                direct_query_required_here=required and expected)
+                direct_query_required_here=required_here)
 
 
 def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference=True, heads=64, topk_prefix=2048):
@@ -47,7 +51,8 @@ def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference
         tables.append(mapping)
         for logical,physical in enumerate(mapping):cold[physical,:,0] = packed[req,logical*128:(logical+1)*128]
     tables = np.stack(tables)
-    t, capacity = batch*queries, 256
+    # Preserve every query's recent128 window across a whole prefill chunk.
+    t, capacity = batch*queries, max(256, ((queries+127+127)//128)*128)
     banks = np.roll(np.arange(batch,dtype=np.int32)[::-1],phase)
     epochs = np.arange(batch,dtype=np.int64) + 10 + phase*100
     counts = np.full(batch,queries,np.int32)
@@ -146,7 +151,8 @@ def metric(actual, expected):
 
 DEFAULT_CASES = ((1,1),(1,4),(8,4))
 SPLIT_CASES = ((1,1),(1,4),(2,1),(2,2),(2,4),(8,4))
-CASE_NAMES = {f"b{batch}_q{queries}":(batch,queries) for batch,queries in SPLIT_CASES}
+PREFILL_CASES = ((1,16),(1,32),(1,128),(1,1024),(8,16),(8,128))
+CASE_NAMES = {f"b{batch}_q{queries}":(batch,queries) for batch,queries in SPLIT_CASES+PREFILL_CASES}
 
 
 def selected_cases(names=None):
@@ -194,6 +200,8 @@ def main(argv=None):
                         help="Give inactive rows positive in-range IDs to verify device query_valid handling")
     parser.add_argument("--require-direct-query",action="store_true",
                         help="Require actual NoPack use for S2/S4 full-64-head cases; large-T fallback remains explicit")
+    parser.add_argument("--require-large-t-direct-query",action="store_true",
+                        help="Require the additive native S1 NoPack entry on large-T cases, with no external reduction")
     parser.add_argument("--benchmark",action="store_true",help="After controls, pair full reader vs old batched_v4")
     parser.add_argument("--case",action="append",choices=tuple(CASE_NAMES),
                         help="Repeat for a subset; omit to run B1Q1/B1Q4/B8Q4")
@@ -203,7 +211,7 @@ def main(argv=None):
         if args.heads <= 0: raise ValueError("Positive actual local head count required")
         if args.keys < 2048 or args.keys % 128: raise ValueError("keys must be page-aligned and>=2048")
         if args.topk_prefix < 0 or args.topk_prefix > 2048: raise ValueError("topk-prefix must be in[0,2048]")
-        if args.require_direct_query and args.kernel != "batched_kv_split4":
+        if (args.require_direct_query or args.require_large_t_direct_query) and args.kernel != "batched_kv_split4":
             raise ValueError("require-direct-query needs kernel=batched_kv_split4")
     except ValueError as error:
         parser.error(str(error))
@@ -214,6 +222,7 @@ def main(argv=None):
         graph_requested=args.graph,kernel=args.kernel,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix,
         poison_invalid_topk=args.poison_invalid_topk,benchmark_requested=args.benchmark,selected_shapes=[dict(batch=b,queries=q) for b,q in cases],
         require_direct_query=args.require_direct_query,
+        require_large_t_direct_query=args.require_large_t_direct_query,
         full_matrix_selected=cases==(SPLIT_CASES if args.kernel == "batched_kv_split4" else DEFAULT_CASES),cases={},timings={})
     def persist():
         (args.output/"results.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
@@ -259,7 +268,8 @@ def main(argv=None):
                 result["faults_zero"] = all(not bool(v.cpu().any()) for v in reader.fault_buffers())
                 result["passed"] &= result["faults_zero"]
                 result["reader_entry_not_replay_evidence"] = direct_entry_evidence(reader.last_call_metadata,
-                    required=args.require_direct_query,tokens=t,heads=args.heads,keys=args.keys)
+                    required=args.require_direct_query,tokens=t,heads=args.heads,keys=args.keys,
+                    large_t_required=args.require_large_t_direct_query)
                 report["cases"][name] = result
                 persist()
                 if not result["passed"]:raise RuntimeError(name+" failed independent mathematical control")

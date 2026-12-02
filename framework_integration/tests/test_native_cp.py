@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -269,6 +270,58 @@ class NativeCPTests(unittest.TestCase):
         self.assertIs(tp1.binding, source)
         self.assertIs(tp1.update(), source)
         self.assertEqual((t.allocations, t.views), counts)
+
+    def test_full_tp_shards_alias_exact_offsets_and_refresh_in_place_without_copy_or_alloc(self):
+        t = HostTorch()
+        source = binding(t, 16)
+        original_ids = tuple(id(getattr(source,name)) for name in
+            ("token_ring_slots","token_positions","token_request_epochs","token_valid"))
+        prepared = []
+        for rank in range(4):
+            before = t.allocations
+            routes = NativeQueryRoutes.prepare(layout(global_tokens=16,tp_size=4,tp_rank=rank),
+                                               source,torch_module=t)
+            self.assertEqual(t.allocations,before)
+            self.assertIs(routes.source_binding,source)
+            prepared.append(routes)
+            for name in ("token_ring_slots","token_positions","token_request_epochs","token_valid"):
+                local,global_value = getattr(routes.binding,name),getattr(source,name)
+                self.assertTrue(np.shares_memory(local.values,global_value.values))
+                np.testing.assert_array_equal(local.values,global_value.values[rank*4:(rank+1)*4])
+        counts = t.allocations,t.views
+        source.token_positions.values[:] = [31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,16]
+        source.token_request_epochs.values[:] += 2**32
+        source.token_valid.values[:] = [False,True,False,True]*4
+        with patch.object(Tensor,"copy_",side_effect=AssertionError("Full-shard route copy")), \
+             patch.object(Tensor,"fill_",side_effect=AssertionError("Full-shard route fill")):
+            for rank,routes in enumerate(prepared):
+                self.assertIs(routes.update(),routes.binding)
+                self.assertEqual(routes.binding.token_positions.values.tolist(),
+                                 source.token_positions.values[rank*4:(rank+1)*4].tolist())
+                self.assertEqual(routes.binding.token_valid.values.tolist(),[False,True,False,True])
+        self.assertEqual((t.allocations,t.views),counts)
+        self.assertEqual(tuple(id(getattr(source,name)) for name in
+            ("token_ring_slots","token_positions","token_request_epochs","token_valid")),original_ids)
+
+    def test_tp_full_shard_views_and_padded_tail_copy_coexist_without_promoting_invalid_rows(self):
+        t = HostTorch()
+        source = binding(t, 5)
+        full = NativeQueryRoutes.prepare(layout(global_tokens=5,tp_size=2,tp_rank=0),source,torch_module=t)
+        tail = NativeQueryRoutes.prepare(layout(global_tokens=5,tp_size=2,tp_rank=1),source,torch_module=t)
+        self.assertTrue(np.shares_memory(full.binding.token_positions.values,source.token_positions.values))
+        self.assertFalse(np.shares_memory(tail.binding.token_positions.values,source.token_positions.values))
+        before = t.allocations,t.views
+        tail.binding.token_positions.fill_(999)
+        tail.binding.token_valid.fill_(True)
+        source.token_positions.values[:] = [3,2,1,0,40]
+        source.token_valid.values[:] = [False,True,False,True,False]
+        self.assertEqual(full.update().token_positions.values.tolist(),[3,2,1])
+        self.assertEqual(full.binding.token_valid.values.tolist(),[False,True,False])
+        self.assertEqual(tail.update().token_positions.values.tolist(),[0,40,-1])
+        self.assertEqual(tail.binding.token_valid.values.tolist(),[True,False,False])
+        self.assertEqual(source.token_positions.values.tolist(),[3,2,1,0,40])
+        self.assertEqual(source.token_valid.values.tolist(),[False,True,False,True,False])
+        self.assertEqual((t.allocations,t.views),before)
 
     def test_bad_layout_buffer_dtype_or_source_routes_fail_before_collective(self):
         t = HostTorch()

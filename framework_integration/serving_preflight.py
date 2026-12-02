@@ -264,7 +264,8 @@ def build_report(engine, *, check_host=False, environ=None):
         required_files += ("experimental/single_pass/batched_separate_query_bridge.cpp",
             "experimental/single_pass/batched_separate_query_api.h",
             "experimental/single_pass/batched_separate_query_layout.h",
-            "experimental/single_pass/batched_separate_query_host_span.h")
+            "experimental/single_pass/batched_separate_query_host_span.h",
+            "experimental/single_pass/batched_separate_query_optional_capabilities.h")
     for relative in required_files:
         add("source." + relative, "UNKNOWN" if source is None else
             ("PASS" if (source / relative).is_file() else "BLOCKED"),

@@ -100,8 +100,16 @@ public:
         if ASCEND_IS_AIC {
             // InitCalcParamsEach has already mapped this task to a GLOBAL
             // TND row; runInfo.s1oIdx is request-local and cannot replace it.
+            #if QSFA_RECENT_KV_SPLIT
             cubeBlock.InitSeparateQuery(rope, queryTokenStride, queryHeadStride,
                 ropeTokenStride, ropeHeadStride, kvSplitGlobalRow, headBegin);
+            #else
+            // Native S1 scheduling can execute multiple GLOBAL query rows on
+            // one core. Derive each row from the ordinary TND offset inside
+            // the Q load; neither AIC index nor request-local s1oIdx suffices.
+            cubeBlock.InitSeparateQuery(rope, queryTokenStride, queryHeadStride,
+                ropeTokenStride, ropeHeadStride, 0, headBegin, true);
+            #endif
         }
     }
     #endif

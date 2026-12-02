@@ -92,7 +92,7 @@ public:
     __aicore__ inline void InitSeparateQuery(__gm__ uint8_t *rope,
         uint64_t queryTokenStride, uint64_t queryHeadStride,
         uint64_t ropeTokenStride, uint64_t ropeHeadStride,
-        uint32_t globalRow, uint32_t headBegin)
+        uint32_t globalRow, uint32_t headBegin, bool dynamicGlobalRow = false)
     {
         if ASCEND_IS_AIC {
             queryRopeGm.SetGlobalBuffer(reinterpret_cast<__gm__ Q_T *>(rope));
@@ -102,6 +102,7 @@ public:
             separateRopeHeadStride = ropeHeadStride;
             separateGlobalRow = globalRow;
             separateHeadBegin = headBegin;
+            separateDynamicGlobalRow = dynamicGlobalRow;
             separateQueryEnabled = true;
         }
     }
@@ -141,6 +142,7 @@ private:
     uint64_t separateRopeTokenStride = 0, separateRopeHeadStride = 0;
     uint32_t separateGlobalRow = 0, separateHeadBegin = 0;
     bool separateQueryEnabled = false;
+    bool separateDynamicGlobalRow = false;
 
     /* =====================运行时变量==================== */
     CubeCoordInfo coordInfo[3];
@@ -321,8 +323,17 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAMatmulService<TEMPLATE_ARGS>
         inputLeftBuf.Wait<HardEvent::MTE1_MTE2>(); // 占用L1A
         LocalTensor<Q_T> inputLeftTensor = inputLeftBuf.GetTensor<Q_T>();
         if (separateQueryEnabled) {
+            uint32_t globalRow = separateGlobalRow;
+#if !QSFA_RECENT_KV_SPLIT
+            if (separateDynamicGlobalRow) {
+                const uint64_t mergedOffset = this->queryGm.offsetCalculator.GetOffset(
+                    runInfo.boIdx, runInfo.n2oIdx, runInfo.goIdx,
+                    coordInfo[runInfo.taskIdMod3].s1Coord, 0);
+                globalRow = recent128_single_pass::GlobalQueryRowFromMergedOffset(mergedOffset);
+            }
+#endif
             const auto offsets = recent128_single_pass::MakeSeparateQueryOffsets(
-                separateGlobalRow, separateHeadBegin, separateQueryTokenStride,
+                globalRow, separateHeadBegin, separateQueryTokenStride,
                 separateQueryHeadStride, separateRopeTokenStride,
                 separateRopeHeadStride, runInfo.mRealSize);
             // Both sources land in the SAME native [M64,D576] NZ L1 tile.
@@ -399,7 +410,7 @@ public:
         __gm__ uint8_t *query) {}
     __aicore__ inline void InitCubeInput(__gm__ uint8_t *cuSeqlensQ, const ConstInfo& constInfo) {}
     __aicore__ inline void InitSeparateQuery(__gm__ uint8_t *, uint64_t, uint64_t,
-        uint64_t, uint64_t, uint32_t, uint32_t) {}
+        uint64_t, uint64_t, uint32_t, uint32_t, bool = false) {}
     __aicore__ inline void IterateBmm1(Buffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> &outputBuf,
         Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &inputRightBuf, RunInfo &runInfo,
         ConstInfo &constInfo) {}

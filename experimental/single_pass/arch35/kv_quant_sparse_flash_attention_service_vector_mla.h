@@ -34,8 +34,8 @@
 #define QSFA_BATCHED_PREFETCH_TAGS 0
 #endif
 #if QSFA_BATCHED_PREFETCH_TAGS
-#if !QSFA_RECENT_BATCHED || !QSFA_RECENT_KV_SPLIT
-#error "Tag-prefetch candidate is restricted to the separate batched KV-split entry"
+#if !QSFA_RECENT_BATCHED
+#error "Tag-prefetch candidate is restricted to an additive batched serving entry"
 #endif
 #include "../batched_tag_prefetch_layout.h"
 #endif

@@ -7,12 +7,13 @@
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
 #include <acl/acl_base.h>
 #include <cmath>
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <memory>
 #include <tuple>
-#include "batched_separate_query_api.h"
 #include "batched_separate_query_host_span.h"
+#include "batched_separate_query_optional_capabilities.h"
 
 namespace {
 using recent128_single_pass::NoPackQuerySpan;
@@ -62,7 +63,12 @@ pybind11::dict Configuration()
     result["head4_reducer_enabled"]=QsfaBatchedKvSplitNoPackReduceHead4Enabled()==1;
     result["tag_prefetch_enabled"]=QsfaBatchedKvSplitNoPackTagPrefetchEnabled()==1;
     result["reduction_entry"]=ReductionEntry(QsfaBatchedKvSplitNoPackReduceHead4Enabled()==1);
-    result["split_policy"]="T<=4:S4,T<=8:S2; unsupported geometry is routed by Python to ABI2";
+    result["large_t_direct_query"]=recent128_single_pass::SeparateQueryLargeTAvailable();
+    result["native_tiling_bytes"]=recent128_single_pass::SeparateQueryLargeTAvailable()?72:0;
+    result["large_t_kernel_entry"]="qsfa_recent128_batched_serving_nopack";
+    result["large_t_tag_prefetch_enabled"]=recent128_single_pass::SeparateQueryServingTagPrefetchEnabled();
+    result["native_max_aic"]=recent128_single_pass::SeparateQueryServingMaxAic();
+    result["split_policy"]="T<=4:S4,T<=8:S2; T>8:native-S1 only with additive capability; otherwise ABI2 fallback";
     result["heads_per_group"]=64;
     result["sticky_device_faults"]=true;
     result["kv_split"]=true;
@@ -73,15 +79,15 @@ pybind11::dict Configuration()
 class Prepared {
 public:
     Prepared(const at::Tensor &reference,int64_t batches,int64_t keys,int64_t columns,
-             int64_t capacity,int64_t pools,double scale,int64_t headBegin,int64_t headCount)
+             int64_t capacity,int64_t pools,double scale,int64_t headBegin,int64_t headCount,int64_t maxAic)
         :device_(reference.device()),queries_(reference.dim()>0?reference.size(0):0),
          batches_(batches),keys_(keys),columns_(columns),capacity_(capacity),pools_(pools),
-         headBegin_(headBegin),headCount_(headCount)
+         headBegin_(headBegin),headCount_(headCount),requestedMaxAic_(maxAic)
     {
         TORCH_CHECK(device_.type()==c10::DeviceType::PrivateUse1,"NPU template required");
         Check(reference,device_,{queries_,64,576},at::kBFloat16,"metadata template");
-        TORCH_CHECK(queries_>0 && queries_<=8 && batches_>0 && batches_<=INT32_MAX,
-                    "NoPack only supports preselected S4/S2 T<=8 buckets");
+        TORCH_CHECK(queries_>0 && queries_<=INT32_MAX && batches_>0 && batches_<=INT32_MAX,
+                    "Invalid NoPack T/B geometry");
         TORCH_CHECK(keys_>=2048 && keys_<=INT32_MAX && keys_%128==0 &&
                     columns_>0 && columns_<=keys_/128,"Invalid NoPack cold pool/table width");
         TORCH_CHECK(capacity_>=128 && capacity_<=INT32_MAX && capacity_%128==0 &&
@@ -94,27 +100,45 @@ public:
                     QsfaBatchedKvSplitNoPackTilingBytes()==sizeof(recent128_single_pass::SplitTiling),
                     "NoPack requires its own ABI3/208B descriptor and112B tiling");
         splits_=recent128_single_pass::BatchedKvSplitCount(queries_);
-        aic_=queries_*splits_;
-        head4_=QsfaBatchedKvSplitNoPackReduceHead4Enabled()==1;
-        prefetch_=QsfaBatchedKvSplitNoPackTagPrefetchEnabled()==1;
+        TORCH_CHECK(splits_>1 || recent128_single_pass::SeparateQueryLargeTAvailable(),
+                    "This ABI3 library lacks the additive native-S1 NoPack capability; retain the packed fallback");
+        TORCH_CHECK(maxAic>0 && maxAic<=32,"NoPack native AIC limit must be in[1,32]");
+        aic_=splits_>1 ? queries_*splits_ : std::min<int64_t>(
+            std::min<int64_t>(queries_,maxAic),recent128_single_pass::SeparateQueryServingMaxAic());
+        head4_=splits_>1 && QsfaBatchedKvSplitNoPackReduceHead4Enabled()==1;
+        prefetch_=splits_>1 ? QsfaBatchedKvSplitNoPackTagPrefetchEnabled()==1 :
+            recent128_single_pass::SeparateQueryServingTagPrefetchEnabled();
         c10_npu::NPUGuard guard(device_);
         output_=at::empty({queries_,64,512},reference.options());
         faults_=at::zeros({queries_},reference.options().dtype(at::kInt));
-        const auto value=recent128_single_pass::MakeBatchedKvSplitTiling(
-            queries_,batches_,keys_,columns_,splits_,static_cast<float>(scale));
-        workspaceBytes_=value.splitParams.workspaceBytes;
-        workspace_=at::empty({workspaceBytes_/4},reference.options().dtype(at::kFloat));
-        const auto &split=value.splitParams;
-        partialOutput_=workspace_.narrow(0,split.partialOutputOffsetBytes/4,queries_*splits_*64*512)
-            .view({queries_,splits_,64,512});
-        partialMaximum_=workspace_.narrow(0,split.partialMaximumOffsetBytes/4,queries_*splits_*64)
-            .view({queries_,splits_,64});
-        partialSum_=workspace_.narrow(0,split.partialSumOffsetBytes/4,queries_*splits_*64)
-            .view({queries_,splits_,64});
-        auto host=at::empty({static_cast<int64_t>(sizeof(value))},
-            at::TensorOptions().device(at::kCPU).dtype(at::kByte));
-        std::memcpy(host.data_ptr(),&value,sizeof(value));
-        tiling_=host.to(device_,at::kByte,false,true);
+        if(splits_>1){
+            const auto value=recent128_single_pass::MakeBatchedKvSplitTiling(
+                queries_,batches_,keys_,columns_,splits_,static_cast<float>(scale));
+            workspaceBytes_=value.splitParams.workspaceBytes;
+            workspace_=at::empty({workspaceBytes_/4},reference.options().dtype(at::kFloat));
+            const auto &split=value.splitParams;
+            partialOutput_=workspace_.narrow(0,split.partialOutputOffsetBytes/4,queries_*splits_*64*512)
+                .view({queries_,splits_,64,512});
+            partialMaximum_=workspace_.narrow(0,split.partialMaximumOffsetBytes/4,queries_*splits_*64)
+                .view({queries_,splits_,64});
+            partialSum_=workspace_.narrow(0,split.partialSumOffsetBytes/4,queries_*splits_*64)
+                .view({queries_,splits_,64});
+            auto host=at::empty({static_cast<int64_t>(sizeof(value))},
+                at::TensorOptions().device(at::kCPU).dtype(at::kByte));
+            std::memcpy(host.data_ptr(),&value,sizeof(value));
+            tiling_=host.to(device_,at::kByte,false,true);
+        }else{
+            const auto value=recent128_single_pass::MakeBatchedServingNoPackTiling(
+                queries_,batches_,keys_,columns_,aic_,static_cast<float>(scale));
+            workspaceBytes_=1;
+            workspace_=at::empty({1},reference.options().dtype(at::kByte));
+            partialOutput_=at::empty({0},reference.options().dtype(at::kFloat));
+            partialMaximum_=partialSum_=partialOutput_;
+            auto host=at::empty({static_cast<int64_t>(sizeof(value))},
+                at::TensorOptions().device(at::kCPU).dtype(at::kByte));
+            std::memcpy(host.data_ptr(),&value,sizeof(value));
+            tiling_=host.to(device_,at::kByte,false,true);
+        }
     }
 
     at::Tensor RunDirect(const at::Tensor &query,const at::Tensor &queryRope,
@@ -168,14 +192,20 @@ public:
         buffers.queryTokenStride=queryLayout.tokenStride;buffers.queryHeadStride=queryLayout.headStride;
         buffers.ropeTokenStride=ropeLayout.tokenStride;buffers.ropeHeadStride=ropeLayout.headStride;
         buffers.headBegin=static_cast<uint32_t>(headBegin_);buffers.headCount=static_cast<uint32_t>(headCount_);
-        TORCH_CHECK(recent128_single_pass::SeparateQuerySourceLayoutValid(buffers,queries_),
+        TORCH_CHECK(recent128_single_pass::SeparateQuerySourceLayoutValid(buffers,queries_,
+                        splits_>1?8:INT32_MAX),
                     "NoPack raw Q/RoPE descriptor is outside the isolated candidate source-layout contract");
         const auto stream=c10_npu::getCurrentNPUStream(device_.index());
         for(const auto &input:inputs)
             c10_npu::NPUCachingAllocator::recordStream(input.storage().data_ptr(),stream);
         for(const auto &value:{output_,faults_,workspace_,tiling_})
             c10_npu::NPUCachingAllocator::recordStream(value.storage().data_ptr(),stream);
-        const auto result=QsfaBatchedKvSplitLaunchNoPack(stream.stream(),&buffers,aic_,capacity_,pools_,queries_,splits_);
+        // Native-S1 may leave padding/unmapped rows unwritten. Preserve the
+        // original native fallback's output initialization on every replay.
+        if(splits_==1) output_.zero_();
+        const auto result=splits_>1 ?
+            QsfaBatchedKvSplitLaunchNoPack(stream.stream(),&buffers,aic_,capacity_,pools_,queries_,splits_) :
+            QsfaBatchedServingLaunchNoPack(stream.stream(),&buffers,aic_,capacity_,pools_,queries_);
         TORCH_CHECK(result==0,"NoPack separate-query launch rejected");
         return output_;
     }
@@ -183,20 +213,24 @@ public:
     pybind11::dict PlanConfiguration()const
     {
         pybind11::dict result;
-        result["selected_path"]="kv_split_nopack";
-        result["kernel_entry"]="qsfa_recent128_batched_kv_split_attention_nopack";
-        result["reduction_entry"]=ReductionEntry(head4_);
+        result["selected_path"]=splits_>1?"kv_split_nopack":"batched_v4_nopack";
+        result["kernel_entry"]=splits_>1?"qsfa_recent128_batched_kv_split_attention_nopack":
+            "qsfa_recent128_batched_serving_nopack";
+        result["reduction_entry"]=splits_>1?ReductionEntry(head4_):"";
         result["head4_reducer_enabled"]=head4_;
         result["tag_prefetch_enabled"]=prefetch_;
         result["split_count"]=splits_;result["aic_count"]=aic_;
+        result["requested_native_aic_limit"]=requestedMaxAic_;
+        result["native_max_aic"]=recent128_single_pass::SeparateQueryServingMaxAic();
         result["queries"]=queries_;result["batches"]=batches_;
         result["head_begin"]=headBegin_;result["head_count"]=headCount_;
-        result["workspace_bytes"]=workspaceBytes_;result["tiling_bytes"]=112;
+        result["workspace_bytes"]=workspaceBytes_;result["tiling_bytes"]=splits_>1?112:72;
         result["abi_version"]=3;result["buffers_bytes"]=208;
         result["direct_query_inputs"]=true;result["raw_query_strides_per_call"]=true;
         result["required_raw_query_format"]="ACL_FORMAT_ND";
         result["query_pack_kernel_launches"]=0;
-        result["attention_launches"]=1;result["reduction_launches"]=1;
+        result["attention_launches"]=1;result["reduction_launches"]=splits_>1?1:0;
+        result["native_output_zero_init"]=splits_==1;
         result["device_validation"]="PENDING";
         return result;
     }
@@ -207,7 +241,7 @@ public:
     {return {partialOutput_,partialMaximum_,partialSum_};}
 private:
     c10::Device device_;
-    int64_t queries_,batches_,keys_,columns_,capacity_,pools_,headBegin_,headCount_,workspaceBytes_;
+    int64_t queries_,batches_,keys_,columns_,capacity_,pools_,headBegin_,headCount_,requestedMaxAic_,workspaceBytes_;
     uint32_t splits_,aic_;
     bool head4_=false,prefetch_=false;
     at::Tensor output_,faults_,workspace_,tiling_,partialOutput_,partialMaximum_,partialSum_;
@@ -221,7 +255,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME,module){
         .def("faults",&Prepared::Faults).def("reset_faults",&Prepared::ResetFaults)
         .def("configuration",&Prepared::PlanConfiguration).def("partials",&Prepared::Partials);
     module.def("prepare_direct",[](const at::Tensor &reference,int64_t batches,int64_t keys,
-        int64_t columns,int64_t capacity,int64_t pools,double scale,int64_t headBegin,int64_t headCount){
-        return std::make_shared<Prepared>(reference,batches,keys,columns,capacity,pools,scale,headBegin,headCount);
-    });
+        int64_t columns,int64_t capacity,int64_t pools,double scale,int64_t headBegin,int64_t headCount,int64_t maxAic){
+        return std::make_shared<Prepared>(reference,batches,keys,columns,capacity,pools,scale,headBegin,headCount,maxAic);
+    },pybind11::arg("reference"),pybind11::arg("batches"),pybind11::arg("keys"),
+       pybind11::arg("columns"),pybind11::arg("capacity"),pybind11::arg("pools"),
+       pybind11::arg("scale"),pybind11::arg("head_begin"),pybind11::arg("head_count"),
+       pybind11::arg("max_aic")=16);
 }

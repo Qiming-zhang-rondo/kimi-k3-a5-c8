@@ -79,6 +79,76 @@ class ServingDirectQueryTests(unittest.TestCase):
         self.assertEqual(len(plans[0].calls),2)
         self.assertIn(plans[0].fault,reader.fault_buffers())
 
+    def test_large_t_nopack_keeps_native_masks_and_avoids_query_copies(self):
+        for tokens,heads in ((16,64),(32,128),(128,64)):
+            with self.subTest(tokens=tokens,heads=heads):
+                torch,reader,args,scratch,old,plans=self.fixture(tokens=tokens,heads=heads)
+                scratch["large_t_direct_query"]=True
+                scratch["direct_configurations"]=(dict(aic_count=min(tokens,32)),)
+                reader.fused_query_pack=True
+                reader._query_packers={next(iter(reader.prepared)):NS(pack=lambda *args:self.fail("Unexpected pack"))}
+                with patch.dict(sys.modules,{"torch":torch}), \
+                     patch.object(Tensor,"copy_",side_effect=AssertionError("Unexpected query copy")):
+                    output=reader.read(*args)
+                    args[0].data+=1
+                    args[7].token_valid.data[0]=False
+                    output=reader.read(*args)
+                np.testing.assert_array_equal(output.data[1:-1],6)
+                np.testing.assert_array_equal(output.data[[0,-1]],0)
+                self.assertEqual(torch.masks,2*(1+len(plans)))
+                self.assertEqual(reader.last_call_metadata["selected_path"],"batched_v4_nopack")
+                self.assertEqual(reader.last_call_metadata["kernel_entry"],"qsfa_recent128_batched_serving_nopack")
+                self.assertEqual(reader.last_call_metadata["aic_count"],min(tokens,32))
+                self.assertEqual(reader.last_call_metadata["reduction_launches"],0)
+                self.assertEqual(reader.last_call_metadata["query_pack_view_copies"],0)
+                self.assertFalse(reader.last_call_metadata["direct_topk"])
+                self.assertIs(output,scratch["output"])
+
+    def test_large_t_plan_preparation_queries_device_once_and_preserves_old_library(self):
+        torch,reader,args,scratch,old,plans=self.fixture(tokens=32,heads=128)
+        def allocate(shape,device,dtype,fill=0):
+            return Tensor(np.full(shape,fill,np.bool_ if dtype=="bool" else np.float32),dtype,device)
+        torch.zeros=lambda shape,device,dtype:allocate(shape,device,dtype)
+        torch.empty=lambda shape,device,dtype:allocate(shape,device,dtype)
+        torch.full=lambda shape,fill,device,dtype:allocate(shape,device,dtype,fill)
+        properties=[]
+        torch.npu=NS(get_device_properties=lambda device:(properties.append(device) or NS(cube_core_num=32)))
+        reader.config=NS(single_pass_kernel="batched_kv_split4",library_dir="/lib",source_root="/source")
+        reader.impl=NS(scale=0.5)
+        reader._native_aic_limits={}
+        reader._large_t_direct_query=True
+        reader.fused_query_pack=False
+        reader.bridge=NS(prepare_batched=lambda *a:NS(configuration=lambda:dict(split_count=1,aic_count=16,selected_path="batched_v4")))
+        direct_calls=[]
+        def prepare_direct(*a):
+            direct_calls.append(a)
+            return NS(configuration=lambda:dict(split_count=1,aic_count=32,native_max_aic=32,
+                selected_path="batched_v4_nopack",reduction_launches=0))
+        reader.direct_bridge=NS(prepare_direct=prepare_direct)
+        args[7].max_query_per_request=32
+        values=dict(device="npu:0",cold_pages=64,token_capacity=32,request_capacity=1,
+                    ring_binding=args[7],table_columns=64)
+        with patch.dict(sys.modules,{"torch":torch}),patch.object(serving_reader,"_PLANS",{}):
+            first=reader.prepare(**values)
+            second=reader.prepare(**values)
+            self.assertEqual(first["aic_count"],32)
+            self.assertTrue(second["direct_query_prepared"])
+            self.assertEqual(properties,["npu:0"])
+            self.assertEqual([a[-1] for a in direct_calls],[32,32])
+            self.assertEqual([a[7] for a in direct_calls],[0,64])
+            reader._large_t_direct_query=False
+            fallback=reader.prepare(**values)
+            self.assertFalse(fallback["direct_query_prepared"])
+            self.assertEqual(fallback["aic_count"],16)
+            self.assertEqual(properties,["npu:0"])
+
+    def test_native_nopack_aic_limit_uses_available_hardware_not_arch_maximum(self):
+        for actual,expected in ((8,8),(24,24),(32,32),(72,32),(0,16),(None,16)):
+            with self.subTest(actual=actual):
+                torch=NS(npu=NS(get_device_properties=lambda device:NS(cube_core_num=actual)))
+                self.assertEqual(serving_reader.native_nopack_aic_limit(torch,"npu:0"),expected)
+        self.assertEqual(serving_reader.native_nopack_aic_limit(NS(),"npu:0"),16)
+
     def test_unsupported_shapes_strides_alignment_keep_existing_pack_path(self):
         for reason,kwargs in (("requires_full_64_head_groups",{"heads":16}),
                               ("not_a_split_bucket",{"tokens":9}),
@@ -154,6 +224,14 @@ class ServingDirectQueryTests(unittest.TestCase):
         self.assertTrue(valid["direct_query_required_here"])
         allowed=module.direct_entry_evidence(fallback,required=True,tokens=32,heads=64,keys=4096)
         self.assertFalse(allowed["direct_query_required_here"])
+        with self.assertRaisesRegex(RuntimeError,"packed fallback ran"):
+            module.direct_entry_evidence(fallback,required=True,tokens=32,heads=64,keys=4096,large_t_required=True)
+        large=dict(direct_query=True,selected_path="batched_v4_nopack",reduction_launches=0)
+        self.assertTrue(module.direct_entry_evidence(large,required=True,tokens=32,heads=64,keys=4096,
+            large_t_required=True)["direct_query_required_here"])
+        with self.assertRaisesRegex(RuntimeError,"without an external reduction"):
+            module.direct_entry_evidence(dict(large,reduction_launches=1),required=True,tokens=32,heads=64,keys=4096,
+                large_t_required=True)
 
 
 if __name__=="__main__":unittest.main()

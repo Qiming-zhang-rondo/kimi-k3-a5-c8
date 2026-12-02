@@ -185,6 +185,29 @@ class ServingRoutesTests(unittest.TestCase):
         self.assertEqual(len(prepared.warmed),1)
         self.assertEqual(self.kernel.options["do_not_specialize"],["NumActual"])
 
+    def test_prefill_sized_routes_match_reference_with_32_requests_and_strided_inputs(self):
+        for count in (1024,8192):
+            with self.subTest(tokens=count,requests=32):
+                requests = 32
+                prepared,outputs,banks,epochs = self.prepared(requests,capacity=count+17)
+                boundaries = np.linspace(0,count,requests+1,dtype=np.int32)
+                boundaries[5] = boundaries[4]  # An interior empty request.
+                positions = np.arange(count,dtype=np.int64)
+                positions[::17] = -1
+                valid = np.ones(count,dtype=bool)
+                valid[::23] = False
+                inputs = dict(positions=self.strided(positions,self.torch.int64),
+                    query_start_loc=self.strided(boundaries,self.torch.int32),
+                    token_to_req=None,valid=self.strided(valid,self.torch.bool,3),
+                    num_actual_tokens=count-7)
+                tails = tuple(value.data[count:].copy() for value in outputs)
+                # Execute the actual production body across8/64 blocks, rather
+                # than a second implementation of its binary-search logic.
+                prepared.build(**inputs,requests=requests,count=count)
+                self.assert_reference(prepared,outputs,(banks,epochs),inputs,requests,count)
+                for value,tail in zip(outputs,tails):
+                    np.testing.assert_array_equal(value.data[count:],tail)
+
     def make_state(self, enabled):
         return ServingState(request_pool_size=4,max_tokens=32,max_query_per_request=8,
             device="npu:0",torch_module=self.torch,fused_routes=enabled,

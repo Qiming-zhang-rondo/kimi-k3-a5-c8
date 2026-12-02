@@ -7,6 +7,12 @@
 #define QSFA_SEPARATE_Q_INLINE inline
 #endif
 namespace recent128_single_pass {
+// Native TND query offset is measured in the hypothetical merged D576,
+// G64 tensor even when raw NoPE/RoPE are read from different source strides.
+QSFA_SEPARATE_Q_INLINE uint32_t GlobalQueryRowFromMergedOffset(uint64_t mergedOffset)
+{
+    return static_cast<uint32_t>(mergedOffset / (64U * 576U));
+}
 struct SeparateQueryCopyOffsets {
     uint64_t queryOffset;
     uint64_t ropeOffset;

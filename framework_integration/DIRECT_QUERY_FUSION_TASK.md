@@ -1,5 +1,7 @@
 # 将Q/RoPE打包融入reader：NoPack源码候选
 
+本文记录724小T初版。当前P侧大T原生S1扩展和设备执行入口见[P_PREFILL_NOPACK_TASK](P_PREFILL_NOPACK_TASK.md)；初版已由内网报告构建及小T数学/Graph门禁通过，不等于大T新路径已验证。
+
 用户要求优先处理当前17.21us的独立query-pack。本次实现不是再调一个外部pack：新attention入口直接将原始NoPE512和RoPE64搬入原来的D576 L1 Q tile，取消独立pack launch及中间packed GM写入。原S4/S2 attention计算、KV读取、softmax、Head4归约和缓存布局不改。
 
 ## 实际实现
