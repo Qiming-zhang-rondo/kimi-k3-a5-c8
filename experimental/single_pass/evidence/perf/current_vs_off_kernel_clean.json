@@ -1,0 +1,28 @@
+{
+  "date": "2026-12-02 10:25",
+  "status": "DEVICE_SIDE_NEARLY_CLEAN_READER_FASTER_THAN_NATIVE",
+  "trace": "D dp0 captured during user's accuracy run (concurrency >1 phase visible in MoE ops); deep per-op diff vs the 12-01 OFF baseline trace",
+
+  "headline": "Launch storm ELIMINATED (+945 -> +24 launches). Reader now FASTER than native: 74.80+5.81=80.61us vs native 82.74us per launch. head4 reducer works: 18.78 -> 5.81us.",
+
+  "on_only_ops_now": {
+    "fused_serving_query_pack": "243x, 17.21us avg, 2.09% — the remaining TPOT heavyweight: +1.39ms/step",
+    "qsfa_kv_split_reduce_head4_fp32_states": "243x, 5.81us avg (was 18.78us with old reducer) — +0.47ms/step",
+    "fused_serving_routes": "12x, 5.12us — negligible",
+    "qsfa_recent128_batched_kv_split_attention": "243x, 74.80us — 8.6% FASTER than native 82.74us"
+  },
+  "replaced_gone": {
+    "CloudKvQuantSparseFlashAttention": "OFF-only 20106us (native read — replaced by our faster reader)",
+    "SWhere_516_ZerosLike_246_ViewCopy_489": "ALL GONE from ON-only list — the fusion candidates 1-3 fully eliminated the bridge storm"
+  },
+
+  "tpot_gap_reconciliation_c1": "Measured +1.45ms/step (16.0 vs 14.55ms aiperf) ~= query_pack (+1.39) + reduce_head4 (+0.47) - reader_faster (-0.17) - launch savings. The remaining TPOT endgame is the QUERY PACK KERNEL.",
+
+  "confound_disclosed": "This trace was captured during the user's accuracy run at >1 concurrency phase: MoeDistributeDispatch 261us vs OFF-trace 19us (+56ms, same-count) — the known cross-rank all-to-all concurrency explosion, NOT our code. MoE-adjacent diffs in this trace are not comparable with the c1 OFF trace.",
+
+  "next_optimization_request": [
+    "1. The query pack kernel (17.21us/launch, one per layer per step): can it be cheaper? Options: (a) fuse the pack INTO the reader kernel (zero extra launch, read Q/RoPE directly), (b) optimize the pack kernel's data movement (it replaced 2x~3.1us copies with one 17.21us kernel — more device time but fewer launches; the launch-vs-device tradeoff won at c1, but the device cost is now the dominant remaining item)",
+    "2. The head4 reducer at 5.81us: further fusion into the split attention kernel would save the launch + writeback roundtrip",
+    "3. Reader itself: 74.80us — already faster than native; further micro-optimization is lower priority"
+  ]
+}
