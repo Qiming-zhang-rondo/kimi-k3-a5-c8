@@ -1,0 +1,26 @@
+{
+  "date": "2026-12-02 11:25",
+  "status": "NOPACK_724C0E4_BUILT_AND_SMOKE_PASSED",
+  "branch": "sfa-host-reduce-next @ 724c0e4",
+
+  "build": "reader-build-nopack on 178: all 6 QSFA options ON (KV_SPLIT, BATCHED_SERVING, BATCHED_KV_SPLIT, PREFETCH_TAGS, REDUCE_HEAD4, BATCHED_SEPARATE_QUERY). Symbols verified: QsfaBatchedKvSplitLaunchNoPack, NoPackAbiVersion, NoPackBuffersBytes, NoPackReduceHead4Enabled, NoPackTagPrefetchEnabled.",
+
+  "smoke_results": {
+    "default_matrix": "DEVICE_BATCHED_READER_VALIDATED 22/22",
+    "topk_prefix_0": "DEVICE_BATCHED_READER_VALIDATED 18/18",
+    "topk_prefix_257": "DEVICE_BATCHED_READER_VALIDATED 18/18",
+    "flags": "--graph --poison-invalid-topk"
+  },
+
+  "activation_identified": "Serving switch: SFA_RECENT128_DIRECT_QUERY=1 (serving_reader.py:185, default 0). Preflight auto-checks ABI3 markers (NoPackAbiVersion=3, BuffersBytes=208, TilingBytes=112) when enabled.",
+
+  "deployment_plan_pending_accuracy_run": [
+    "1. Overlay update to 724c0e4 Python (both nodes)",
+    "2. ON scripts library_dir -> reader-build-nopack (both nodes)",
+    "3. Launch scripts add SFA_RECENT128_DIRECT_QUERY=1",
+    "4. User restarts + clean aiperf (no profiler)",
+    "Expected: eliminate the query pack 17.21us/layer (1.39ms/step) -> TPOT ~14.6ms (parity with OFF)"
+  ],
+
+  "note": "User's accuracy run in progress — only single-kernel tests allowed; deployment prepared but not executed until the accuracy run finishes."
+}
