@@ -1,0 +1,81 @@
+{
+  "status": "HOST_CHECKED_DEVICE_PENDING",
+  "date": "2026-12-02",
+  "base_candidate": "724c0e4a237405865d0da826f48cece7fb9a8257",
+  "report_head": "37b7e0d55c9c682c261a1b0b8a9425040c8cb861",
+  "scope": "P large-T native S1 NoPack; not deployment or P performance evidence",
+  "host_tests": {
+    "framework": {
+      "total": 499,
+      "passed": 497,
+      "skipped": 2,
+      "skip_reason": "Existing pinned archive and reviewed PR199 raw source fixtures unavailable",
+      "exit_code": 0
+    },
+    "head4_actual_vf": {
+      "total": 1,
+      "passed": 1,
+      "exit_code": 0
+    },
+    "actual_cpp_layout_and_aic": {
+      "total": 6,
+      "passed": 6
+    },
+    "actual_cpp_bridge_contract": {
+      "total": 5,
+      "passed": 5
+    },
+    "reader_orchestration": {
+      "total": 10,
+      "passed": 10
+    },
+    "native_cp": {
+      "total": 11,
+      "passed": 11
+    },
+    "serving_routes": {
+      "total": 6,
+      "passed": 6,
+      "large_t_body_shapes": [
+        "T1024/B32",
+        "T8192/B32"
+      ]
+    }
+  },
+  "changes": {
+    "native_entry": "qsfa_recent128_batched_serving_nopack",
+    "descriptor_bytes": 208,
+    "native_tiling_bytes": 72,
+    "attention_launches": 1,
+    "external_reduction_launches": 0,
+    "max_aic": 32,
+    "hardware_cap": "min(T, actual cube_core_num, library max); unknown=>16",
+    "dynamic_global_rows": "native TND merged offset resolved afresh per query",
+    "tag_prefetch": "existing compile option applied to additive S1 TU",
+    "old_small_t_abi": "preserved S4/S2 ABI3 tiling112",
+    "old_library_fallback": "optional S1 imports; old724 small-T remains loadable",
+    "native_masks_and_output_zero": "retained",
+    "fallback_pack": "supports large T when explicitly enabled",
+    "full_dsacp_routes": "Prepare cached full-shard views; four per-layer route copies removed; partial tail copy/fill retained",
+    "route_fusion": "Existing any-T per-step fused routes explicitly enabled in P task"
+  },
+  "checks": [
+    "T16/32/128/1024 global row mapping, uneven qcum and empty requests",
+    "ND/strides/address/storage bounds, full64 head groups and group offsets",
+    "Native72 helper accepts16/24/32, rejects0/33/aic>T; original helper still cap16",
+    "S1 no external reduce, original Q/RoPE passthrough and no query copy/pack",
+    "Same-address source/validity mutation, sticky fault coverage",
+    "Old/partial S1 optional symbols do not advertise unsupported capability"
+  ],
+  "not_validated": [
+    "New ASC and Torch-NPU bridge compilation on A5",
+    "New P entry mathematical accuracy and graph replay on device",
+    "P TTFT/throughput benefit",
+    "GPQA regression cause or repair"
+  ],
+  "service_actions": false,
+  "not_fused": [
+    "Native BF16 ring producer remains a separate ordered launch",
+    "S1 masks/output group assembly/zero retained pending a new output validity contract"
+  ]
+}

@@ -1,11 +1,23 @@
-# 当前交付：NoPack直接Q/RoPE→L1，取消独立query-pack
+# 当前：P侧融合整包，一次拉取完成构建和验证
 
-用户要求将当前17.21us pack融入reader。真实代码已推`sfa-host-reduce-next`，commit `724c0e4a237405865d0da826f48cece7fb9a8257`。阅读 [DIRECT_QUERY_FUSION_TASK](framework_integration/DIRECT_QUERY_FUSION_TASK.md)。主分支此次仅同步交接说明和宿主证据，不替换工作runtime。
+实现已推 `sfa-host-reduce-next`，精确commit：`6b576b628032468e413d672f8bd855e6f823eb70`。
 
-新ABI3/208B入口`qsfa_recent128_batched_kv_split_attention_nopack`直接加载原Q512/RoPE64到既有L1，独立pack kernel及中间GM写入为0；仍一次attention加一次Head4归约。原ABI2、C4/BF16布局及APC/PD/MTP/Graph/chunked prefill保留。
+执行 [P_PREFILL_NOPACK_TASK](framework_integration/P_PREFILL_NOPACK_TASK.md)。本分支此次仅同步交接说明和宿主证据，**工作runtime在上述源码commit，不能只拉本分支就当优化接入**。
 
-构建新库选项QSFA_BUILD_BATCHED_SEPARATE_QUERY=ON，worker选项SFA_RECENT128_DIRECT_QUERY=1，均默认关闭。T<=8/full64-head组/ND和合适stride对齐使用新路径，其余明确回退旧packed reader。选择NoPack但缺新库会加载权重前报错，不冒充已启用。
+本轮一起交付：
+- P大T原生S1 NoPack，Q/RoPE直接搬入既有L1，取消外部pack；
+- 新P入口启用已有标签预取，按实际硬件最多32 AIC；单次attention，无外部reduce；
+- 完整DSACP分片直接使用缓存路由视图，取消每层4次route copy；尾分片继续补齐；
+- 同时启用每步路由融合，大T形状的外部pack仅作不支持直接读取时的融合fallback；
+- 保留小T/D已验证S4/S2，保留APC/PD/Graph/MTP/chunk生命周期和缓存布局。
 
-交付包487项宿主检查通过（跳过2项已有fixture），实际Head4 VF测试另1项通过；22个Git blob已逐项核对本地SHA。尚无新A5编译、数值、Graph、性能结果，不承诺完整省掉17.21us或已消除16ms对14.55ms的差距。
+一次取得这份匹配的源码、Python与构建选项：
+```bash
+git fetch origin sfa-host-reduce-next
+git worktree add --detach /tmp/qsfa-p-nopack-src-6b576b6 6b576b628032468e413d672f8bd855e6f823eb70
+```
+目录已存在时检查HEAD后复用，不覆盖现有工作目录。进入该目录按任务文档独立构建并跑完整门禁；内网agent自行处理常规构建问题、保存最小错误/diff，避免反复让用户中转。通过后准备P overlay和新library_dir供用户一次手动重启，不自动停止服务。D无需为这轮P优化反复重启。
 
-本轮只交付源码，不自动构建NPU、部署、启停服务或另索机测。独立验证接口和严格实际选路检查已备好，后续设备操作由用户安排。
+499项宿主回归完成（497通过、2项旧fixture跳过），另1项实际Head4 VF检查通过；23个发布Git blob逐项匹配本地SHA。新P的A5编译、设备数学/Graph及TTFT收益尚待结果，不能宣称已达到纯C4性能。
+
+BF16 ring写入仍是独立有序调用；S1 mask/多head组输出拼接仍保留，不把它们冒称已融合。新的性能修复不是GPQA问题已解决的证据。
