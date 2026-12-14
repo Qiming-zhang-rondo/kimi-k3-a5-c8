@@ -207,8 +207,8 @@ def parse(argv):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--lib", type=Path, required=True)
     p.add_argument("--device")
-    p.add_argument("--b-suite", choices=("serial", "overlap"),
-                   help="BF16 B ablations. overlap also runs the two-stream schedules.")
+    p.add_argument("--b-suite", choices=("abc", "serial", "overlap"),
+                   help="Graph timing defaults to B overlap. Use abc for legacy controls only.")
     p.add_argument("--tp-physical-ids", help="torchrun only, allocated HCCL devices in rank order")
     p.add_argument("--physical-id", type=int, help="npu-smi ID if remapped")
     p.add_argument("--output", type=Path, required=True)
@@ -225,6 +225,8 @@ def parse(argv):
     p.add_argument("--iterations", type=int, default=50)
     p.add_argument("--repeats", type=int, default=10)
     a = p.parse_args(argv)
+    if a.b_suite is None:
+        a.b_suite = "overlap" if a.timing == "graph" else "abc"
     a.b_candidates = ()
     a.team = None
     if a.tp_physical_ids is not None:
@@ -232,7 +234,7 @@ def parse(argv):
             p.error("Use --b-suite overlap with --tp-physical-ids only under torchrun")
         glm_b_dist.prepare(a)
         a.b_candidates, a.skip_installed = COMM, True
-    elif a.b_suite:
+    elif a.b_suite != "abc":
         a.b_candidates = SERIAL if a.b_suite == "serial" else SERIAL + DUAL
     if not re.fullmatch(r"npu:[0-9]+", a.device or ""):
         p.error("Select an allocated logical NPU explicitly, e.g. npu:0")
@@ -261,6 +263,8 @@ def cases(a):
 
 def main(argv=None):
     args = parse(argv)
+    print("Suite", args.b_suite, "timing", args.timing, "keys", args.keys,
+          "candidates", ",".join(args.b_candidates) or "A/B/C only (B optimizations NOT tested)", flush=True)
     root = args.output.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     src = Path(__file__).resolve().parent

@@ -7,10 +7,18 @@ cd "$repo"
 python="${PYTHON:-python3}"
 export PYTHONDONTWRITEBYTECODE=1
 if [[ "${1:-}" == "--help" ]]; then
-    printf '%s\n' 'Usage: bash run-glm-ascendc.sh LOGICAL_ID PHYSICAL_ID [--timing graph] [--splits 4,2] [--hits uniform,128,0]'
-    printf '%s\n' '       bash run-glm-ascendc.sh tp 0,1 --b-suite overlap --timing graph' \
-        'TP requires two or four physical IDs in ASCEND_RT_VISIBLE_DEVICES order.' \
-        'Without remapping only 0,1 or 0,1,2,3 is accepted.'
+    cat <<'HELP'
+GLM Recent-128 B · MXFP4 history + BF16 recent window (allocated idle A5 only)
+  bash run-glm-ascendc.sh LOGICAL_ID PHYSICAL_ID --b-task
+    One build, K4096 + K8192, 16 cases, Graph accuracy and paired pipeline timing.
+  bash run-glm-ascendc.sh tp 0,1 --b-task
+    Optional HCCL experiment, TP2/4 only. No service or framework changes.
+  Use --b-task alone after the device arguments. See AGENTS.md for acceptance.
+  Custom: LOGICAL_ID PHYSICAL_ID [--b-suite overlap|serial|abc] [--timing graph]
+  Graph timing defaults to B overlap. Explicit abc runs the legacy controls only.
+  TP requires two or four physical IDs in ASCEND_RT_VISIBLE_DEVICES order.
+  Without remapping only 0,1 or 0,1,2,3 is accepted.
+HELP
     exit 0
 fi
 if [[ $# -lt 2 ]]; then
@@ -20,6 +28,30 @@ fi
 logical="$1"
 physical="$2"
 shift 2
+task=0
+for arg in "$@"; do
+    if [[ "$arg" == --b-task ]]; then
+        if [[ $# != 1 ]]; then
+            echo "Use --b-task alone after the device IDs. Its matrix is fixed." >&2
+            exit 2
+        fi
+        task=1
+    fi
+done
+if [[ "$task" == 1 ]]; then
+    set -- --b-suite overlap --timing graph --splits 4 --warmup 10 --iterations 50 --repeats 10 --seed 20261120
+    if [[ "$logical" == tp ]]; then
+        lengths=(8192)
+        set -- "$@" --hits 128,uniform
+        echo "B HCCL task · K8192 · Bcomm/Bhide/Bone · rank-sharded KV, replicated Q4"
+    else
+        lengths=(4096 8192)
+        set -- "$@" --hits 128,uniform,legacy,0
+        echo "B single-device task · K4096/K8192 · Bstore/Bearly/Bdirect/Bdual/Bfull"
+    fi
+else
+    echo "Custom run only. For verified B results use: bash run-glm-ascendc.sh $logical $physical --b-task" >&2
+fi
 suite=""
 need_suite=0
 for arg in "$@"; do
@@ -43,6 +75,7 @@ for arg in "$@"; do
     fi
 done
 runner=("$python")
+world=1
 if [[ "$logical" == tp ]]; then
     if [[ "$suite" != overlap || "$need_suite" != 0 ]]; then
         echo "TP requires --b-suite overlap" >&2
@@ -103,6 +136,18 @@ cmake -S experimental/single_pass -B "$out/build" -DCMAKE_ASC_ARCHITECTURES=dav-
     -DGLM_FP8_LOAD_ROWS="${GLM_FP8_LOAD_ROWS:-32}" -DGLM_FP8_MASKED="${GLM_FP8_MASKED:-ON}" \
     2>&1 | tee "$out/configure.log"
 cmake --build "$out/build" -j "${GLM_JOBS:-4}" 2>&1 | tee "$out/build.log"
-"${runner[@]}" kv-native-twopass/hotkv/glm_ascend_a5.py "${device_args[@]}" \
-    --lib "$out/build/libglm_recent128.so" --output "$out/results" \
-    "$@" 2>&1 | tee "$out/run.log"
+run_graph() {
+    local dest="$1"
+    shift
+    "${runner[@]}" kv-native-twopass/hotkv/glm_ascend_a5.py "${device_args[@]}" \
+        --lib "$out/build/libglm_recent128.so" --output "$dest" \
+        "$@" 2>&1 | tee -a "$out/run.log"
+}
+if [[ "$task" == 1 ]]; then
+    for keys in "${lengths[@]}"; do
+        run_graph "$out/k$keys" "$@" --keys "$keys"
+    done
+    "$python" kv-native-twopass/hotkv/glm_b_check.py "$out" --world "$world" 2>&1 | tee -a "$out/run.log"
+else
+    run_graph "$out/results" "$@"
+fi

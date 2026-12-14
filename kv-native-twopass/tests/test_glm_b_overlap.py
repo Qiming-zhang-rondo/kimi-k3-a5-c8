@@ -21,6 +21,9 @@ class ScheduleTests(unittest.TestCase):
     def test_suite_comparisons(self):
         base = ["--output", "nonexistent-glm-results", "--lib", "glm.so", "--device", "npu:0"]
         self.assertEqual(run.parse(base).b_candidates, ())
+        timed = base + ["--timing", "graph"]
+        self.assertEqual(run.parse(timed).b_candidates, SERIAL + DUAL)
+        self.assertEqual(run.parse(timed + ["--b-suite", "abc"]).b_candidates, ())
         self.assertEqual(run.parse(base + ["--b-suite", "serial"]).b_candidates, SERIAL)
         self.assertEqual(run.parse(base + ["--b-suite", "overlap"]).b_candidates, SERIAL + DUAL)
         modes = ["installed_W0"] + [m + "_S4" for m in ("A", "B", *SERIAL, *DUAL)]

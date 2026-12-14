@@ -1,8 +1,15 @@
+# 当前 GLM Recent-128 B 版任务
+
+**先读 [根目录 AGENTS.md](../AGENTS.md)。** 当前分支用 Ascend C 验证 MXFP4 历史缓存和 BF16 热环。请在仓库根目录运行 `bash run-glm-ascendc.sh 0 0 --b-task`，示例卡号需按实际分配替换。验收以 `B_TASK_COMPLETE` 和原始结果为准。
+
+<details>
+<summary>历史资料 · 仅适用于旧 FP8 分支 glm/recent128-fp8-1214</summary>
+
 # GLM Recent-128 · Ascend 950DT
 
 目标是保留原始 TopK，让已经被选中的最近 128 个位置使用 FP8，其余位置使用 MXFP4。**当前发布的是独立的单层实验代码。CPU 测试已通过，A5 编译、精度和性能待实测。** 不需要安装本仓库、覆盖算子包、启动模型或重启服务。
 
-**运行入口是 [hotkv/glm_a5.py](hotkv/glm_a5.py)**。仓库顶层的两个历史下载器锁定在旧提交，无法加载本分支的新候选。运行前请检查所在分支为 `glm/recent128-fp8-1214`。
+**旧版 FP8 运行入口是 [hotkv/glm_a5.py](hotkv/glm_a5.py)**。仓库顶层的两个历史下载器锁定在旧提交，无法加载本分支的新候选。运行前请检查所在分支为 `glm/recent128-fp8-1214`。
 
 ## 在内网验证
 
@@ -130,3 +137,5 @@ GLM_CPU_FULL=1 python -m unittest discover -s tests -p 'test_glm*.py'
 | `cdcc00c` | 图重放校验及交替配对计时 |
 | `14d2472` | 单遍与 Split-KV 算子 |
 | `415a600` | 内网运行入口与门禁 |
+
+</details>

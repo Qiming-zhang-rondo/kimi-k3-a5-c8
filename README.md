@@ -1,19 +1,21 @@
 # GLM Recent-128 · Ascend 950DT 单遍读取实验
 
-## B 版优化与通信重叠实验
+## 本轮先跑 B 版，给内网 Agent 的入口
 
-这一轮只优化 B，历史用 MXFP4，最近 128 个位置命中时读原始 BF16 KV，各查询保留原始 TopK。旧分支的 A5 记录为 B 读取 48.99 µs、含写入 60.56 µs。记录标为 K4096，而旧入口固定 K8192，必须同轮复测两个长度。两个旧 P50 相差 11.57 µs，不能直接当成可隐藏的时间。本轮只有主机验证，尚无设备加速数据。
-
-### 单卡先测
-
-以下示例假定已分配且空闲的内网卡为逻辑 0、物理 0。默认通过 NPU Graph 验证精度，指定 `--timing graph` 后才配对计时。
+**任务说明见 [AGENTS.md](AGENTS.md)。** 在 `glm/recent128-b-overlap-1214` 分支，先用 `npu-smi info` 确认已分配的空闲内网 A5。从仓库根目录执行以下命令。两个 0 分别替换为实际逻辑卡号和物理卡号。
 
 ```bash
-bash run-glm-ascendc.sh 0 0 --b-suite overlap --keys 8192 --timing graph --hits uniform,128,legacy,0
-bash run-glm-ascendc.sh 0 0 --b-suite overlap --keys 4096 --timing graph --hits uniform,128,legacy,0
+bash run-glm-ascendc.sh 0 0 --b-task
 ```
 
-默认 4 分片，依次跑 R64 和逻辑 R0。`uniform` 用随机可见位置，`128` 把 128 个热行打散，`legacy` 用有序的连续热行，`0` 只命中历史 KV。实采输入改用 `--input capture.npz`，长度匹配 `--keys`，不加 `--hits`。每次生成独立目录。
+- 脚本锁定 B 版五个优化候选，编译一次，覆盖 K4096 和 K8192、R64 和逻辑 R0、四组热命中。末行出现 `B_TASK_COMPLETE world=1 pipeline_pairs=208` 后，取 `Output` 目录下的 `b-summary.tsv` 和原始 JSON。漏测、错用 FP8、精度失败或缺少配对计时均不可报完成。
+- [上次内网实测](https://github.com/Qiming-zhang-rondo/kimi-k3-a5-c8/commit/77ad861db49a6f6fc797e30a598b5d38f2db6221) 的 K4096 基础 B 读取为 48.82 µs，含写入为 60.53 µs。该摘要没有 Bstore、Bearly、Bdirect、Bdual 或 Bfull 的数据。本轮需用同一输入重新配对。
+- 本任务只覆盖单算子。另有同机两卡或四卡可测 HCCL 时，按下文“跨卡单独测”运行。单卡结果不包括跨卡通信。
+- `--b-task` 自带测试配置，不接受追加参数。单独验证自定义输入和历史基线的命令见文末。
+
+## B 版对照设计
+
+历史用 MXFP4，最近 128 个 token 命中时用 BF16。固定已有 TopK，不修改稀疏选择。默认 4 分片。`uniform` 用随机可见位置，`128` 把 128 个热行打散，`legacy` 用有序的连续热行，`0` 只命中历史 KV。实采输入改用 `--input capture.npz`，长度匹配 `--keys`，不加 `--hits`。每次生成独立目录。
 
 | 版本 | 变化 | 同轮重点对照 |
 |---|---|---|
@@ -40,7 +42,7 @@ Bfull  当前 4 行 BF16 KV 已就绪
 旧框架 [NativeProducer](https://github.com/Qiming-zhang-rondo/kimi-k3-a5-c8/blob/91bab1db7e36aab76df7332ca34aff1392a7bee7/framework_integration/sfa_recent128/native_runtime.py#L57-L61) 的普通 TP 已有完整 KV。仅在 DSACP 且 TP 大于 1 时，[BF16 热环汇聚](https://github.com/Qiming-zhang-rondo/kimi-k3-a5-c8/blob/91bab1db7e36aab76df7332ca34aff1392a7bee7/framework_integration/sfa_recent128/native_cp.py#L213-L232) 才有额外的跨卡通信。下面是独立 HCCL 实验，按 rank 切分新增的 4 行 KV，每卡重复执行相同 Q4。不能据此推算实际 DSACP 的本地查询分配、框架调度或整模吞吐。
 
 ```bash
-bash run-glm-ascendc.sh tp 0,1 --b-suite overlap --keys 8192 --timing graph --hits uniform,128
+bash run-glm-ascendc.sh tp 0,1 --b-task
 ```
 
 只对已明确分配且确认空闲的同机两卡或四卡运行。映射非默认时，现有容器的 `ASCEND_RT_VISIBLE_DEVICES` 必须与传入物理卡清单顺序完全一致。默认 HBM 占用上限 2048 MiB。若内网设备已确认有系统预留，可用 `GLM_IDLE_HBM_MB` 指定已核实的空载值，上限 8192 MiB。超过 2048 MiB 必须同时有明确的空进程提示。健康、利用率、进程和剩余 HBM 检查始终生效。
@@ -51,15 +53,15 @@ bash run-glm-ascendc.sh tp 0,1 --b-suite overlap --keys 8192 --timing graph --hi
 | Bhide | 汇聚 BF16 时打包本地 C4，汇聚 C4 时写热环并读 Attention，提交前等待完成 |
 | Bone | 仅汇聚 BF16，每卡用刚写入热环的连续数据重新打包 4 行 C4，省去第二次集合通信 |
 
-前两组通信顺序、字节数、计算和数据一致，两个 AllGather 的完整输出分别为 4608 和 1600 字节。Bone 的计算量变化，单独看总时间。每个 rank 在 `results/rankN/` 输出结果，配对计时按每轮每一侧的最慢卡统计，跨卡检查在计时外。不同 rank 的输入、动态库和配置必须一致。
+前两组通信顺序、字节数、计算和数据一致，两个 AllGather 的完整输出分别为 4608 和 1600 字节。Bone 的计算量变化，单独看总时间。标准通信任务只跑 K8192，按 R64/R0 和 128/随机命中做四组实验。每个 rank 在 `k8192/rankN/` 输出结果，配对计时按每轮每一侧的最慢卡统计，跨卡检查在计时外。不同 rank 的输入、动态库和配置必须一致。
 
 ### 判断收益与回退
 
-先查 `results.json` 的状态，再看 `summary.tsv`。B 候选与同分片原 B 的输出、Graph 与 eager 的输出，整体和最差查询的相对 L2 都须不超过 0.1%。另核对解码参考、旧 epoch 拒绝、破坏暂存与目标槽后重放、缓存逐字节恢复。任一候选失败即停止该 case，不发布其计时。双流或 HCCL 捕获不受支持时也不改用 eager 计时。
+标准任务先看 `b-summary.tsv`。每行给出同轮 pipeline 对照，按长度、逻辑 RoPE 和命中分布分开。原始读写明细见 `k4096/` 和 `k8192/` 下的 `results.json` 与 `summary.tsv`。B 候选与同分片原 B 的输出、Graph 与 eager 的输出，整体和最差查询的相对 L2 都须不超过 0.1%。另核对解码参考、旧 epoch 拒绝、破坏暂存与目标槽后重放、缓存逐字节恢复。任一候选失败即停止该 case，不发布其计时。双流或 HCCL 捕获不受支持时也不改用 eager 计时。
 
 - `median_saved_us` 是每轮基线减候选再取中位数，正值表示节省时间。优先读 pipeline，再对照 P95、胜场与不同热命中分布。双流若慢于 Bdirect，保留单流更合适。
 - 用实际设备时间线确认通信掩盖。对同一 rank 的单次完整回放，选定设备侧 HCCL 和计算轨道，必要时用名称过滤掉同步、等待和无关事件。以下数字仅示范参数，替换为实际导出 JSON 的值。
-- `--b-suite serial` 只测单流候选。省略 `--b-suite` 回到原 A/B/C。原始版本保留在 `glm/recent128-ascendc-1214`。本轮调度代码见 [glm_b_overlap.py](kv-native-twopass/hotkv/glm_b_overlap.py)。
+- `--b-suite serial` 只测单流候选。自定义 Graph 计时默认 `--b-suite overlap`。需要原 A/B/C 时显式传 `--b-suite abc`。原始版本保留在 `glm/recent128-ascendc-1214`。本轮调度代码见 [glm_b_overlap.py](kv-native-twopass/hotkv/glm_b_overlap.py)。
 
 ```bash
 python3 kv-native-twopass/hotkv/glm_b_trace.py trace.json --pid 42 \
@@ -70,7 +72,7 @@ python3 kv-native-twopass/hotkv/glm_b_trace.py trace.json --pid 42 \
 
 ---
 
-## 原 A/B/C 对照
+## 附录 · 自定义实验和旧 A/B/C 对照（不计入 B 任务验收）
 
 在原始 TopK 上比较最近 128 个 token 的三种读取方式。三组共用输入、页表、历史 C4 字节和 softmax scale，FP8 热行直接从原始 BF16 KV 量化。每个查询按自己的绝对位置判断窗口。测量时固定输入，四个查询行全部有效。
 
@@ -83,18 +85,18 @@ python3 kv-native-twopass/hotkv/glm_b_trace.py trace.json --pid 42 \
 
 设备侧统一指定 C4 E2M1、E8M0、32 维分块、rint、`scale_alg=2`、`dst_type_max=7.0`。不支持该配方时直接报告错误。B1、KV8192、Q4、64 头、D512、TopK2048、Tile128。R0 保留原始 scale，物理 RoPE 槽补零到 64 维。该结果只能说明逻辑 NoPE 行为，不能估算去掉 RoPE 存储和计算后的速度。
 
-## 在已获分配的内网 A5 上运行
+### 仅复测原 A/B/C
 
 复用含 CANN ASC、CMake、torch_npu、cann_ops_transformer 和 cloud_ops_turbo 的匹配容器。使用现有 ASCEND_HOME_PATH 和 ASC_DIR 或 CMAKE_PREFIX_PATH。脚本不安装软件，不重启服务。前两个参数依次为容器的逻辑卡号与 npu-smi 的物理卡号，示例假定二者均为 0。脚本在编译前和运行前检查空闲状态，不能代替现场资源分配。
 
 ```bash
-bash run-glm-ascendc.sh 0 0 --timing graph --splits 4,2
+bash run-glm-ascendc.sh 0 0 --b-suite abc --timing graph --splits 4,2
 ```
 
 默认覆盖 R64 和 R0，每种维度各测均匀随机 TopK、固定 128 个热命中和零热命中。可用以下命令单独验证原始采集，保留原始顺序、有效前缀、尾部填充和 scale。只接受本实验固定规格。去掉 `--timing graph` 仍做 Graph 精度验证，省略计时。
 
 ```bash
-bash run-glm-ascendc.sh 0 0 --input /path/to/capture.npz --timing graph
+bash run-glm-ascendc.sh 0 0 --b-suite abc --input /path/to/capture.npz --timing graph
 ```
 
 脚本输出新的临时目录，保留 configure.log、build.log、run.log、results/results.json 和 results/summary.tsv。短测可加 `--rope-dim 64 --hits uniform --iterations 20 --repeats 4`。若未安装外部基线，显式加 `--skip-installed` 只比较 A/B/C。缺少外部基线时无法声称已追平已安装纯 C4 算子。
@@ -110,8 +112,8 @@ bash run-glm-ascendc.sh 0 0 --input /path/to/capture.npz --timing graph
 ## 实现与回退
 
 - [设备代码](experimental/single_pass/arch35/kv_quant_sparse_flash_attention_service_vector_mla.h) 在命中行跳过 C4 搬运，读 512 个 FP8 值、4 个 FP32 scale 和 16 字节填充。RoPE 单独保留 BF16。热行解码直接写入片上 NZ 布局。四个窗口覆盖 131 个位置，热环容量取 256。按 TopK 列拆成 2 或 4 个分片，用共享的在线 softmax 和 FP32 状态归并。
-- [构建配置](experimental/single_pass/CMakeLists.txt) 默认按 32 行加载，FP8 显式 UB 申请估算 258304 字节，实际余量需以编译器为准。资源紧张时用 `GLM_FP8_LOAD_ROWS=16 bash run-glm-ascendc.sh 0 0 --timing graph`。
-- 默认对每个混合小块调用一次带掩码的 FP8 向量函数。用 `GLM_FP8_MASKED=OFF bash run-glm-ascendc.sh 0 0 --timing graph` 回到按连续热行段调用。跨次运行的构建切换只用于筛选，不能当作同轮配对。
+- [构建配置](experimental/single_pass/CMakeLists.txt) 默认按 32 行加载，FP8 显式 UB 申请估算 258304 字节，实际余量需以编译器为准。资源紧张时用 `GLM_FP8_LOAD_ROWS=16 bash run-glm-ascendc.sh 0 0 --b-suite abc --timing graph`。
+- 默认对每个混合小块调用一次带掩码的 FP8 向量函数。用 `GLM_FP8_MASKED=OFF bash run-glm-ascendc.sh 0 0 --b-suite abc --timing graph` 回到按连续热行段调用。跨次运行的构建切换只用于筛选，不能当作同轮配对。
 - 来源为本仓库 `8e1534a` 的 NoPack 和 Split-KV 源码子集，保留其版权声明。当前独立库使用专用入口，禁止覆盖已有服务的 .so。设备侧改动见 `eaf165e`，连续段版本及测试见 `bfaa8c2`，掩码优化见 `e393fa6`。历史 Triton v3 的 4096 长度计时不适用于此处。
 
 ## 本地证据及边界
