@@ -46,13 +46,16 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     const bool linear2_fp4 = mma_type == "fp4xfp4+fp4xfp4";
     const bool linear1_fp4 = linear2_fp4 or mma_type == "fp4xfp4+fp8xfp4";
     const bool routed_w8a8 = mma_type == "fp8xfp8+fp8xfp8";
-    DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or mma_type == "fp8xfp4" or mma_type == "fp8xfp4+fp8xfp4",
+    const bool routed_w2a8 = mma_type == "fp8xint2+fp8xint2";
+    if (routed_w2a8)
+        DJ_HOST_ASSERT(m2_projected and num_ranks == 8, "W2A8 decode requires M2 EP8");
+    DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or routed_w2a8 or mma_type == "fp8xfp4" or mma_type == "fp8xfp4+fp8xfp4",
                    "Unsupported MegaMoE mma_type: {}", mma_type);
     if (m2_projected)
-        DJ_HOST_ASSERT(routed_w8a8 and not shared_w8a8 and num_shared_experts == 1 and hidden == 1536 and
+        DJ_HOST_ASSERT((routed_w8a8 or routed_w2a8) and not shared_w8a8 and num_shared_experts == 1 and hidden == 1536 and
                        intermediate_hidden == 1536 and num_topk == 12 and num_experts == 512);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected}};
+                              num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected, routed_w2a8}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -145,15 +148,16 @@ static auto get_symm_buffer_size_for_mega_moe(
 }
 
 static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
-                                           uint32_t num_k, uint32_t num_experts_per_rank, bool packed_fp4) {
+                                           uint32_t num_k, uint32_t num_experts_per_rank, bool packed_fp4, bool packed_int2 = false) {
     const auto& [weights, weights_sf] = weights_tuple;
     const bool is_shared = num_experts_per_rank == 0;
-    DJ_HOST_ASSERT(weights.scalar_type() == (packed_fp4 ? torch::kInt8 : torch::kFloat8_e4m3fn) and weights.is_contiguous());
+    const auto dtype = packed_int2 ? torch::kUInt8 : (packed_fp4 ? torch::kInt8 : torch::kFloat8_e4m3fn);
+    DJ_HOST_ASSERT(weights.scalar_type() == dtype and weights.is_contiguous());
     DJ_HOST_ASSERT(weights_sf.scalar_type() == torch::kInt16 and weights_sf.is_contiguous());
     DJ_HOST_ASSERT(weights.device().type() == c10::DeviceType::PrivateUse1 and
                    weights_sf.device().type() == c10::DeviceType::PrivateUse1);
     // Shared weights omit the expert dimension.
-    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (packed_fp4 ? 2 : 1)};
+    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (packed_int2 ? 4 : (packed_fp4 ? 2 : 1))};
     const int64_t sf_shape[]{num_experts_per_rank, num_n_blocks, num_k / MX_SF_DIVISOR, layout::BLOCK_N};
     DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(weight_shape + is_shared, 4 - is_shared));
     DJ_HOST_ASSERT(weights_sf.sizes() == torch::IntArrayRef(sf_shape + is_shared, 4 - is_shared));
@@ -179,7 +183,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
-    const std::string& mma_type, bool shared_w8a8, float gate_beta, float up_beta, bool m2_projected
+    const std::string& mma_type, bool shared_w8a8, float gate_beta, float up_beta, bool m2_projected, bool w2_return_burst
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -229,9 +233,21 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
         DJ_HOST_ASSERT(cumulative_local_expert_recv_stats->device() == y.device());
     }
 
+    const bool w2 = workspace.config.routed_w2a8;
+    DJ_HOST_ASSERT(not w2_return_burst or w2);
+    if (w2) {
+        DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,
+                       "W2A8 requires explicit low_latency=True on every rank and M <= 4096");
+        DJ_HOST_ASSERT(y.scalar_type() == torch::kBFloat16 and not rms_weight.has_value());
+        const auto same_device = [&](const auto& pair) {
+            return std::get<0>(pair).device() == y.device() and std::get<1>(pair).device() == y.device();
+        };
+        DJ_HOST_ASSERT(same_device(l1_weights_tuple) and same_device(l2_weights_tuple) and
+                       same_device(*shared_l1_weights_tuple_opt) and same_device(*shared_l2_weights_tuple_opt));
+    }
     // Check transformed weights and scales
-    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, not workspace.config.routed_w8a8);
-    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, not workspace.config.routed_w8a8);
+    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, not (workspace.config.routed_w8a8 or w2), w2);
+    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, not (workspace.config.routed_w8a8 or w2), w2);
     layout::LinearWeights shared_l1{}, shared_l2{};
     if (num_shared_experts > 0) {
         shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
@@ -255,6 +271,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .w2_return_burst = w2_return_burst,
     });
     if (m2_projected) {
         const auto shared_offset = workspace.combine_input.offset +
@@ -491,7 +508,8 @@ static void register_apis(py::module_& m) {
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("mma_type") = "fp8xfp4", py::arg("shared_w8a8") = false,
-          py::arg("gate_beta") = 10.0f, py::arg("up_beta") = 10.0f, py::arg("m2_projected") = false);
+          py::arg("gate_beta") = 10.0f, py::arg("up_beta") = 10.0f, py::arg("m2_projected") = false,
+          py::arg("w2_return_burst") = false);
 }
 
 } // namespace deep_gemm::mega_moe

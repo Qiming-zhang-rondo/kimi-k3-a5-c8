@@ -59,6 +59,7 @@ struct Config {
     bool shared_w8a8 = false;  // Separate FP8 shared input alongside routed FP4
     bool routed_w8a8 = false;
     bool m2_projected = false;
+    bool routed_w2a8 = false;  // INT2 in GM, exact E4M3 tiles in L1B
     const bool combine_shared = num_shared_experts > 0 and not m2_projected;
     const uint32_t shared_hidden = m2_projected ? 3072 : hidden;
     constexpr bool shared_l1_fp4() const { return linear1_fp4 and not shared_w8a8; }

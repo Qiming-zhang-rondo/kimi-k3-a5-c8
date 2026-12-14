@@ -140,6 +140,7 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
     return logits
 
 from .mega import (
+    pack_int2, unpack_int2, transform_w2a8_weights,
     SymmBuffer,
     transform_weights_for_mega_moe,
     fp8_fp4_mega_moe,
@@ -162,7 +163,12 @@ from .locality_domain import (
     destroy_localizer,
 )
 
-# TileLang kernel implementations
-from .tilelang_ops import tf32_hc_prenorm_gemm
+# Keep the unrelated HC prenorm dependency out of offline MegaMoE builds.
+def __getattr__(name):
+    if name == "tf32_hc_prenorm_gemm":
+        from .tilelang_ops import tf32_hc_prenorm_gemm
+        return tf32_hc_prenorm_gemm
+    raise AttributeError(name)
+
 
 _C.init(__version__, get_library_root_path())
