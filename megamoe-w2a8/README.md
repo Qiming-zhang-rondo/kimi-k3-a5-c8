@@ -6,13 +6,16 @@
 
 [950DT EP8 实测与复算](../evidence/megamoe_3832a1e_ep8/README.md) 包含 145 组严格精度回归、双流与融合入口的 P50/P95、分段和分项实验。对仓库原 W4，M=1024 融合入口从 912.50 µs 降至 596.33 µs。单独给 W4 相同的调度、查表和投影优化后，72 组 P50 比值中位数为 1.000×。当前实现未达到 2× 整层目标。
 
+[空卡回传专项验证](../evidence/megamoe_3832a1e_ep8/receive.md) 新增 52 组精度回归，包含第 0 卡本地输入为零、其余七卡路由全部集中到第 0 卡的情况。只有一张卡为空且其余各卡 M=1 时，双流比原自动策略多用 1.77 µs。已知此分布时可仅在空卡手动选 `mask`。
+
 ## 默认 MXFP2 解码路径
 
 `m2_mega_moe(..., low_latency=True, w2_variant='auto')` 按本卡输入行数选择已编译的模板。每个 rank 使用同一个低延迟通信协议。空卡也必须调用。INT2、W4、W8、显式 Burst 以及 M>1024 沿用原路径。需要回归时指定 `w2_variant='base'`。
 
 | 本卡 M | 模板 | 主要变化 |
 | --- | --- | --- |
-| 0～64 | `mask` | AIV0 用位掩码和整数乘加直接生成 E4M3 字节，保留小批量行均衡 |
+| 0 | `wide` | 本卡无输入，仍计算其余卡分来的专家任务，使用按目的卡分组回传 |
+| 1～64 | `mask` | AIV0 用位掩码和整数乘加直接生成 E4M3 字节，保留小批量行均衡 |
 | 65～511 | `table` | 叠加稀疏拉取、FIX 槽轮换和按目的卡分组。利用连续来源索引，合读至多 4 行，按 Top-12 槽位逐行写回 |
 | 512～1024 | `wide` | 同上，每次合读至多 8 行，尾部只搬有效行 |
 
@@ -237,5 +240,5 @@ out = dg.m2_mega_moe(x, ids, gates, down, up, *routed, *shared, buf,
 - [离线打包](deepgemm/deep_gemm/mega/w2.py) 将 K32 NZ 顺序的四个连续 256 字节向量按列压成一个向量。每卡两层路由权重载荷为 108 MiB，另有 13.5 MiB scale。
 - [Ascend C SIMD](deepgemm/deep_gemm/include/deep_gemm/simd/w2_decode.hpp) 由 JIT 模板常量选择权重解包方式，INT2 与 MXFP2 使用独立缓存键。整数展开和原始寄存器查表都直接输出 E4M3 NZ，无需 FP4 中间缓冲或整层展开写回 GM。
 - [设备主核](deepgemm/deep_gemm/include/deep_gemm/mega_moe.hpp) 的 `aiv0_w2_decode_pipeline` 使用三槽 16 KiB 预取、两槽 64 KiB 展开区和三槽 L1B。每个 N256 块按 K256 处理六次。AIV0、AIC 和 AIV1 使用相同调度参数，W2 关闭 W8 专用的 AIV0 激活协助。AIV1 交错推进拉取、激活和就绪行回传。可选的 `w2_return_burst` 仅在拉取完成且后处理本轮未前进时再尝试一次回传，沿用原来的发布、回收和最终归并屏障。
-- [主机派发](deepgemm/csrc/jit_kernels/mega_moe.hpp) 固定 W2 的低延迟模板，M≤64 用行均衡，自动选择的 MXFP2 在 65～1024 行按目的卡回传，其余 M 沿用原调度。
+- [主机派发](deepgemm/csrc/jit_kernels/mega_moe.hpp) 固定 W2 的低延迟模板，1～64 行用行均衡，自动选择的 MXFP2 在本卡为空或有 65～1024 行时按目的卡回传，其余 M 沿用原调度。
 - [双流入口](deepgemm/deep_gemm/mega/inference.py) 在主流降维及量化期间让辅流准备路由 ID、权重和共享输入，两流在专家主核前汇合。共享专家计算继续在融合主核内执行。
