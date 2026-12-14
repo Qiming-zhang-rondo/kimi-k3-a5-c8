@@ -87,7 +87,7 @@ def local_rows(rank, size, pattern):
     # Even an empty source rank may own experts receiving remote tokens.
     if pattern == 'mixed':
         return min(size, (0, 1, 64, 65, 128, 512, 1024, size)[rank])
-    return 0 if rank == 0 and pattern == 'zero' else size
+    return 0 if rank == 0 and pattern in ('zero', 'zero_hot') else size
 
 
 def inputs(rank, size, seed, pattern):
@@ -96,7 +96,7 @@ def inputs(rank, size, seed, pattern):
     x = torch.randn(m, 3072, generator=gen, dtype=torch.bfloat16)
     ids = torch.rand(m, 512, generator=gen).topk(12).indices
     gates = torch.randn(m, 13, generator=gen).softmax(-1)
-    if pattern == 'hot':
+    if pattern in ('hot', 'zero_hot'):
         ids[:] = torch.arange(12)  # one hot destination, seven idle destinations
     if pattern == 'sparse':
         ids[::3] = -1
@@ -262,7 +262,13 @@ def run(args):
                     if args.compare_burst:
                         variants.append(('w2', 'burst'))
                     for name, variant in variants:
-                        def op(stats=None, kind=name, prep=mode, candidate=variant, phase=None):
+                        # Keep every nonempty source on auto and change only
+                        # the rank that returns remote expert results.
+                        plan = variant
+                        if variant in ('empty_mask', 'empty_table'):
+                            plan = variant.removeprefix('empty_') if not x.size(0) else 'auto'
+
+                        def op(stats=None, kind=name, prep=mode, candidate=plan, phase=None):
                             return dg.m2_mega_moe(
                                 x, ids, gates, down, up, *routed[kind], *shared, buffers[kind],
                                 low_latency=True, fused_input_prepare=prep == 'fused',
@@ -352,11 +358,11 @@ if __name__ == '__main__':
                         help='Routed weights: custom MXFP2 (+0.5, +2, -0.5, -2) or signed INT2')
     parser.add_argument('--sizes', nargs='+', type=int, default=[1, 64])
     parser.add_argument('--seeds', nargs='+', type=int, default=[127])
-    parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero', 'mixed'], default=['uniform'])
+    parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero', 'mixed', 'zero_hot'], default=['uniform'])
     parser.add_argument('--modes', nargs='+', choices=['serial', 'stream', 'fused'], default=['serial', 'stream', 'fused'])
     parser.add_argument('--variants', nargs='+', default=[],
                         choices=['lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales',
-                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'auto'],
+                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'auto', 'empty_mask', 'empty_table'],
                         help='Also measure these W2 variants alongside the unmodified controls')
     parser.add_argument('--compare-w4', action='store_true',
                         help='Also run packed E2M1 W4A8 on the same inputs, routed values and K32 scales')
@@ -378,6 +384,11 @@ if __name__ == '__main__':
         parser.error('Specify each variant once')
     if 'mixed' in args.patterns and args.task != 'precision':
         parser.error('mixed is a precision test with unequal row counts')
+    if 'zero_hot' in args.patterns and args.task != 'precision':
+        parser.error('zero_hot is a receive-only rank precision stress test')
+    if any(v.startswith('empty_') for v in args.variants) and (
+            args.weight_format != 'mxfp2' or set(args.patterns) - {'zero', 'mixed', 'zero_hot'}):
+        parser.error('Use empty_* controls with MXFP2 and only zero, mixed or zero_hot')
     if args.task == 'phases' and 'zero' in args.patterns:
         parser.error('zero is only supported for precision and perf')
     if not math.isfinite(args.max_error) or args.max_error < 0:
