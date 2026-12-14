@@ -36,6 +36,12 @@
 #if GLM_B_OVERLAP_HOT && (!QSFA_RECENT_EARLY_HOT || GLM_FP8_RECENT)
 #error "GLM BF16 overlap requires early, independent hot NZ writes"
 #endif
+#ifndef GLM_B_COALESCE_ROPE
+#define GLM_B_COALESCE_ROPE 0
+#endif
+#if GLM_B_COALESCE_ROPE && GLM_FP8_RECENT
+#error "GLM BF16 coalesced RoPE requires a BF16 ring"
+#endif
 #ifndef QSFA_RECENT_KV_SPLIT
 #define QSFA_RECENT_KV_SPLIT 0
 #endif
@@ -924,6 +930,40 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::ReadRecentHotRows(LocalTensor<Q_T> kv
     pad.leftPadding = 0;
     pad.rightPadding = 0;
     pad.paddingValue = 0;
+#if GLM_B_COALESCE_ROPE
+    static_assert(QSFA_RECENT_LOAD_ROWS == 32 && sizeof(Q_T) == 2, "BF16 32-row tile");
+    if (rows == 32 && recentHotMask == 0xffffffffu) {
+        // Only use column DMA when the already validated physical slots
+        // follow the original TopK order without wrapping or duplication.
+        const int64_t first = recentTileSlots[0];
+        bool contiguous = true;
+        for (int64_t row = 0; row < 32; ++row) {
+            const int64_t slot = recentTileSlots[row];
+            contiguous = contiguous && slot == first + row;
+            DataCopyPad(kvNz[row * 16], recentLatentGm[slot * 512], p, pad);
+        }
+        if (contiguous) {
+            // Four 16-BF16 NZ columns, with 33 rows allocated per column.
+            // GM skips the remaining 48 BF16 values of each RoPE row.
+            DataCopyExtParams column{};
+            column.blockCount = 32;
+            column.blockLen = 32;
+            column.srcStride = (64 - 16) * sizeof(Q_T);
+            column.dstStride = 0;
+            for (int64_t col = 0; col < 4; ++col) {
+                DataCopyPad(kvNz[(512 + col * 16) * QSFA_RECENT_LOAD_NZ_ROWS],
+                    recentRopeGm[first * 64 + col * 16], column, pad);
+            }
+        } else {
+            p.blockCount = 4;
+            for (int64_t row = 0; row < 32; ++row) {
+                DataCopyPad(kvNz[512 * QSFA_RECENT_LOAD_NZ_ROWS + row * 16],
+                    recentRopeGm[recentTileSlots[row] * 64], p, pad);
+            }
+        }
+        return;
+    }
+#endif
     for (int64_t row = 0; row < rows; ++row) {
         if (!(recentHotMask & (uint32_t(1) << row))) {
             continue;
