@@ -19,7 +19,8 @@ MODES = ("split_c4", "mixed")
 INDEX_CAPACITIES = ("full", "bounded")
 MERGES = ("torch", "triton", "triton_log512", "triton_direct512")
 PARTITIONS = ("argsort_int", "argsort_float", "argsort_desc", "triton_scan", "triton_scan_packed")
-WRITERS = ("native", "fused_store", "hot_store_partition")
+PREPARE_WRITERS = ("hot_store_partition", "dual_store_partition")
+WRITERS = ("native", "fused_store", *PREPARE_WRITERS)
 READERS = ("native", "hot_merge")
 
 
@@ -183,9 +184,14 @@ class NativeTwoPassBackend:
             raise ValueError("window must be an integer >= 0")
         if reader == "hot_merge" and window > 0 and (mode != "mixed" or merge != "triton"):
             raise ValueError("hot_merge requires mixed mode and merge=triton; merge is inside the hot reader")
-        if writer == "hot_store_partition" and window > 0 and (
-                mode != "mixed" or reader != "native" or merge != "triton" or partition != "triton_scan"):
-            raise ValueError("hot_store_partition requires mixed/native reader/triton merge/triton_scan")
+        if writer in PREPARE_WRITERS and window > 0:
+            if (mode != "mixed" or reader != "native" or merge != "triton"
+                    or partition not in ("triton_scan", "triton_scan_packed")):
+                raise ValueError("Fused preparation requires mixed mode, native reader, Triton merge and scan")
+            if writer == "dual_store_partition" and partition != "triton_scan_packed":
+                raise ValueError("Dual store requires triton_scan_packed")
+            if partition == "triton_scan_packed" and int(self.base.dim) != 512:
+                raise ValueError("Packed store kernels require GLM D=512")
         if isinstance(hot_block_keys, bool) or hot_block_keys not in (16, 32, 64) or isinstance(hot_block_heads, bool) or hot_block_heads not in (16, 32):
             raise ValueError("Experimental hot tiles require keys=16/32/64 and heads=16/32")
         if hot_decode not in ("software", "native_cast"):
@@ -206,6 +212,7 @@ class NativeTwoPassRunner:
         self.index_capacity, self.merge_kind = index_capacity, merge
         self.partition_algo = partition
         self.writer_kind, self._store_runner = writer, None
+        self._dual_prepare = writer == "dual_store_partition" and window > 0
         self._hot_prepare = None
         self.reader_kind, self._hot_merge = reader, None
         self.metadata = dict(variant.metadata)
@@ -294,10 +301,11 @@ class NativeTwoPassRunner:
                 hot_cache=self.hot_cache if mode == "mixed" else None,
                 hot_slots=self.hot_slots if mode == "mixed" else None)
             self.metadata["writer_implementation"] = dict(self._store_runner.metadata)
-        if writer == "hot_store_partition":
+        if writer in PREPARE_WRITERS:
             from kv_native_hot_prepare import PreparedHotStorePartition
+            cold = dict(cold_cache=self.cold_cache, variant=self.variant) if self._dual_prepare else {}
             self._hot_prepare = PreparedHotStorePartition(base, self.hot_cache, self.hot_slots,
-                                                         self._partition_runner)
+                                                         self._partition_runner, **cold)
             self.metadata["writer_implementation"] = dict(self._hot_prepare.metadata)
         self.metadata.update(
             reader="native_c4_c8_twopass" if mode == "mixed" else "native_c4_split_control",
@@ -335,14 +343,20 @@ class NativeTwoPassRunner:
                                  prepared_read_scope="one native C4 stats-on read + custom C8 hot attention/merge",
                                  dynamic_read_scope="device partition + native C4 read + custom C8 hot attention/merge")
         if self._hot_prepare is not None:
+            stage = "dual_prepare" if self._dual_prepare else "hot_prepare"
+            write_scope = ("native C4 and C8 quantizers + fused dual pack/store and current TopK partition"
+                           if self._dual_prepare else
+                           "unchanged native C4 quantize/pack/scatter + native C8 quantizer + fused C8 pack/store and current TopK partition")
+            stages = stage if self._dual_prepare else "cold_write + hot_prepare"
             self.metadata.update(
-                hot_prepare_implementation=dict(self._hot_prepare.metadata),
+                prepare_stage=stage,
                 separate_partition_calls_per_write_dynamic_run=0,
-                hot_prepare_calls_per_write_dynamic_run=1,
                 partition_calls_per_dynamic_read_without_write=1,
-                write_scope="unchanged native C4 quantize/pack/scatter + native C8 quantizer + fused C8 pack/store and current TopK partition",
-                write_dynamic_scope="cold write + hot_prepare + two native subset reads + unchanged Triton merge",
-                prepared_write_scope="hot_prepare also computes partition; prepared indices remain the read source")
+                write_scope=write_scope,
+                write_dynamic_scope=f"{stages} + two native subset reads + unchanged Triton merge",
+                prepared_write_scope=f"{stage} also computes partition; prepared indices remain the read source")
+            self.metadata[stage + "_implementation"] = dict(self._hot_prepare.metadata)
+            self.metadata[stage + "_calls_per_write_dynamic_run"] = 1
 
     def decoded_kv(self):
         return self.variant.decoded_kv()
@@ -403,6 +417,9 @@ class NativeTwoPassRunner:
             saved_parts = {name: value.clone() for name, value in outputs.items()}
             hot_bytes = self.hot_cache.view(self.base.torch.uint8)
             saved_hot = hot_bytes.clone()
+            if self._dual_prepare:
+                cold_bytes = self.cold_cache.view(self.base.torch.uint8)
+                saved_cold = cold_bytes.clone()
             try:
                 for name, value in outputs.items():
                     if name == "invalid_rows":
@@ -414,13 +431,15 @@ class NativeTwoPassRunner:
                 actual = {name: value.clone() for name, value in self._hot_prepare.call().items()}
             finally:
                 hot_bytes.copy_(saved_hot)
+                if self._dual_prepare:
+                    cold_bytes.copy_(saved_cold)
                 for name, value in outputs.items():
                     value.copy_(saved_parts[name])
         result = {"scope": "untimed exact integer/bool device partition versus CPU oracle",
                   "passed": True, "fields": {}, "invalid_rows": [],
                   "invalid_rows_checked": "invalid_rows" in actual}
         if self._hot_prepare is not None:
-            result["producer"] = "fused_hot_store_partition_after_output_poison"
+            result["producer"] = f"fused_{self.writer_kind}_after_output_poison"
         def json_scalar(value):
             value = value.item()
             return str(value) if isinstance(value, float) and not np.isfinite(value) else value
@@ -500,7 +519,8 @@ class NativeTwoPassRunner:
     def _write(self):
         if self._store_runner is not None:
             return self._store_runner.call()
-        self._cold_write()
+        if not self._dual_prepare:
+            self._cold_write()
         if self._hot_prepare is not None:
             self._hot_prepare.call()
         elif self.mode == "mixed":
@@ -650,13 +670,13 @@ class NativeTwoPassRunner:
             result["merge"] = lambda: self._merge(left, right, parts)
         if self._store_runner is not None:
             result["quantize_and_fused_store"] = self._write
-        else:
+        elif not self._dual_prepare:
             result["cold_write"] = self._cold_write
         if self._hot_prepare is not None:
-            def hot_prepare():
+            def prepare():
                 self._hot_prepare.call()
                 return self.hot_cache.view(self.base.torch.uint8)
-            result["hot_prepare"] = hot_prepare
+            result["dual_prepare" if self._dual_prepare else "hot_prepare"] = prepare
         elif self.mode == "mixed" and self._store_runner is None:
             result["hot_write"] = self._hot_write
         return result
