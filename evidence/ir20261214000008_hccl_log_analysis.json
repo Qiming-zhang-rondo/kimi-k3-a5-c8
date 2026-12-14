@@ -1,0 +1,49 @@
+{
+  "query": "IR20261214000008 original log analysis",
+  "analyst": "intranet agent on 2004 (10.83.63.148)",
+  "date": "2026-12-14T17:12-17:19 window",
+  "earliest_error": {
+    "timestamp": "2026-12-14-17:12:42.086",
+    "pid": 8327,
+    "rank": 0,
+    "engine": "GE (Graph Engine)",
+    "source": "op_impl_space_registry_v2_impl.cc:116",
+    "message": "Failed to load custom_cot library via dlopen",
+    "library": "/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_cot/op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64/libcust_opmaster_rt2.0.so",
+    "error_detail": "undefined symbol: _ZNSt18condition_variable4waitERSt11unique_lockISt5mu... (std::condition_variable::wait with std::unique_lock<std::mutex>)",
+    "library_exists": true,
+    "library_size": "3411328 bytes (3.4MB)",
+    "note": "C++ standard library symbol resolution failure - library compiled with incompatible C++ runtime"
+  },
+  "secondary_error_chain": {
+    "timestamp": "2026-12-14-17:13:38.088 (56s after first error)",
+    "pid": 8327,
+    "rank": 0,
+    "sequence": [
+      {"location": "socket_manager.cc:202", "message": "Local PortData[rankId=0, type=PortDeploymentType::DEV_NET, id=0] listen the port 16666 failed, maybe other process be listen it"},
+      {"location": "exception_handler.cc:39", "message": "ServerInit: Invalid params exception - port 16666 listen failed"},
+      {"location": "my_rank.cc:613", "message": "BatchServerInitForChannels ServerInitFailed, channelIndex[0], remoteRank[1], protocol[6], reuseIdx[0]"},
+      {"location": "my_rank.cc:681", "message": "BatchCreateSockets hcclRet -> 4"},
+      {"location": "my_rank.cc:1358", "message": "CreateChannels hcclRet -> 4"},
+      {"location": "coll_comm_res_c_adpt.cc:845", "message": "CreateChannels failed. group[group_name_0], engine[AIV] ret[4]"}
+    ]
+  },
+  "successful_channel_acquisition_before_failure": false,
+  "acquire_records_in_log": "none found - the very first channel creation attempt failed",
+  "port_16666_status": "listen failed on first attempt; possibly concurrent rank binding or pre-existing process",
+  "rank_correlation": {
+    "rank_0_pid_8327": "7 errors: GE dlopen failure first, then HCCL port bind failure, then channel creation chain",
+    "rank_1_pid_8328": "7 errors: same pattern",
+    "rank_2_pid_8329": "7 errors: same pattern",
+    "all_ranks": "consistent pattern: GE custom_cot dlopen failure precedes HCCL failure by ~56 seconds"
+  },
+  "plog_files_analyzed": [
+    "plog-8327_20261214171242206.log (rank 0)",
+    "plog-8328_20261214171242009.log (rank 1)",
+    "plog-8329_20261214171242018.log (rank 2)",
+    "plog-8332_20261214171242025.log (largest, rank 5)",
+    "plog-8881_20261214171951935.log (second run, rank 6)"
+  ],
+  "root_cause_analysis": "The custom operator library libcust_opmaster_rt2.0.so fails dlopen due to undefined C++ std::condition_variable symbol. This GE failure occurs 56 seconds BEFORE the HCCL AIV channel creation failure. The HCCL port 16666 bind failure may be a secondary symptom: if all 8 ranks attempt to initialize simultaneously and the GE custom operator loading failure causes abnormal process state, the socket initialization may race or collide. The undefined symbol suggests the .so was built against a different GCC/libstdc++ version than the container runtime provides.",
+  "recommendation": "Fix the libcust_opmaster_rt2.0.so undefined symbol (rebuild against container's libstdc++ or install matching GCC runtime). This may resolve the cascade. The port 16666 issue should also be investigated (check if multiple ranks try to bind the same port by default)."
+}
