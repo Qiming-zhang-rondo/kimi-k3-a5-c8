@@ -19,7 +19,7 @@ esac
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
 for file in bin/bisheng bin/ld.lld aarch64-linux/asc/include/adv_api; do
     if [[ ! -e "$ASCEND_HOME_PATH/$file" ]]; then
-        echo "Missing $ASCEND_HOME_PATH/$file. Source the CANN 9.3 toolkit environment first." >&2
+        echo "Missing $ASCEND_HOME_PATH/$file. Source the CANN toolkit environment first." >&2
         exit 1
     fi
 done
@@ -44,6 +44,8 @@ from pathlib import Path
 from importlib.metadata import version
 import torch
 h = hashlib.sha256()
+sdk = Path(os.environ['ASCEND_HOME_PATH']).resolve()
+h.update(str((sdk, (sdk / 'include/aclnnop/aclnn_gemm_syrk.h').is_file())).encode())
 for path in sorted(Path('deepgemm').rglob('*')):
     if path.suffix in ('.hpp', '.h', '.cpp', '.py') and 'build' not in path.parts and 'stubs' not in path.parts:
         h.update(str(path).encode())

@@ -2,13 +2,13 @@
 
 本版优先使用项目自定义 MXFP2。两个路由专家矩阵在 HBM 保持 2 bit，AIV0 在片上直接展开为 E4M3，Cube 做 MXFP8 × MXFP8，AIV1 负责 Dispatch、激活量化和回传。共享专家用 W8A8，两个投影用 BF16。此目录是独立算子和测试工程，未修改仓库现有 K3 服务或 KV Cache 路径。
 
-已通过 16 项 CPU 检查、主机扩展构建，以及 CANN 9.3、dav-3510 的 12 组离线编译、链接和 AIC/AIV 元数据检查。尚未执行 NPU 跨卡精度、图重放或时延验证。实际 checkpoint 的编码和 scale 仍需核对。
+已通过 16 项 CPU 检查与 dav-3510 的 12 组离线编译、链接和 AIC/AIV 元数据检查。主机扩展已在 CANN 9.2.1 和 9.3 两套环境完成构建、动态加载与 Python 绑定检查。尚未执行 NPU 跨卡精度、图重放或时延验证。实际 checkpoint 的编码和 scale 仍需核对。
 
 ## 离线验证和构建
 
 将整个 `megamoe-w2a8` 目录带入内网即可。构建所需的 DeepGEMM、DeepJIT 和 magic_enum 源码已固定在 [deepgemm](deepgemm/UPSTREAM.md)。运行器不访问网络，不安装或替换环境中的 deep_gemm。
 
-构建主机扩展需要 Linux aarch64、CANN 9.3 工具链及配套 HCCL、Python 3.10+、torch、torch_npu、setuptools 和支持 C++20 `<format>` 的宿主编译器。先加载机器上的 CANN 环境。未设置 `CC` 和 `CXX` 且系统编译器缺少 `<format>` 时，脚本会在 aarch64 上优先选用 CANN 自带的 HCC 和对应的 libstdc++，仅在本次脚本进程内生效。为便于上游 JIT 调用编译器，解压目录避免空格。
+构建主机扩展需要 Linux aarch64、CANN 工具链及配套 HCCL、Python 3.10+、torch、torch_npu、setuptools 和支持 C++20 `<format>` 的宿主编译器。先加载机器上的 CANN 环境。未设置 `CC` 和 `CXX` 且系统编译器缺少 `<format>` 时，脚本会在 aarch64 上优先选用 CANN 自带的 HCC 和对应的 libstdc++，仅在本次脚本进程内生效。为便于上游 JIT 调用编译器，解压目录避免空格。
 
 ```bash
 cd megamoe-w2a8
@@ -20,6 +20,19 @@ bash run.sh build
 - `cpu` 只需 CPU PyTorch 和 C++20。测试实际 SIMD 解包和 AIV0 代码，用同步内存操作模拟搬运和事件，比较 32 个核的供数与计算顺序。该测试无法验证片上并发、设备编译或跨卡可见性。
 - `compile` 仅需 Python 标准库和 CANN 工具链。提取主机 JIT 的源码模板，按 M=64、65、129，MXFP2、INT2 和两种回传策略离线生成 12 个特化。检查 Bisheng 编译、链接及混合核元数据，详情见 `.run/offline/*/summary.json`。不加载内核，不初始化设备。
 - `build` 构建本目录的 Python 主机扩展。结果位于 `deepgemm/build`、`deepgemm/deep_gemm/_C*.so` 和 `.run/`。运行时仍会在首次调用时 JIT。
+
+### CANN 9.2.1 主机扩展兼容
+
+如果之前构建时找不到 `aclnnop/aclnn_gemm_syrk.h`，更新代码后在 `megamoe-w2a8` 目录执行 `bash run.sh build` 即可单独复查主机扩展。该步骤不启动服务或 EP8 任务。成功时最后一行以 `Host extension built.` 开头。
+
+构建使用当前 `ASCEND_HOME_PATH` 指向的工具包检测头文件，日志会显示所选路径。
+
+| 构建日志 | `batched_syrk` 的实现 |
+| --- | --- |
+| `batched_syrk backend: ATen bmm` | 缺少 SYRK 头文件时采用批量矩阵乘法计算完整的 A × Aᵀ，保留 Python 入口 |
+| `batched_syrk backend: aclnnGemmSyrk` | 使用工具包提供的原生 SYRK，按声明选择参数 |
+
+两种构建都使用同一套 MXFP2 Decode 内核。MegaMoE 不调用 `batched_syrk`。
 
 ## 可选 EP8 验证
 

@@ -10,7 +10,11 @@
 #include <aclnnop/aclnn_matmul.h>
 #include <aclnnop/aclnn_batch_matmul.h>
 #include <aclnnop/aclnn_addmm.h>
+#ifdef DG_HAS_ACLNN_GEMM_SYRK
 #include <aclnnop/aclnn_gemm_syrk.h>
+#else
+#include <ATen/ops/bmm.h>
+#endif
 
 #include <deep_jit/backend/ascend/driver.hpp>
 #include <deep_jit/utils/exception.hpp>
@@ -298,12 +302,17 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
     DJ_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
     DJ_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
     const auto a_3d = a.dim() == 2 ? a.unsqueeze(0) : a;
-    const auto d_3d = d.dim() == 2 ? d.unsqueeze(0) : d;
+    auto d_3d = d.dim() == 2 ? d.unsqueeze(0) : d;
     const auto [num_batches, m, k] = get_shape_by_spec<"bmk">("bmk"_sp = a_3d, "bmm"_sp = d_3d);
     DJ_HOST_ASSERT(a_3d.stride(-1) == 1, "batched_syrk requires a contiguous K dimension");
     if (num_batches == 0 or gemm_early_return(m, m, k, d_3d, std::nullopt))
         return;
 
+#ifndef DG_HAS_ACLNN_GEMM_SYRK
+    // CANN 9.2.1 lacks SYRK. Keep the Python binding and compute the full
+    // symmetric output via the tensor's backend, with no SYRK symbol imports.
+    at::bmm_out(d_3d, a_3d, a_3d.transpose(1, 2));
+#else
     auto make_nd_tensor = [](const torch::Tensor& tensor) {
         const int64_t storage_size = tensor.storage().nbytes() / tensor.element_size();
         return AclTensor(aclCreateTensor(
@@ -337,6 +346,7 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
     // to avoid incorrect results from expressions such as 0 * NaN.
     d.zero_();
     DJ_ACL_CHECK(aclnnGemmSyrk(ws_ptr, ws_size, executor, get_current_npu_stream()));
+#endif
 }
 
 static void batched_symm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {

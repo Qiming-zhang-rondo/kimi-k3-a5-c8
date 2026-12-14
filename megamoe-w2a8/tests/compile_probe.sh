@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline CANN 9.3 compiler/linker check only. No ACL, NPU, PyTorch or model loads.
+# Offline CANN compiler/linker check only. No ACL, NPU, PyTorch or model loads.
 # Usage: bash compile_probe.sh /absolute/path/to/deepgemm output-directory
 # Overrides: W2_PROBE_ARCH=dav-3510 W2_PROBE_CAPACITY=4096
 # W2_PROBE_EMIT_ONLY=1 writes sources without compiling. It never reports PASS.
@@ -69,7 +69,7 @@ if not emit:
              "/usr/local/Ascend/ascend-toolkit/latest", "/usr/local/Ascend/cann"]
     home = next((Path(r).resolve() for r in roots if r and (Path(r) / "bin/bisheng").is_file()), None)
     if not home:
-        sys.exit("Missing CANN bin/bisheng. Source the CANN 9.3 environment first.")
+        sys.exit("Missing CANN bin/bisheng. Source the CANN environment first.")
     cc, ld = home / "bin/bisheng", home / "bin/ld.lld"
     adv = home / "aarch64-linux/asc/include/adv_api"
     if not adv.is_dir() and (home / "x86_64-linux/asc/include/adv_api").is_dir():

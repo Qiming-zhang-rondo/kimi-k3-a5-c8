@@ -86,8 +86,12 @@ def get_ext_modules():
     if DG_SKIP_BUILD:
         return []
 
+    # Check the selected toolkit, since torch_npu may bundle newer headers.
+    has_syrk = (Path(ASCEND_HOME) / 'include/aclnnop/aclnn_gemm_syrk.h').is_file()
+    print("batched_syrk backend:", "aclnnGemmSyrk" if has_syrk else "ATen bmm")
     return [CppExtension(name='deep_gemm._C',
                          sources=sources,
+                         define_macros=[('DG_HAS_ACLNN_GEMM_SYRK', '1')] if has_syrk else [],
                          include_dirs=build_include_dirs,
                          libraries=build_libraries,
                          library_dirs=build_library_dirs,

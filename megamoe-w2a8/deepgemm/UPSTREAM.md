@@ -11,4 +11,6 @@ The editor-only clangd shim is omitted. The build uses setup.py with the target 
 
 ## Local build adaptations
 
-The W2 changes add a project-specific symmetric MXFP2 codebook and keep signed INT2. The build guards the optional DeepJIT libdwfl header, selects the available SDK signature of aclnnGemmSyrkGetWorkspaceSize and excludes the host-only utility header from Bisheng. Without libdwfl headers, error traces retain symbol names via dladdr and omit file and line lookup.
+The W2 changes add a project-specific symmetric MXFP2 codebook and keep signed INT2. The build guards the optional DeepJIT libdwfl header, checks the selected toolkit for aclnn_gemm_syrk.h and excludes the host-only utility header from Bisheng. Without libdwfl headers, error traces retain symbol names via dladdr and omit file and line lookup.
+
+For batched_syrk, SDKs with the SYRK header use the declared aclnnGemmSyrkGetWorkspaceSize signature. SDKs without the header use ATen bmm_out for A @ A.transpose(-1, -2). The Python binding stays available in both builds. The MegaMoE device code does not call this helper.
