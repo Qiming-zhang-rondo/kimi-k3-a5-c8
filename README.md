@@ -1,11 +1,6 @@
-# GLM Recent-128 · vLLM-Ascend 接入和性能验证
+# GLM Recent-128 · MXLLM 隔离接入及服务实测
 
-**执行 [VA_TODAY.md](VA_TODAY.md)**，先看 [AGENTS.md](AGENTS.md)。本分支 `glm/recent128-va-1214` 基于 VA serving 源码 8e1534a。两版均用 MXFP4 历史和 BF16 热环，仅改变小 T 的 NoPack 读取。默认关闭，需隔离编译验证。A5 和真实服务结果待内网回传。
-
-```bash
-npu-smi info
-python framework_integration/va_today.py inspect
-```
+内网 Agent 从 [AGENTS.md](AGENTS.md) 与 [VA_TODAY.md 续跑步骤](VA_TODAY.md#resume) 开始。上一轮 64c26d7 已校验双库。请用新脚本处理旧包冲突，完成实际 MXLLM 接入，确认每个 D rank 的小 T 新内核命中和 A/B 精度，再测 TTFT、TPOT。只在已授权的隔离测试资源执行。
 
 ---
 

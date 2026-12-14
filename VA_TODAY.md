@@ -1,27 +1,51 @@
-# GLM Recent-128 在 VA 上的首次实测
-
-**目标是接入 MXLLM。** 已经有 Reader Graph 结果时先复核产物，接着走 [MXLLM 启动入口](#mxllm)。直接用 MXLLM 的 shell 启动器时无需另造 engine JSON。
+# GLM Recent-128 在 MXLLM 上的服务验证
 
 <a id="resume"></a>
-## 从 b0ee3a6 续跑
+## 从 64c26d7 继续接入
 
-[上轮摘要](evidence/cc61e88_va_results.json) 记录了基线、候选 Reader Graph 通过和 MXLLM 未安装。摘要只列出一个库路径，实际构建根目录应含两份库。先在内网核对，不要覆盖旧结果。
+[内网回传](evidence/a0f03d5_va_results.json) 已有 VA_READER_FILES_OK。[此前的 Reader Graph](evidence/cc61e88_va_results.json) 两版都通过。复用同一构建根目录和已验证配置，保持历史 MXFP4、最近 128 个位置命中时取 BF16、原 TopK。不要搬单算子 Bfull 或 FP8 热环上服务。
+
+### 1. 在实际服务容器内核对版本
+
+确认是获准的独立测试环境。只读取原源码，禁止删除旧包、重启原实例或改动其他人的文件。先执行 `npu-smi info`。无分配的空闲卡时，先移植源码并完成离线启动检查。用真实 worker 的 Python 及其导入路径，从算子仓库根目录运行。
 
 ```bash
-npu-smi info
-F=framework_integration
+set -euo pipefail
+TASK=$(git rev-parse --short=7 HEAD)
+REPO=$PWD
+F=$REPO/framework_integration
 V=$F/va_today.py
 RUN=$(mktemp -d)
-# MX_TEST 是自己的 MXLLM 源码副本，VA_ROOT 包含 vllm_ascend，H 为实际每 rank 的 head 数
-python "$V" inspect --mxllm-root "$MX_TEST" --va-root "$VA_ROOT"
-# OUT 取上轮含 reader-gate.json 的构建根目录，不能传单个 so
-python "$V" verify --out "$OUT" --heads "$H"
+PYTHON=$(command -v python)
+# MX_SRC 指向含 ascend_vllm 的原始 MXLLM 根目录。OUT 含上次 reader-gate.json 和双库。
+# H 是实际每个 rank 的 head 数。沿用本次已核实的值。
+: "${MX_SRC:?}" "${OUT:?}" "${H:?}"
+VA_ROOT=$("$PYTHON" -c 'import importlib.util as u, pathlib; s=u.find_spec("vllm_ascend"); assert s and s.submodule_search_locations, "use actual worker Python"; print(pathlib.Path(next(iter(s.submodule_search_locations))).resolve().parent)')
+"$PYTHON" "$V" inspect --mxllm-root "$MX_SRC" --va-root "$VA_ROOT" | tee "$RUN/source.json"
+"$PYTHON" "$V" verify --out "$OUT" --heads "$H"
 ```
 
-1. 查看 `source_review`。三文件哈希组合未命中内置版本时就会出现 `manual_port_required`，不代表三处代码都不兼容。第 218 行仅为上次报告中的函数位置。按实际函数体确认 BF16 的 `k_nope` 和旋转后的 `k_rope` 均已生成，尚未进入 C4 量化。确认 worker 在加载 MXFP4 补丁后挂钩，platform 在初始化配置前安装桥接。
-2. `PORT_REQUIRED` 给出插入条件失败的原因。在个人副本针对实际接口适配后复查。`SYNTAX_ONLY_REVIEW_REQUIRED` 表示现有改写能在内存中通过语法检查。审查真实三文件及调用顺序后，如仅版本哈希有差异，可用安装器已有的 `--expected-source-sha256`、`--expected-worker-sha256`、`--expected-platform-sha256` 分别固定已审查的版本，先 `--check` 后在隔离副本 `--apply` 并保留备份。不能盲目接受哈希，不能动现有服务。
-3. `verify` 离线核对双库 SHA、实际头数和两份原始报告。出现 `VA_READER_FILES_OK` 后保留原 OUT，完成第 1 节接入，跳过第 2 节，直接执行第 3、4 节。若文件不完整，先在本次测试目录找原件，仍缺再用新目录验证，不能重写或伪造结果。空闲卡按第 2 节配置已核实的系统预留，不修改检查代码。
-4. 优先交付一组真实单并发解码的双版本命中、fault、输出和 TTFT/TPOT。多卡暂不可用时仍可先完成源码适配。若受阻，回传三个文件的状态、具体失败点和下一步所需资源，私有源码及路径留在内网。
+若仍缺 `sfa_v1.py` 或 `context_parallel/sfa_cp.py`，在 worker 实际安装位置找出 AscendSFAImpl 和 DSACP 等价入口。检查当前请求是否需要 CP。若类名或模块迁移，在实验分支同步适配 native_hooks、serving 路由和 collect_decode_state，确保诊断对应实际挂载的类。不要仅改状态或去掉类检查。
+
+### 2. 在新的导入目录安装，解决旧包冲突
+
+```bash
+"$PYTHON" "$F/stage_mxllm.py" --source "$MX_SRC" --dest "$RUN/stage" | tee "$RUN/stage.json"
+MX_TEST=$RUN/stage/mx
+"$PYTHON" "$V" inspect --mxllm-root "$MX_TEST" --va-root "$VA_ROOT" > "$RUN/isolated.json"
+```
+
+脚本仅复制 `ascend_vllm` 到新建目录，不复制同级旧包。它只在三个文件能还原到已审核摘要时移除副本中的旧钩子，再正常检查、安装、复验。源文件和源包保持不动。成功时为 `MXLLM_ISOLATED_READY`，后续跳过重复安装和构建，直接到 [MXLLM 接入](#mxllm)。不要将 `managed_check_required` 解读为需要再装一次。
+
+**如果出现 tap lines 或未匹配 profile，继续做源码移植。** 优先取同版本干净源码至个人实验目录。对照上一步的行号，先确认是否已有手动采集，再核对 k_nope 已归一化、k_rope 已旋转、首次 npu_dynamic_mx_quant 尚未执行，确保唯一一次 capture_native_kv(impl, k_nope, k_rope)。旧钩子若非标准形式，只在私有副本中移除已核实的旧接入代码。保留当前分支原有业务逻辑。若 prefix_shape 真实位置不同，以实际计算顺序为准，在内网实验仓为该版本加入精确匹配的安装变换、逆向复核和对应测试，同时核对 va_today 与 worker 采集探针。禁止绕过顺序、生命周期或摘要检查。
+
+核对 worker 先导入 MXFP4 补丁再安装 hooks，platform 在初始化前接入 bridge。审核干净三文件差异后，使用新目标目录重试；只有经独立复核的版本才传 `--reviewed-sha256 "$PATCH_SHA" "$WORKER_SHA" "$PLATFORM_SHA"`。不要自动信任现有未托管目录的哈希。若需要原仓库的其他资源或扩展，复用同版本完整隔离源码及其依赖，在其中执行原安装器检查和安装，不要在原环境更新包。
+
+### 3. 本轮验收与回传
+
+优先打通一组真实单请求。P 固定 baseline，D 先 baseline 后 candidate，分别从同一 MXLLM 最终命令传参，预检后在隔离资源实际启动。仅有单组卡可分时测。仅能混部时显式记录，不报 PD 成功。逐个 D rank 记录 mxllm_hooks.verified、实际回放小 T 内核命中、fallback、fault 全零、输出 token 一致性。PD 另核对 BF16 热尾传输及生命周期。最后按第 4 节测 TTFT、TPOT 和吞吐，未命中、缺少对照或精度不通过不下性能结论。
+
+同分支回传获准的脱敏 `evidence/<任务短SHA>_va_results.json`。区分接单、隔离移植、参数检查、真实启动、真实命中和性能验证。失败写明首个阻塞、已尝试的修复及下一步，不上传任何私有源码、主机信息、路径、配置、日志或输入输出内容。原始资料保留在内网。
 
 ## 适用条件
 
