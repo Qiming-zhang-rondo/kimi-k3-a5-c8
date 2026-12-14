@@ -254,7 +254,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
 
     const bool w2 = workspace.config.w2_lut != 0;
     DJ_HOST_ASSERT(not w2_return_burst or w2);
-    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 4 and !w2_return_burst));
+    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 10 and !w2_return_burst));
     if (w2) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,
                        "W2A8 requires explicit low_latency=True on every rank and M <= 4096");

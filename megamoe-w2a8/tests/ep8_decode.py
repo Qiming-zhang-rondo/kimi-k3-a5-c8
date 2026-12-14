@@ -296,7 +296,7 @@ if __name__ == '__main__':
     parser.add_argument('--seeds', nargs='+', type=int, default=[127])
     parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero'], default=['uniform'])
     parser.add_argument('--modes', nargs='+', choices=['serial', 'stream', 'fused'], default=['serial', 'stream', 'fused'])
-    parser.add_argument('--variants', nargs='+', choices=['lut', 'pair', 'ahead', 'stripe'], default=[],
+    parser.add_argument('--variants', nargs='+', choices=['lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer'], default=[],
                         help='Also measure these AIV0 producers alongside the unmodified W2 and W8 controls')
     parser.add_argument('--compare-burst', action='store_true', help='Add the second ready-return attempt for W2')
     parser.add_argument('--transport', choices=['hccl', 'ipc'], default='hccl',

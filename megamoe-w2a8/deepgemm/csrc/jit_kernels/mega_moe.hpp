@@ -3,6 +3,7 @@
 #include <torch/types.h>
 
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/layout/w2_policy.hpp>
 
 #include "../jit/jit.hpp"
 
@@ -59,9 +60,11 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     // Row ownership and the dispatch-ready count are local to each rank.
     const bool balance_decode_rows = config.m2_projected and is_low_latency and args.num_tokens <= 64;
     // Keep rows for a destination contiguous on the rank that computes the expert.
-    const bool peer_return = config.m2_projected and is_low_latency and config.num_ranks == 8 and
+    const bool default_peer_return = config.m2_projected and is_low_latency and config.num_ranks == 8 and
         config.num_experts == 512 and config.num_topk == 12 and config.num_shared_experts == 1 and
         args.num_tokens > 64 and args.num_tokens <= 128;
+    const bool peer_return = args.w2_variant == 10 ?
+        mega_moe::W2Policy<10>::peer_return(args.num_tokens, default_peer_return) : default_peer_return;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 

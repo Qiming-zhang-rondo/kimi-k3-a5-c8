@@ -10,15 +10,30 @@
 
 ```bash
 bash run.sh tune
+bash run.sh cube
 bash run.sh phases
 ```
 
-回传两份 `results/*.share.json.gz` 即可。保留专家计数、精度和逐轮计时，省去机器信息和本地路径。用 `python3 tests/compare_decode.py results/tune-<批次>.share.json.gz` 在 CPU 上复算。原始 JSON 只留在内网。
+回传本轮生成的 `results/*.share.json.gz` 即可。保留专家计数、精度和逐轮计时，省去机器信息和本地路径。用 `python3 tests/compare_decode.py results/tune-<批次>.share.json.gz` 在 CPU 上复算。原始 JSON 只留在内网。
 
 - `tune` 交替正反序回放完整图，统计同一组输入、相同模式下的八卡最大耗时，计算每轮 W8/W2 与原 W2/候选的比值。大于 1 表示候选快。先筛选，再用 `bash run.sh perf --variants ahead stripe --share` 等命令做 31 轮复测。1.2～1.5 倍是相对同模式 W8 的目标。
+- `cube` 沿用 `ahead` 的 AIV0 预取并比较下表的优化。已跑过 `tune` 时可只执行 `cube`。快速筛选用 `bash run.sh cube --sizes 8 32 256 --seeds 127 --samples 9 --modes fused`，只看候选趋势。选好后要在两颗种子及常用输入上复测。
 - `phases` 用三个独立的图记录输入准备、专家主核含通信、输出投影与加权。每轮保留总耗时最慢卡的三段时间。分图有额外开销，不能相加各阶段最大值，也不用于正式提速结论。
 - `--variants lut pair ahead stripe` 分别对照四张寄存器表、每次搬两块、跨任务提前读取、首块优先读取。每个候选都用同一份打包权重，复用 W8 的通信工作区。单独验证可执行 `bash run.sh smoke --variants lut pair ahead stripe`，或在 Python 的 `m2_mega_moe` 传入 `w2_variant='ahead'`。原实现为 `base`，Burst 作为独立对照。
 - `W2_PROBE_VARIANTS=lut,pair,ahead,stripe bash run.sh compile` 只离线编译选中版本。CPU 模拟检查压缩块、展开字节、跨任务调度和事件归还，无法验证真实异步并发。
+
+### Cube 与回传对照
+
+| 候选 | 同场参考 | 改动 |
+| --- | --- | --- |
+| `overlap` | `ahead` | 先把激活及其 scale 搬到 L0A，再等 AIV0 提交权重。B 读完立刻归还 L1B。单 B 槽下把等待推迟到实际写 B 前 |
+| `double` | `overlap` | B 分成两个 32 KiB 槽，路由有效行数至多 128 时尝试 N256 × K128，保留双槽的 A 复用保护 |
+| `compact` | `overlap` | 每个专家块有效行数至多 32 时把 K1536 激活一次搬入 64 KiB 的 A 槽，6 次权重读取共享此槽 |
+| `scales` | `overlap` | 使用两个各 64 对 scale 的槽，将共享专家 K3072 的两次 scale 搬运合并 |
+| `combo` | `overlap` | 同时启用双 B 槽、小块激活合并和双 scale 槽 |
+| `peer` | `combo` | 将按目的卡连续回传的范围从 65～128 扩展至 65～256，仅看 129～256 的差异 |
+
+每个候选在 JIT 编译时固定，运行期间不做自动切换。全量精度回归可用 `bash run.sh precision --variants combo peer`，按初筛结果替换候选。更改 K 分块的候选仍按逐元素完全一致验收。对比工具只在同一次运行有对应参考时输出逐步加速比。
 
 ## 离线验证和构建
 

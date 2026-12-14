@@ -3,6 +3,7 @@
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/mega_moe.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/layout/w2_policy.hpp>
 #include <deep_gemm/scheduler/mega_moe.hpp>
 #include <deep_gemm/simd/mega_moe.hpp>
 #include <deep_gemm/simd/w2_decode.hpp>
@@ -738,7 +739,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK, bool kBalanceDecodeRows>
+template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK, bool kBalanceDecodeRows, uint32_t kW2Variant = 0>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -748,13 +749,16 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, l1a.offset(kNumL1AStages));
     // Two stages fit 64 scale pairs each. This covers the shared expert's
     // entire K=3072 (48 pairs) with one load per operand instead of two.
-    constexpr uint32_t kNumSFStages = kSplitM2Epilogue<kWorkspace, kLowLatency> ? 2 : 4;
+    using Policy = W2Policy<kW2Variant>;
+    constexpr uint32_t kNumSFStages = (Policy::two_sf or kSplitM2Epilogue<kWorkspace, kLowLatency>) ? 2 : 4;
     static_assert(kNumL1AStages + kNumSFStages <= 8);
     constexpr uint32_t kNumSFPairsPerChunk = (L1SizeBytes - l1b.offset(kNumL1BStages)) / (kNumSFStages * (BLOCK_M + BLOCK_N) * sizeof(int16_t));
     constexpr l1_ptr<int16_t> l1_sfa(BLOCK_M, kNumSFPairsPerChunk, l1b.offset(kNumL1BStages));
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kNumSFPairsPerChunk, l1_sfa.offset(kNumSFStages));
     // Small decode uses the full L0B for a single N256 x K256 FP8 tile.
-    constexpr uint32_t kNumL0BStages = kBalanceDecodeRows ? 1 : kNumL0Stages;
+    constexpr uint32_t kNumL0BStages = kBalanceDecodeRows and not Policy::double_b ? 1 : kNumL0Stages;
+    static_assert(!Policy::compact or (32 * 1536 <= L0ASizeBytes and
+                  kNumL1AStages == kNumL1BStages and (1536 / BLOCK_K) % kNumL1AStages == 0));
     // FIX destination at the same UB offset on either AIV, matching aiv_epilogue_comm
     constexpr ub_ptr<bfloat16_t> ub_accum(STORE_BLOCK_M, BLOCK_N);
     static_assert(kNumSFPairsPerChunk > 0 and kNumSFPairsPerChunk % (BLOCK_K / MX_SF_DIVISOR) == 0);
@@ -851,6 +855,13 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         constexpr bool kAssist = kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>;
         const bool to_aiv0 = (kSplitM2Epilogue<kWorkspace, kLowLatency> or kAssist) and
             aiv0_owns_gemm<kAssist>(is_linear1, is_shared, schedule);
+        // A whole short expert fits in one A slot: 16/32 rows x K1536.
+        // Routed tasks use exactly six B tiles, starting/ending at slot 0.
+        // Hold slot 0 until all six B tiles have been read; the next direct
+        // shared task also waits on slot 0 before it can reuse the B region.
+        const bool compact_a = Policy::compact_a(direct_weights, aligned_valid_m, num_k);
+        const bool overlap_b = Policy::overlap and !direct_weights;
+        const bool defer_l0b = overlap_b and kNumL0BStages == 1 and kNumL0Stages == 2;
         const auto compute = [&]<uint32_t MAD_M, bool kNativeFP4 = false, bool kFullN = false>() __aicore__ {
             using operand_t = std::conditional_t<kNativeFP4, float4_e2m1x2_t, float8_e4m3_t>;
             constexpr uint32_t pack = kNativeFP4 ? 2 : 1;
@@ -868,7 +879,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 const uint32_t sf_pair_idx = k_idx / MX_SF_DIVISOR;
                 const uint32_t num_chunk_pairs = min(kNumSFPairsPerChunk, num_sf_pairs - sf_pair_idx);
                 // AIV0 publishes fixed-size L1 slots even when a packed tile uses only half a slot.
-                const l1_ptr<operand_t, Major::K> a_stage(BLOCK_M, tile_k, l1a.offset(l1_stage_idx));
+                const uint32_t a_slot = compact_a ? 0 : l1_stage_idx;
+                const l1_ptr<operand_t, Major::K> a_stage(compact_a ? aligned_valid_m : BLOCK_M,
+                                                         compact_a ? num_k : tile_k, l1a.offset(a_slot));
                 const l1_ptr<operand_t, Major::K> b_stage(BLOCK_N, tile_k, l1b.offset(l1_stage_idx));
 
                 // Prepacked NZ weights can be copied straight to the matching L1B stage.
@@ -899,12 +912,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                                                      is_linear1 ? num_dispatch_owners : num_linear1_n_blocks);
 
                 // Load activations and scales
-                if (not direct_weights)
-                    wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
-                copy_gm_to_l1(a_stage,
-                              gm_ptr<operand_t, Major::K>(num_k / pack, reinterpret_cast<uintptr_t>(input + k_idx / pack)),
-                              valid_m, valid_k, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-                notify<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);
+                if (!compact_a or k_idx == 0) {
+                    if (!direct_weights)
+                        wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, a_slot);
+                    copy_gm_to_l1(a_stage,
+                                  gm_ptr<operand_t, Major::K>(num_k / pack, reinterpret_cast<uintptr_t>(input + k_idx / pack)),
+                                  valid_m, compact_a ? num_k : valid_k, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    notify<PIPE_MTE2, PIPE_MTE1>(kL1AFull, a_slot);
+                }
 
                 if (sf_pair_idx % kNumSFPairsPerChunk == 0) {
                     if (is_linear1) {
@@ -922,8 +937,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
 
                 // Wait for L1 inputs
-                wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);
-                if (not direct_weights)
+                if (!compact_a or k_idx == 0)
+                    wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, a_slot);
+                if (!direct_weights and !overlap_b)
                     wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
 
                 // Rotate A and B through their respective L0 slots across K.
@@ -931,20 +947,29 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                     const uint32_t sf_pair_idx_in_chunk = (sf_pair_idx + k_mad_idx / MX_SF_DIVISOR) % kNumSFPairsPerChunk;
                     const auto l0a_mad = l0a.offset_bytes(l0a_stage_idx * (L0ASizeBytes / kNumL0Stages)).as_mad_aligned(aligned_valid_m, MAD_K);
                     // A reuse is covered by the preceding split-N B wait, or this B wait.
-                    if (wait_before_l0a_load)
+                    // With a single B slot the previous B wait has already
+                    // retired the use of A[i-2]. Two B slots need the original guard.
+                    if (wait_before_l0a_load and !defer_l0b)
                         wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0b_stage_idx);
-                    copy_l1_to_l0a(l0a_mad, a_stage, 0, k_mad_idx);
+                    copy_l1_to_l0a(l0a_mad, a_stage, 0, compact_a ? k_idx + k_mad_idx : k_mad_idx);
                     if (sf_pair_idx % kNumSFPairsPerChunk == 0 and k_mad_idx == 0)
                         wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
                     copy_l1_to_l0a_mx(l0a_mad, l1_sfa[sf_stage_idx], 0, sf_pair_idx_in_chunk, MAD_K);
+                    // A and its scales have no dependency on AIV0's B producer.
+                    if (overlap_b and k_mad_idx == 0)
+                        wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
                     const bool is_last_k = k_idx + k_mad_idx + MAD_K == num_k;
 
                     for (uint32_t n_idx = 0; n_idx < BLOCK_N; n_idx += MAD_N) {
                         const auto l0c_mad = l0c[n_idx / MAD_N].as_mad_aligned(aligned_valid_m, MAD_N);
-                        if (n_idx != 0 or not wait_before_l0a_load)
+                        if (n_idx != 0 or not wait_before_l0a_load or defer_l0b)
                             wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0b_stage_idx);
                         const auto l0b_stage = l0b_ptr<operand_t>(MAD_N, MAD_K, l0b_stage_idx * (L0BSizeBytes / kNumL0BStages));
                         copy_l1_to_l0b(l0b_stage, b_stage, n_idx, k_mad_idx);
+                        // The remaining SF load uses a disjoint L1 region.
+                        // Release B before FIX or communication can block this tile.
+                        if (overlap_b and k_mad_idx + MAD_K == valid_k and n_idx + MAD_N == BLOCK_N)
+                            notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, l1_stage_idx);
                         copy_l1_to_l0b_mx(l0b_stage, l1_sfb[sf_stage_idx], n_idx, sf_pair_idx_in_chunk, MAD_K);
                         // B readiness also covers the earlier A/scales loads on the same MTE1 queue
                         notify<PIPE_MTE1, PIPE_M>(kL0Full, l0b_stage_idx);
@@ -997,9 +1022,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
 
                 // Release L1 after the last L0 load
-                if (not direct_weights)
+                if (!direct_weights and !overlap_b)
                     notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, l1_stage_idx);
-                notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                if (!compact_a or k_idx + valid_k == num_k)
+                    notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, a_slot);
                 l1_stage_idx = (l1_stage_idx + 1) % kNumL1AStages;
                 if ((sf_pair_idx + tile_k / MX_SF_DIVISOR) % kNumSFPairsPerChunk == 0 or k_idx + valid_k == num_k) {
                     notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
@@ -1017,7 +1043,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 compute.template operator()<128, true>();
             else
                 compute.template operator()<BLOCK_M, true>();
-        } else if (kBalanceDecodeRows and valid_m <= 128) {
+        } else if ((kBalanceDecodeRows or (Policy::double_b and !direct_weights)) and valid_m <= 128) {
             compute.template operator()<128, false, true>();
         } else if (valid_m <= 128) {
             compute.template operator()<128>();
@@ -1735,7 +1761,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr bool kRoutedW2A8 = kW2Lut != 0;
     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
-    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 4));
+    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 10));
     static_assert(not kRoutedW2A8 or (kM2Projected and kLowLatency and kNumRanks == 8 and kNumExperts == 512 and
                   kNumTopk == 12 and kNumSharedExperts == 1 and kHidden == 1536 and kIntermediateHidden == 1536 and
                   not kRMSNorm and not kRoutedW8A8 and not kLinear1FP4 and not kLinear2FP4 and not kSharedW8A8));
@@ -1767,7 +1793,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows>(buffer, num_tokens, rank_idx, weights, core_idx);
+        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows, kW2Variant>(buffer, num_tokens, rank_idx, weights, core_idx);
         return;
     }
 
@@ -1811,7 +1837,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, true>(
                 buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
         if constexpr (kRoutedW2A8)
-            aiv0_w2_decode_pipeline<kWorkspace, kBalanceDecodeRows, kW2Variant>(buffer, num_tokens, num_routed_m_blocks, weights, core_idx);
+            aiv0_w2_decode_pipeline<kWorkspace, kBalanceDecodeRows, W2Policy<kW2Variant>::producer>(buffer, num_tokens, num_routed_m_blocks, weights, core_idx);
         else if constexpr (not kDirectRoutedFP4 and not kRoutedW8A8)
             aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
         if constexpr (kLowLatency) {

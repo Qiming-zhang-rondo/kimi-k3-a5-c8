@@ -11,7 +11,7 @@ from .w2 import transform_w2a8_weights
 W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
-_W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe')
+_W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer')
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 
 BLOCK_N = _C._mega_moe_block_n
@@ -364,7 +364,9 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     w2_variant selects a compile-time AIV0 producer. 'base' preserves the
     original pipeline. 'lut' moves shifts out of the hot loop, 'pair' also
     batches reads, 'ahead' prefetches the next task, and 'stripe' additionally
-    prioritizes the first tile. The last four require w2_return_burst=False.
+    prioritizes the first tile. Cube variants build on 'ahead':
+    'overlap', 'double', 'compact', 'scales', 'combo', 'peer'. All variants
+    other than 'base' require w2_return_burst=False.
 
     To overlap shared input quantization with routed input preparation, pass a
     dedicated NPU stream on x.device created before graph capture. The current

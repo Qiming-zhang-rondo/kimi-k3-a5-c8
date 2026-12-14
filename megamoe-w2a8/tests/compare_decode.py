@@ -58,7 +58,14 @@ def metrics(times):
         if label.startswith('w8_'):
             continue
         mode = label.rsplit('_', 1)[1]
-        for base in ('w8_' + mode, 'w2_' + mode):
+        controls = ['w8_' + mode, 'w2_' + mode]
+        # Isolate the changed step when the preceding implementation was timed.
+        parent = {'pair': 'lut', 'ahead': 'pair', 'stripe': 'ahead', 'overlap': 'ahead',
+                  'double': 'overlap', 'compact': 'overlap', 'scales': 'overlap',
+                  'combo': 'overlap', 'peer': 'combo'}.get(label.rsplit('_', 1)[0][3:])
+        if parent and f'w2_{parent}_{mode}' in times:
+            controls.append(f'w2_{parent}_{mode}')
+        for base in controls:
             if base == label:
                 continue
             ratios = [b / v for b, v in zip(times[base], values)]
