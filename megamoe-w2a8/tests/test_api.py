@@ -47,7 +47,7 @@ class TestForward(unittest.TestCase):
 
         def launch(y, *args):
             self.events.append((self.current, 'launch', args[-1]))
-            self.assertEqual(args[-6], 'fp8xint2+fp8xint2')
+            self.assertEqual(args[-6], self.buf.mma_type)
             self.assertTrue(torch.equal(self.buf.topk_idx[:len(y)], self.ids))
             self.assertTrue(torch.equal(self.buf.topk_weights[:len(y)], self.gates[:, :12]))
             y.zero_()
@@ -57,7 +57,7 @@ class TestForward(unittest.TestCase):
                               fp8_fp4_mega_moe=launch, _m2_project_and_add_shared=lambda r, w, s, g: s)
         with patch.dict(sys.modules, {'dgtest': SimpleNamespace(_C=ext), 'dgtest.mega.w2': load_module('w2')}):
             self.dg = load_module('inference')
-        self.buf = SimpleNamespace(m2_projected=True, mma_type=self.dg.W2A8, activation='situglu',
+        self.buf = SimpleNamespace(m2_projected=True, mma_type=self.dg.MXFP2_W2A8, activation='situglu',
                                    x=torch.empty(2, 1536), x_sf=torch.empty(2, 24),
                                    shared_l1_acts=torch.empty(2, 3072), shared_l1_acts_sf=torch.empty(2, 48),
                                    topk_idx=torch.full((2, 12), -1), topk_weights=torch.zeros(2, 12),
@@ -88,6 +88,37 @@ class TestForward(unittest.TestCase):
             table = torch.tensor([0, 0x38, 0xc0, 0xb8], dtype=torch.uint8)
             decoded = torch.stack([table[((vectors >> b) & 3).long()] for b in (0, 2, 4, 6)], dim=1)
             self.assertTrue(torch.equal(decoded.flatten(), ref.view(torch.uint8).flatten()))
+
+    def test_mxfp2_byte_oracle(self):
+        # A real M2 shape, an independent codebook and nonuniform scale bytes.
+        rng = torch.Generator().manual_seed(1701)
+        table = torch.tensor([0.5, 2., -0.5, -2.])
+        checkpoint, expanded = [], []
+        for n in (3072, 1536):
+            code = torch.randint(4, (1, n, 1536), generator=rng, dtype=torch.uint8)
+            sf = torch.randint(0, 255, (1, n, 48), generator=rng, dtype=torch.uint8).view(torch.int16)
+            checkpoint.append((code[..., 0::4] | (code[..., 1::4] << 2) |
+                               (code[..., 2::4] << 4) | (code[..., 3::4] << 6), sf))
+            expanded.append((table[code.long()].to(torch.float8_e4m3fn), sf))
+        expected = self.dg.transform_weights_for_mega_moe(*expanded, mma_type='fp8xfp8+fp8xfp8')
+        packed = self.dg.transform_weights_for_mega_moe(*checkpoint, mma_type='fp8xmxfp2+fp8xmxfp2')
+        for (data, sf), (ref, ref_sf) in zip(packed, expected):
+            self.assertTrue(torch.equal(sf, ref_sf))
+            vectors = data.reshape(-1, 256)
+            lut = torch.tensor([0x30, 0x40, 0xb0, 0xc0], dtype=torch.uint8)
+            decoded = torch.stack([lut[((vectors >> b) & 3).long()] for b in (0, 2, 4, 6)], dim=1)
+            self.assertTrue(torch.equal(decoded.flatten(), ref.view(torch.uint8).flatten()))
+
+    def test_mma_selection(self):
+        for mode in ('fp8xmxfp2+fp8xmxfp2', 'fp8xint2+fp8xint2'):
+            self.assertEqual(self.dg._mma_formats(mode), (False, False))
+            self.buf.mma_type = mode
+            with self.assertRaisesRegex(ValueError, 'low_latency'):
+                self.call(2)
+            self.call(2, low_latency=True, w2_return_burst=True)
+            self.assertEqual(self.events[-1], ('main', 'launch', True))
+        with self.assertRaisesRegex(ValueError, 'Unsupported'):
+            self.dg._mma_formats('fp8xint2+fp8xmxfp2')
 
     def test_fork_join(self):
         self.call(2, low_latency=True, shared_input_stream=self.side, w2_return_burst=True)

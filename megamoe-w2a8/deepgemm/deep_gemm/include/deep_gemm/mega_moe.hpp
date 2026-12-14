@@ -476,7 +476,7 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     constexpr uint32_t kK = cfg.hidden;
     constexpr uint32_t kTiles = kK / BLOCK_K, kPackedStages = 3, kNZStages = 2;
     constexpr uint32_t kPackedBytes = BLOCK_N * BLOCK_K / 4;
-    static_assert(cfg.routed_w2a8 and cfg.intermediate_hidden == kK and kK % BLOCK_K == 0);
+    static_assert(cfg.w2_lut != 0 and cfg.intermediate_hidden == kK and kK % BLOCK_K == 0);
     static_assert(kTiles == 6 and kTiles % kPackedStages == 0 and kTiles % kNZStages == 0);
     static_assert(kTiles % kNumL1BStages == 0);
     constexpr ub_ptr<uint8_t> packed(1, kPackedBytes);
@@ -523,7 +523,7 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
             const uint32_t p = tile % kPackedStages, z = tile % kNZStages, b = tile % kNumL1BStages;
             wait<PIPE_MTE2, PIPE_V>(packed_full, p);
             wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
-            vf_unpack_w2_nz<BLOCK_N * BLOCK_K>(packed[p].ptr(), nz[z].ptr());
+            vf_unpack_w2_nz<BLOCK_N * BLOCK_K, cfg.w2_lut>(packed[p].ptr(), nz[z].ptr());
             notify<PIPE_V, PIPE_MTE2>(packed_empty, p);
             notify<PIPE_V, PIPE_MTE3>(kNZFull, z);
             if (tile + kPackedStages < kTiles)
@@ -1662,14 +1662,16 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
-          bool kBalanceDecodeRows = false, bool kPeerReturn = false, bool kRoutedW2A8 = false, bool kW2ReturnBurst = false>
+          bool kBalanceDecodeRows = false, bool kPeerReturn = false, uint32_t kW2Lut = 0, bool kW2ReturnBurst = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
                                             __gm__ rmsnorm_type* rms_weight, float rms_eps) {
     static constexpr layout::Workspace kWorkspace{
-        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kLinear1FP4, kLinear2FP4, kSharedW8A8, kRoutedW8A8, kM2Projected, kRoutedW2A8}, kNumMaxProgressBlocks};
+        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kLinear1FP4, kLinear2FP4, kSharedW8A8, kRoutedW8A8, kM2Projected, kW2Lut}, kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
+    constexpr bool kRoutedW2A8 = kW2Lut != 0;
+    static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
     static_assert(not kRoutedW2A8 or (kM2Projected and kLowLatency and kNumRanks == 8 and kNumExperts == 512 and
                   kNumTopk == 12 and kNumSharedExperts == 1 and kHidden == 1536 and kIntermediateHidden == 1536 and

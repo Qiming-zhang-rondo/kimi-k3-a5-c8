@@ -8,14 +8,15 @@ namespace deep_gemm::mega_moe {
 // load. A gather thus produces 256 adjacent E4M3 bytes without a transpose.
 // Repeating the 4-entry LUT across the register makes every uint8 a valid
 // index: the other six bits do not affect the result.
-template <uint32_t kElements>
+template <uint32_t kElements, uint32_t kE4M3Lut>
 __simd_vf__ inline void vf_unpack_w2_nz(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
     constexpr uint32_t lanes = sizeof(vector_uint8_t);
     static_assert(lanes == 256 and kElements % (4 * lanes) == 0);
     const auto mask = asc_create_mask_b8(PAT_ALL);
     vector_uint8_t table;
-    // Little endian, two's complement codes 00,01,10,11 -> 0,+1,-2,-1.
-    asc_duplicate_scalar(reinterpret_cast<vector_uint32_t&>(table), uint32_t{0xb8c03800});
+    // Register immediate, no per-tile format branch or global table read.
+    // Both formats use the original K32 UE8M0 directly on Cube.
+    asc_duplicate_scalar(reinterpret_cast<vector_uint32_t&>(table), kE4M3Lut);
     for (uint32_t i = 0; i < kElements / (4 * lanes); ++i) {
         vector_uint8_t packed, idx1, idx2, idx3, a, b, c, d;
         asc_loadalign_postupdate(packed, src, lanes);

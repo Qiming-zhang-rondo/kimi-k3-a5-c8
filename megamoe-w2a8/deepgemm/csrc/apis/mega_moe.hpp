@@ -46,7 +46,11 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     const bool linear2_fp4 = mma_type == "fp4xfp4+fp4xfp4";
     const bool linear1_fp4 = linear2_fp4 or mma_type == "fp4xfp4+fp8xfp4";
     const bool routed_w8a8 = mma_type == "fp8xfp8+fp8xfp8";
-    const bool routed_w2a8 = mma_type == "fp8xint2+fp8xint2";
+    // Both formats have the same storage. The caller selects the codebook
+    // explicitly, and the specialization carries it through to the AIV.
+    const uint32_t w2_lut = mma_type == "fp8xmxfp2+fp8xmxfp2" ? layout::kMxFp2Lut :
+                            mma_type == "fp8xint2+fp8xint2" ? layout::kInt2Lut : 0u;
+    const bool routed_w2a8 = w2_lut != 0;
     if (routed_w2a8)
         DJ_HOST_ASSERT(m2_projected and num_ranks == 8, "W2A8 decode requires M2 EP8");
     DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or routed_w2a8 or mma_type == "fp8xfp4" or mma_type == "fp8xfp4+fp8xfp4",
@@ -55,7 +59,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
         DJ_HOST_ASSERT((routed_w8a8 or routed_w2a8) and not shared_w8a8 and num_shared_experts == 1 and hidden == 1536 and
                        intermediate_hidden == 1536 and num_topk == 12 and num_experts == 512);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected, routed_w2a8}};
+                              num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected, w2_lut}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -148,16 +152,16 @@ static auto get_symm_buffer_size_for_mega_moe(
 }
 
 static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
-                                           uint32_t num_k, uint32_t num_experts_per_rank, bool packed_fp4, bool packed_int2 = false) {
+                                           uint32_t num_k, uint32_t num_experts_per_rank, bool packed_fp4, bool packed_w2 = false) {
     const auto& [weights, weights_sf] = weights_tuple;
     const bool is_shared = num_experts_per_rank == 0;
-    const auto dtype = packed_int2 ? torch::kUInt8 : (packed_fp4 ? torch::kInt8 : torch::kFloat8_e4m3fn);
+    const auto dtype = packed_w2 ? torch::kUInt8 : (packed_fp4 ? torch::kInt8 : torch::kFloat8_e4m3fn);
     DJ_HOST_ASSERT(weights.scalar_type() == dtype and weights.is_contiguous());
     DJ_HOST_ASSERT(weights_sf.scalar_type() == torch::kInt16 and weights_sf.is_contiguous());
     DJ_HOST_ASSERT(weights.device().type() == c10::DeviceType::PrivateUse1 and
                    weights_sf.device().type() == c10::DeviceType::PrivateUse1);
     // Shared weights omit the expert dimension.
-    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (packed_int2 ? 4 : (packed_fp4 ? 2 : 1))};
+    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (packed_w2 ? 4 : (packed_fp4 ? 2 : 1))};
     const int64_t sf_shape[]{num_experts_per_rank, num_n_blocks, num_k / MX_SF_DIVISOR, layout::BLOCK_N};
     DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(weight_shape + is_shared, 4 - is_shared));
     DJ_HOST_ASSERT(weights_sf.sizes() == torch::IntArrayRef(sf_shape + is_shared, 4 - is_shared));
@@ -233,7 +237,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
         DJ_HOST_ASSERT(cumulative_local_expert_recv_stats->device() == y.device());
     }
 
-    const bool w2 = workspace.config.routed_w2a8;
+    const bool w2 = workspace.config.w2_lut != 0;
     DJ_HOST_ASSERT(not w2_return_burst or w2);
     if (w2) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,

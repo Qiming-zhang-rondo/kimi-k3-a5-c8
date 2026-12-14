@@ -1,4 +1,4 @@
-"""M2 EP8 Decode. Compare signed INT2 storage against the same values expanded to E4M3."""
+"""M2 EP8 Decode. Compare custom MXFP2 or signed INT2 storage with the same weights expanded to E4M3."""
 import argparse
 import hashlib
 import json
@@ -13,24 +13,34 @@ import torch_npu
 import deep_gemm as dg
 
 W8 = 'fp8xfp8+fp8xfp8'
-W2 = 'fp8xint2+fp8xint2'
+W2 = {'mxfp2': 'fp8xmxfp2+fp8xmxfp2', 'int2': 'fp8xint2+fp8xint2'}
+# Independent reference in code order 00, 01, 10, 11. Neither weight packing
+# nor device conversion provides the values used to construct the W8 baseline.
+CODEBOOK = {'mxfp2': (0.5, 2., -0.5, -2.), 'int2': (0, 1, -2, -1)}
 
 
-def routed_weights(rank):
+def routed_weights(rank, weight_format):
     # Stage four experts at a time. CPU reference conversion is independent of
     # the kernel unpacker. Nonuniform per-K32 exponents expose misplaced scales.
     gen = torch.Generator().manual_seed(1729 + rank)
+    codebook = torch.tensor(CODEBOOK[weight_format], dtype=torch.float32)
     out = {}
     for start in range(0, 64, 4):
-        raw = []
+        raw, expanded = [], []
         for n, exp in ((3072, 122), (1536, 121)):
-            q = torch.randint(-2, 2, (4, n, 1536), generator=gen, dtype=torch.int8)
+            if weight_format == 'mxfp2':
+                codes = torch.randint(0, 4, (4, n, 1536), generator=gen, dtype=torch.uint8)
+                values = codebook[codes.int()].to(torch.float8_e4m3fn)
+                q = dg.pack_mxfp2(codes)
+            else:
+                q = torch.randint(-2, 2, (4, n, 1536), generator=gen, dtype=torch.int8)
+                values = q.to(torch.float8_e4m3fn)
             sf = torch.randint(exp - 1, exp + 2, (4, n, 48), generator=gen, dtype=torch.uint8)
             raw.append((q, sf.view(torch.int16)))
-        expanded = [(q.to(torch.float8_e4m3fn), sf) for q, sf in raw]
+            expanded.append((values, sf.view(torch.int16)))
         for name, layers in (
             ('w8', dg.transform_weights_for_mega_moe(*expanded, mma_type=W8, activation='situglu')),
-            ('w2', dg.transform_w2a8_weights(*raw)),
+            ('w2', dg.transform_w2a8_weights(*raw, weight_format=weight_format)),
         ):
             if start == 0:
                 out[name] = [tuple(torch.empty((64, *t.shape[1:]), dtype=t.dtype, device='npu')
@@ -175,15 +185,15 @@ def run(args):
     side = torch.npu.Stream() if 'stream' in args.modes else None
     buffers = {name: dg.SymmBuffer(dist.group.WORLD, 512, args.capacity, 12, 1536, 1536,
                                    num_shared_experts=1, mma_type=kind, activation='situglu', m2_projected=True)
-               for name, kind in (('w8', W8), ('w2', W2))}
-    routed = routed_weights(rank)
+               for name, kind in (('w8', W8), ('w2', W2[args.weight_format]))}
+    routed = routed_weights(rank, args.weight_format)
     down, up, shared = shared_weights()
     records = []
     for seed in args.seeds:
         for size in args.sizes:
             for pattern in args.patterns:
                 if rank == 0:
-                    print(f'M2_W2A8 begin {size=} {seed=} {pattern=}', flush=True)
+                    print(f'M2_W2A8 begin {args.weight_format=} {size=} {seed=} {pattern=}', flush=True)
                 x, ids, gates, counts = inputs(rank, size, seed, pattern)
                 expected = counts.chunk(8)[rank]
                 row = dict(size=size, seed=seed, pattern=pattern, counts=counts.tolist(),
@@ -230,7 +240,11 @@ def run(args):
                     extension=str(so), extension_sha256=hashlib.sha256(so.read_bytes()).hexdigest(),
                     revision=os.environ.get('W2_REVISION'), source_id=os.environ.get('W2_SOURCE_ID'),
                     device=torch.npu.get_device_name(0), jit_cache=os.environ.get('DG_JIT_CACHE_DIR'),
-                    low_latency=True, a8='MXFP8', ep=8, w2='int2_twos_complement_ue8m0_k32')
+                    low_latency=True, a8='MXFP8', ep=8, weight_format=args.weight_format,
+                    mma_type=W2[args.weight_format],
+                    w2=('custom_mxfp2_ue8m0_k32' if args.weight_format == 'mxfp2'
+                        else 'int2_twos_complement_ue8m0_k32'),
+                    codebook={f'{i:02b}': value for i, value in enumerate(CODEBOOK[args.weight_format])})
         path = Path(args.output)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(dict(meta=meta, records=records), indent=2, allow_nan=False))
@@ -240,6 +254,8 @@ def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=['precision', 'perf'], default='precision')
+    parser.add_argument('--weight-format', choices=['mxfp2', 'int2'], default='mxfp2',
+                        help='Routed weights: custom MXFP2 (+0.5, +2, -0.5, -2) or signed INT2')
     parser.add_argument('--sizes', nargs='+', type=int, default=[1, 64])
     parser.add_argument('--seeds', nargs='+', type=int, default=[127])
     parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero'], default=['uniform'])

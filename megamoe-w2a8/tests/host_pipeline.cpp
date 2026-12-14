@@ -43,7 +43,8 @@ using float8_e4m3_t = uint8_t;
 template<class T> constexpr uint32_t get_frac_k() { return 32/sizeof(T); }
 alignas(256) uint8_t ub[UBSizeBytes], l1[L1SizeBytes];
 template<class T, auto& memory> struct Tile {
-    uint32_t rows, cols, addr=0;
+    uint32_t rows, cols, addr;
+    constexpr Tile(uint32_t r, uint32_t c, uint32_t a=0) : rows(r), cols(c), addr(a) {}
     constexpr uint32_t offset(uint32_t n) const { return addr+n*rows*cols; }
     constexpr Tile operator[](uint32_t n) const { return {rows,cols,offset(n)}; }
     template<class U=T> U* ptr() const {
@@ -67,6 +68,9 @@ template<Pipe S,Pipe D,int N=1> void wait(PipeEvent<S,D> e,int i=0) {
 constexpr int kL1BEmpty=1, kL1BFull=2;
 std::vector<const uint8_t*> expected;
 size_t loads, stores;
+constexpr uint8_t int2_bytes[] = {0,0x38,0xc0,0xb8};
+constexpr uint8_t mxfp2_bytes[] = {0x30,0x40,0xb0,0xc0};
+const uint8_t* e4m3;
 constexpr uint32_t tile_bytes=BLOCK_N*BLOCK_K/4;
 void copy_gm_to_ub(ub_ptr<uint8_t> dst, uint8_t* src, uint64_t n, asc_load_l2_cache_mode) {
     assert(loads<expected.size() && src==expected[loads++] && n==tile_bytes);
@@ -79,7 +83,6 @@ void asc_copy_ub2l1(uint8_t* out, uint8_t* in, int k, int n, int, int) {
     assert(k==8 && n==256 && out==l1+(3+stores%3)*65536);
     assert(stores<loads);
     // Sample every tile, with exhaustive lane checks for the first task.
-    constexpr uint8_t e4m3[]={0,0x38,0xc0,0xb8};
     for(uint32_t i=0;i<tile_bytes;i+=(stores<6?1:257))
         for(int j=0;j<4;++j)
             assert(in[(i/256*4+j)*256+i%256]==e4m3[(expected[stores][i]>>(2*j))&3]);
@@ -90,11 +93,15 @@ template<Pipe,int> void notify_intra_block(int e,uint32_t slot) {
 }
 #include "producer.inc"
 
-constexpr layout::Workspace ws{{8,512,1,4096,12,1536,1536,false,false,false,false,true,true}};
-constexpr layout::Workspace w8{{8,512,1,4096,12,1536,1536,false,false,false,true,true,false}};
-static_assert(ws.num_aligned_bytes==w8.num_aligned_bytes);
-template<bool Balance>
+template<uint32_t Lut>
+constexpr layout::Workspace w2{{8,512,1,4096,12,1536,1536,false,false,false,false,true,Lut}};
+constexpr layout::Workspace w8{{8,512,1,4096,12,1536,1536,false,false,false,true,true,0}};
+static_assert(w2<layout::kInt2Lut>.num_aligned_bytes == w8.num_aligned_bytes);
+static_assert(w2<layout::kMxFp2Lut>.num_aligned_bytes == w8.num_aligned_bytes);
+template<bool Balance, uint32_t Lut>
 void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights& weights) {
+    constexpr auto& ws = w2<Lut>;
+    e4m3 = Lut == layout::kMxFp2Lut ? mxfp2_bytes : int2_bytes;
     std::vector<uint8_t> metadata(ws.expert_src_m_end.offset + 64*ws.config.src_m_end_gm_stride*4);
     std::vector<uint32_t> owners;
     for(uint32_t e=0;e<64;++e) {
@@ -127,7 +134,7 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
         count+=stores;
     }
     assert(count==owners.size()*18*6);
-    printf("M=%u blocks=%zu verified tiles=%zu\n",m,owners.size(),count);
+    printf("lut=%08x M=%u blocks=%zu verified tiles=%zu\n",Lut,m,owners.size(),count);
 }
 } // namespace deep_gemm::mega_moe
 
@@ -140,7 +147,12 @@ int main() {
         std::vector<uint32_t> rows(64,1);
         if(m==1) rows.assign(64,0);
         if(m==2 || m==4096) { rows.assign(64,0); rows[3]=257; rows[41]=530; rows[63]=12; }
-        if(m<=64) check<true>(m,rows,weights);
-        else check<false>(m,rows,weights);
+        if(m<=64) {
+            check<true, layout::kMxFp2Lut>(m,rows,weights);
+            check<true, layout::kInt2Lut>(m,rows,weights);
+        } else {
+            check<false, layout::kMxFp2Lut>(m,rows,weights);
+            check<false, layout::kInt2Lut>(m,rows,weights);
+        }
     }
 }

@@ -1,4 +1,5 @@
 import ast
+from importlib.util import find_spec
 import os
 import re
 import shutil
@@ -27,9 +28,12 @@ persistent_env_names = (
 ASCEND_HOME = os.environ.get('ASCEND_HOME_PATH',
     os.environ.get('ASCEND_TOOLKIT_HOME', '/usr/local/Ascend/ascend-toolkit/latest'))
 
-# torch_npu paths
-import torch_npu
-TORCH_NPU_DIR = os.path.dirname(torch_npu.__file__)
+# A host build only needs the headers and libraries. Avoid initializing
+# torch_npu when TORCH_DEVICE_BACKEND_AUTOLOAD=0 is set for offline builds.
+npu_spec = find_spec("torch_npu")
+if not npu_spec or not npu_spec.origin:
+    raise ImportError("Install the matching torch_npu package before building")
+TORCH_NPU_DIR = os.path.dirname(npu_spec.origin)
 
 # Compiler flags
 cxx_flags = [

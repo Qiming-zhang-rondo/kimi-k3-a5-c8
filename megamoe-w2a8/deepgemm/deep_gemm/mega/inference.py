@@ -7,14 +7,16 @@ import torch.distributed as dist
 from .. import _C
 from .w2 import transform_w2a8_weights
 
-W2A8 = "fp8xint2+fp8xint2"
+W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
+MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
+_W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 
 BLOCK_N = _C._mega_moe_block_n
 
 
 def _mma_formats(mma_type: str) -> tuple[bool, bool]:
     """Native FP4 MMA selection for Linear1 and Linear2, respectively."""
-    if mma_type in (W2A8, 'fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp8xfp8+fp8xfp8'):
+    if mma_type in _W2_FORMATS or mma_type in ('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp8xfp8+fp8xfp8'):
         return False, False
     if mma_type in ('fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'):
         return True, mma_type == 'fp4xfp4+fp4xfp4'
@@ -34,8 +36,10 @@ class SymmBuffer:
     Use the same mma_type in transform_weights_for_mega_moe.
 
     fp8xfp8+fp8xfp8 takes routed E4M3 weights and E4M3 inputs for both layers.
-    fp8xint2+fp8xint2 uses signed INT2 routed weights, E4M3 inputs and one
-    W8A8 shared expert. Only M2 EP8 with explicit low_latency=True is supported.
+    fp8xmxfp2+fp8xmxfp2 uses project-specific W2 codes (+0.5,+2,-0.5,-2).
+    fp8xint2+fp8xint2 uses signed INT2 codes (0,+1,-2,-1). Both require
+    K32 UE8M0 scales, E4M3 inputs, one W8A8 shared expert and M2 EP8 with
+    explicit low_latency=True. Packed uint8 does not identify its codebook.
     The M2 projected layer uses one shared expert and defaults to SiTUGLU.
     Other buffer configurations default to SwiGLU.
 
@@ -194,8 +198,8 @@ def transform_weights_for_mega_moe(
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Pack routed or shared (weight, scale) pairs for the given SymmBuffer MMA mode."""
     assert activation in ('swiglu', 'situglu'), f'Unsupported activation: {activation}'
-    if mma_type == W2A8:
-        return transform_w2a8_weights(l1_weights, l2_weights)
+    if mma_type in _W2_FORMATS:
+        return transform_w2a8_weights(l1_weights, l2_weights, weight_format=_W2_FORMATS[mma_type])
     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
     assert len(l1_weights) == len(l2_weights) == 2
     l1_w, l1_sf = l1_weights
@@ -320,7 +324,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     if x.ndim != 2 or x.size(1) != 3072 or x.dtype != torch.bfloat16:
         raise ValueError("expected BF16 x [M,3072]")
     m = x.size(0)
-    w2 = sym_buffer.mma_type == W2A8
+    w2 = sym_buffer.mma_type in _W2_FORMATS
     if w2_return_burst and not w2:
         raise ValueError("w2_return_burst is only valid for W2A8")
     if w2 and (low_latency is not True or m > 4096):

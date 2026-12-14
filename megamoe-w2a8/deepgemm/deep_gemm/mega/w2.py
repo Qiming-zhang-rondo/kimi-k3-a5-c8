@@ -1,4 +1,4 @@
-"""Offline packing for routed INT2 weights consumed by the M2 decode kernel."""
+"""Offline packing for INT2 and the project's symmetric 1:4 MXFP2 format."""
 
 import torch
 
@@ -29,6 +29,101 @@ def unpack_int2(packed: torch.Tensor) -> torch.Tensor:
     if packed.dtype != torch.uint8 or packed.ndim == 0:
         raise ValueError("expected uint8 with a packed K dimension")
     return (_unpack_codes(packed).to(torch.int8) ^ 2) - 2
+
+
+def pack_mxfp2(codes: torch.Tensor) -> torch.Tensor:
+    """Pack codes 0..3 (+0.5, +2, -0.5, -2), low two bits first along K."""
+    if (not torch.is_tensor(codes) or codes.dtype != torch.uint8 or codes.ndim == 0
+            or codes.size(-1) % 4 or (codes > 3).any().item()):
+        raise ValueError("expected uint8 codes 0..3 with K divisible by 4")
+    return _pack_codes(*(codes[..., lane::4] for lane in range(4)))
+
+
+def unpack_mxfp2(packed: torch.Tensor) -> torch.Tensor:
+    """Decode project MXFP2 bytes to float32 before applying the shared exponent."""
+    if not torch.is_tensor(packed) or packed.dtype != torch.uint8 or packed.ndim == 0:
+        raise ValueError("expected uint8 with a packed K dimension")
+    table = torch.tensor([0.5, 2., -0.5, -2.], dtype=torch.float32, device=packed.device)
+    return table[_unpack_codes(packed).long()]
+
+
+def dequantize_mxfp2(packed: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
+    """Decode row-major W2_SYM14_K32 checkpoint bytes and int16 UE8M0 pairs."""
+    if (not torch.is_tensor(packed) or packed.dtype != torch.uint8 or packed.ndim == 0
+            or not packed.numel() or packed.size(-1) % 16 or not torch.is_tensor(sf)
+            or sf.dtype != torch.int16 or sf.device != packed.device
+            or sf.shape != (*packed.shape[:-1], packed.size(-1) // 16)):
+        raise ValueError("expected uint8 [...,K/4] and int16 [...,K/64] on the same device")
+    exponents = sf.contiguous().view(torch.uint8)
+    if (exponents == 255).any().item():
+        raise ValueError("UE8M0 exponent 255 is reserved for NaN")
+    values = unpack_mxfp2(packed).unflatten(-1, (-1, 32))
+    if ((exponents == 254) & (values.abs().amax(-1) == 2)).any().item():
+        raise ValueError("magnitude 2 at exponent 127 overflows float32")
+    return (values * torch.exp2(exponents.float() - 127).unsqueeze(-1)).flatten(-2)
+
+
+def _quantize_rows(rows, offset):
+    groups = rows.contiguous().view(-1, 32).double()
+    if not torch.isfinite(groups).all().item():
+        raise ValueError("MXFP2 weights must be finite")
+    magnitude = groups.abs()
+    peak = magnitude.amax(1, keepdim=True)
+    # frexp avoids taking a log of zero or underflowing peak/2.
+    e0 = torch.frexp(peak).exponent - 2
+    e0[peak == 0] = -127
+    # A group at e=127 must use only small magnitudes for finite FP32 decode.
+    limit = torch.where(peak > 1.25 * 2.**127, 126, 127)
+    best_error = torch.full_like(peak, float("inf"))
+    best_e = torch.full_like(e0, 126)
+    # If a float64 input is huge, all eight exponents collapse to 126.
+    # Bound the score in that case to avoid overflowing the squared residual.
+    magnitude.clamp_max_(2.**132)
+    for delta in range(-3, 5):
+        exponent = torch.minimum((e0 + delta).clamp_min(-127), limit)
+        scale = torch.exp2(exponent.double())
+        target = torch.where(magnitude > 1.25 * scale, 2. * scale, 0.5 * scale)
+        error = (magnitude - target).square_().sum(1, keepdim=True)
+        best_e = torch.where(error < best_error, exponent, best_e)
+        best_error = torch.minimum(error, best_error)
+
+    # Deterministic multiplicative hash of the logical position, including the
+    # batch offset. Signed zeros use the same rule, independent of chunk size.
+    negative = groups < 0
+    zeros = (groups == 0).flatten().nonzero().flatten()
+    hashed = (zeros + offset) * 0x9E3779B1 + 0x85EBCA6B
+    negative.view(-1)[zeros] = ((hashed >> 31) & 1).bool()
+    large = magnitude > 1.25 * torch.exp2(best_e.double())
+    codes = negative.to(torch.uint8) * 2 + large.to(torch.uint8)
+    packed = _pack_codes(*(codes[:, lane::4] for lane in range(4)))
+    scales = (best_e + 127).to(torch.uint8).view(rows.size(0), -1)
+    return packed.view(rows.size(0), -1), scales.view(torch.int16)
+
+
+@torch.no_grad()
+def quantize_mxfp2(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Offline CPU quantization of [N,K] or [E,N,K] to W2_SYM14_K32.
+
+    Per K32 group, minimize squared error over e0-3..e0+4 with e0=floor(log2(amax/2)).
+    Ties prefer the lower exponent and the smaller amplitude. Zero groups use
+    exponent -127. The smallest nonzero reconstruction magnitude is 2**-128.
+    """
+    if (not torch.is_tensor(weight) or weight.device.type != "cpu" or weight.ndim not in (2, 3)
+            or weight.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+            or not weight.numel() or weight.size(-1) % 64):
+        raise ValueError("expected non-empty floating CPU [N,K] or [E,N,K] with K divisible by 64")
+    k = weight.size(-1)
+    packed = torch.empty((*weight.shape[:-1], k // 4), dtype=torch.uint8, device="cpu")
+    scales = torch.empty((*weight.shape[:-1], k // 64), dtype=torch.int16, device="cpu")
+    # Keep only a chunk of at most ~256 Ki values (or one row) in float64.
+    chunk = max(1, (1 << 18) // k)
+    offset = 0
+    for x, p, s in zip(*(t if t.ndim == 3 else t.unsqueeze(0) for t in (weight, packed, scales))):
+        for start in range(0, x.size(0), chunk):
+            batch = slice(start, start + chunk)
+            p[batch], s[batch] = _quantize_rows(x[batch], offset)
+            offset += x[batch].numel()
+    return packed, scales
 
 
 def _shape(pair):
@@ -85,15 +180,20 @@ def _transform(pair, shape, gate_up):
     return weights, scales
 
 
-def transform_w2a8_weights(l1_weights, l2_weights):
+def transform_w2a8_weights(l1_weights, l2_weights, *, weight_format="int2"):
     """Prepare both routed layers once at load time, outside NPU graph capture.
 
     Linear1 is [E,2I,H] (gate followed by up), Linear2 is [E,H,I]. Pass signed
-    int8 or row-major uint8 from pack_int2 with K packed fourfold. Each layer
+    int8 or row-major uint8 from pack_int2 with K packed fourfold for "int2".
+    For "mxfp2" pass uint8 tensors from pack_mxfp2 or quantize_mxfp2. Each layer
     takes an int16 scale tensor with two adjacent UE8M0 group-32 exponents per
-    word. The kernel expands codes to exact E4M3 integers with no scale bias.
+    word. The kernel expands codes to exact E4M3 values with no scale bias.
     """
     l1, l2 = _shape(l1_weights), _shape(l2_weights)
+    if weight_format not in ("int2", "mxfp2"):
+        raise ValueError("expected weight_format='int2' or 'mxfp2'")
+    if weight_format == "mxfp2" and any(pair[0].dtype != torch.uint8 for pair in (l1_weights, l2_weights)):
+        raise ValueError("MXFP2 requires packed uint8 weights for both layers")
     if l1 != (l2[0], 2 * l2[2], l2[1]) or l1_weights[0].device != l2_weights[0].device:
         raise ValueError("expected Linear1 [E,2I,H] and Linear2 [E,H,I] on one device")
     return _transform(l1_weights, l1, True), _transform(l2_weights, l2, False)

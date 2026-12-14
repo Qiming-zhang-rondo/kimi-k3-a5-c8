@@ -8,3 +8,7 @@ The two build dependencies are the headers at the gitlinks of that revision, wit
 - [magic_enum](https://github.com/Neargye/magic_enum/tree/b233b96e49d371bad00300f59b5ba581100b8745)
 
 The editor-only clangd shim is omitted. The build uses setup.py with the target CANN toolchain.
+
+## Local build adaptations
+
+The W2 changes add a project-specific symmetric MXFP2 codebook and keep signed INT2. The build guards the optional DeepJIT libdwfl header, selects the available SDK signature of aclnnGemmSyrkGetWorkspaceSize and excludes the host-only utility header from Bisheng. Without libdwfl headers, error traces retain symbol names via dladdr and omit file and line lookup.

@@ -141,6 +141,7 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
 
 from .mega import (
     pack_int2, unpack_int2, transform_w2a8_weights,
+    MXFP2_W2A8, pack_mxfp2, unpack_mxfp2, quantize_mxfp2, dequantize_mxfp2,
     SymmBuffer,
     transform_weights_for_mega_moe,
     fp8_fp4_mega_moe,

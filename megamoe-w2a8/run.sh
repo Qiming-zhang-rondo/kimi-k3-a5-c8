@@ -10,9 +10,10 @@ py="$("$py" -c 'import sys; print(sys.executable)')"
 task="${1:-smoke}"
 if (( $# )); then shift; fi
 case "$task" in
-  cpu) exec "$py" -m unittest discover -s tests -v "$@" ;;
+  compile) exec bash tests/compile_probe.sh "$root/deepgemm" "$root/.run/offline" ;;
+  cpu) export TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"; exec "$py" -m unittest discover -s tests -v "$@" ;;
   build|smoke|precision|perf) ;;
-  *) echo 'Usage: bash run.sh [cpu|build|smoke|precision|perf] [test flags]' >&2; exit 2 ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|build|smoke|precision|perf] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -22,20 +23,32 @@ for file in bin/bisheng bin/ld.lld aarch64-linux/asc/include/adv_api; do
         exit 1
     fi
 done
+# GCC 12 may be the native compiler, without C++20 <format>. Use the
+# bundled AArch64 toolchain only if no compiler was explicitly selected.
+hcc="$ASCEND_HOME_PATH/tools/hcc"
+target=aarch64-target-linux-gnu
+if [[ -z "${CXX:-}" && -z "${CC:-}" && "$(uname -m)" == aarch64 &&
+      -x "$hcc/bin/$target-g++" && -x "$hcc/bin/$target-gcc" ]] &&
+   ! printf '#include <format>\n' | c++ -std=c++20 -x c++ -E - >/dev/null 2>&1; then
+    export CXX="$hcc/bin/$target-g++" CC="$hcc/bin/$target-gcc"
+    export LD_LIBRARY_PATH="$hcc/$target/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    echo "Using CANN host compiler $CXX"
+fi
 export DG_SKIP_BUILD=0 DG_USE_LOCAL_VERSION=0
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 mkdir -p .run results
 # Include the full source closure and compiler/runtime versions in the cache key.
-W2_SOURCE_ID="$("$py" - <<'PY' | tail -n 1
+W2_SOURCE_ID="$(TORCH_DEVICE_BACKEND_AUTOLOAD=0 "$py" - <<'PY' | tail -n 1
 import hashlib, os, subprocess, sys
 from pathlib import Path
-import torch, torch_npu
+from importlib.metadata import version
+import torch
 h = hashlib.sha256()
 for path in sorted(Path('deepgemm').rglob('*')):
     if path.suffix in ('.hpp', '.h', '.cpp', '.py') and 'build' not in path.parts and 'stubs' not in path.parts:
         h.update(str(path).encode())
         h.update(path.read_bytes())
-h.update(str((sys.version, torch.__version__, torch_npu.__version__, torch.compiled_with_cxx11_abi(),
+h.update(str((sys.version, torch.__version__, version('torch-npu'), torch.compiled_with_cxx11_abi(),
               os.environ['ASCEND_HOME_PATH'])).encode())
 for cc in [os.environ.get('CXX', 'c++'), os.environ['ASCEND_HOME_PATH']+'/bin/bisheng']:
     h.update(subprocess.check_output([cc, '--version']))
@@ -48,7 +61,7 @@ export DG_JIT_CACHE_DIR="$root/.run/jit-$W2_SOURCE_ID"
 mkdir -p "$DG_JIT_CACHE_DIR"
 if [[ "$task" == build || ! -f .run/source-id || "$(cat .run/source-id)" != "$W2_SOURCE_ID" ]] ||
    ! compgen -G 'deepgemm/deep_gemm/_C*.so' > /dev/null; then
-    (cd deepgemm && "$py" setup.py build_ext --inplace --force)
+    (cd deepgemm && TORCH_DEVICE_BACKEND_AUTOLOAD=0 "$py" setup.py build_ext --inplace --force)
     printf '%s\n' "$W2_SOURCE_ID" > .run/source-id
 fi
 export W2_REVISION="$(git rev-parse HEAD 2>/dev/null || echo archive)"

@@ -1,25 +1,36 @@
 # M2 MegaMoE W2A8 Decode · Ascend 950DT EP8
 
-当前版本供内网首轮验证。两层路由专家在 HBM 保持 INT2，AIV0 在片上解包，Cube 做 MXFP8 乘法，AIV1 负责 Dispatch、激活量化和回传。共享专家用 W8A8，两个投影用 BF16。此目录是独立算子和测试工程，未修改仓库现有 K3 服务或 KV Cache 路径。
+本版优先使用项目自定义 MXFP2。两个路由专家矩阵在 HBM 保持 2 bit，AIV0 在片上直接展开为 E4M3，Cube 做 MXFP8 × MXFP8，AIV1 负责 Dispatch、激活量化和回传。共享专家用 W8A8，两个投影用 BF16。此目录是独立算子和测试工程，未修改仓库现有 K3 服务或 KV Cache 路径。
 
-已通过 CPU 布局、接口和流水模拟测试。尚未在目标环境进行 Bisheng 编译、跨卡精度或时延验证。实际 checkpoint 的码表和 scale 仍需与下文核对。
+已通过 16 项 CPU 检查、主机扩展构建，以及 CANN 9.3、dav-3510 的 12 组离线编译、链接和 AIC/AIV 元数据检查。尚未执行 NPU 跨卡精度、图重放或时延验证。实际 checkpoint 的编码和 scale 仍需核对。
 
-## 内网首次运行
+## 离线验证和构建
 
 将整个 `megamoe-w2a8` 目录带入内网即可。构建所需的 DeepGEMM、DeepJIT 和 magic_enum 源码已固定在 [deepgemm](deepgemm/UPSTREAM.md)。运行器不访问网络，不安装或替换环境中的 deep_gemm。
 
-预期使用单机 8 张已分配的 950DT（每卡 32 AIC），Linux aarch64、CANN 9.3 工具链及配套 HCCL、Python 3.10+、torch、torch_npu、setuptools 和支持 C++20 `<format>` 的宿主编译器。先加载机器上的 CANN 环境并核对可见卡。为便于上游 JIT 调用编译器，解压目录避免空格。
+构建主机扩展需要 Linux aarch64、CANN 9.3 工具链及配套 HCCL、Python 3.10+、torch、torch_npu、setuptools 和支持 C++20 `<format>` 的宿主编译器。先加载机器上的 CANN 环境。未设置 `CC` 和 `CXX` 且系统编译器缺少 `<format>` 时，脚本会在 aarch64 上优先选用 CANN 自带的 HCC 和对应的 libstdc++，仅在本次脚本进程内生效。为便于上游 JIT 调用编译器，解压目录避免空格。
 
 ```bash
 cd megamoe-w2a8
-npu-smi info
 bash run.sh cpu
-bash run.sh smoke
+bash run.sh compile
+bash run.sh build
 ```
 
 - `cpu` 只需 CPU PyTorch 和 C++20。测试实际 SIMD 解包和 AIV0 代码，用同步内存操作模拟搬运和事件，比较 32 个核的供数与计算顺序。该测试无法验证片上并发、设备编译或跨卡可见性。
+- `compile` 仅需 Python 标准库和 CANN 工具链。提取主机 JIT 的源码模板，按 M=64、65、129，MXFP2、INT2 和两种回传策略离线生成 12 个特化。检查 Bisheng 编译、链接及混合核元数据，详情见 `.run/offline/*/summary.json`。不加载内核，不初始化设备。
+- `build` 构建本目录的 Python 主机扩展。结果位于 `deepgemm/build`、`deepgemm/deep_gemm/_C*.so` 和 `.run/`。运行时仍会在首次调用时 JIT。
+
+## 可选 EP8 验证
+
+以下命令需要单机 8 张已分配的 950DT（每卡 32 AIC）。先核对可见卡和进程占用。默认用自定义 MXFP2，旧版二补码可用 `--weight-format int2` 单独选择。
+
+```bash
+npu-smi info
+bash run.sh smoke
+```
+
 - `smoke` 自动构建本目录扩展，启动 8 个进程，按 M=1、64、65、129 触发三种低延迟派发配置。每个输入先跑预展开 W8 对照，再跑 W2。第一次有 JIT 耗时。
-- 仅需强制重建主机扩展时执行 `bash run.sh build`。JIT 位于首次调用。构建输出在本目录的 `deepgemm/build`、`deepgemm/deep_gemm/_C*.so` 和 `.run/`。
 - 只定位一条路径时执行 `DG_JIT_PRINT_COMPILER_COMMAND=1 bash run.sh smoke --sizes 1 --modes serial`，确认后再加入 `stream` 和 `fused`。发生挂起时保留首个错误、各 rank 日志、设备型号和触发的 M。
 
 ## 精度和性能
@@ -36,7 +47,7 @@ bash run.sh perf --sizes 8 64 128 --patterns hot sparse --compare-burst --sample
 
 | 比较项 | 保持不变的条件 | 检验目标 |
 | --- | --- | --- |
-| `w2_stream` 和 `w8_stream` | 同一组整数、scale、输入和路由，均用辅流 | 在线解包、核间分工和权重流量的综合影响 |
+| `w2_stream` 和 `w8_stream` | 同一组解码值、scale、输入和路由，均用辅流 | 在线解包、核间分工和权重流量的综合影响 |
 | `w2_stream` 和 `w2_serial` | 同一个 W2 专家主核 | 输入准备的双流收益 |
 | `w2_fused` 和 `w2_serial` | 同一个 W2 专家主核 | 原生融合入口收益 |
 | `w2_burst_stream` 和 `w2_stream` | W2 布局与输入流一致 | 拉取完成后的第二次回传尝试 |
@@ -47,9 +58,18 @@ bash run.sh perf --sizes 8 64 128 --patterns hot sparse --compare-burst --sample
 
 ## 权重和模型调用
 
-- 路由输入支持原始 `int8` 值域 [-2, 1]，或 `dg.pack_int2` 生成的行优先 `uint8`。按 K 每字节存四个二补码，低两位在先，码 0、1、2、3 对应 0、1、−2、−1。零点固定为 0。不同码本、非零 zero point、INT8 激活或任意浮点 scale 需要另外适配。
-- 每 32 个 K 元素共用一个 UE8M0 缩放因子，每对相邻指数按小端组成 int16。值 255 拒绝。权重解包直接产生整数对应的 E4M3 字节，无额外指数补偿。
-- 每个 rank 按全局 ID 顺序持有连续的 64 个专家。Linear1 的 N 前半为 gate，后半为 up。下表使用未压缩的逻辑 shape，行优先 INT2 输入将权重最后一维除以 4。推荐先在 CPU 完成一次转换，再将结果拷到目标 NPU。
+两种格式共用 `uint8` 存储和 K32 共享指数。自定义 MXFP2 仅表示本项目的 1∶4 对称码本。加载时应按 checkpoint 元数据选择模式，并在变换和 SymmBuffer 中使用同一 `mma_type`。已打包的字节本身无法区分两种编码。
+
+| 模式 | 00 | 01 | 10 | 11 | E4M3 查表常量（小端） |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `fp8xmxfp2+fp8xmxfp2` | +0.5 | +2 | −0.5 | −2 | `0xc0b04030` |
+| `fp8xint2+fp8xint2` | 0 | +1 | −2 | −1 | `0xb8c03800` |
+
+- `dg.quantize_mxfp2(weight)` 离线处理 CPU 浮点权重，返回行优先的 packed 和 scale。沿 K 每 32 个元素共享一个 UE8M0，重建值为码值乘以 `2**(scale_byte-127)`。相邻的两个指数按小端合为 int16，255 为保留值。算子直接使用原始指数，无额外偏移。合计每个权重 2.25 bit，未计对齐。
+- 每组从 `floor(log2(amax/2))` 附近的 −3 到 +4 搜索整数指数，并以重建平方误差最小为准。给定尺度 s，幅值大于 1.25s 时取 2s，否则取 0.5s。码本没有零，原始零的符号由位置散列决定，全零组用最小指数 −127。需要精确保零的稀疏模型应单独评估。
+- 有现成码时，用 `dg.pack_mxfp2(codes)` 打包值域 0～3 的 uint8 索引，每字节第一个码放在低两位。`dg.unpack_mxfp2(packed)` 返回未乘 scale 的码值，`dg.dequantize_mxfp2(packed, sf)` 恢复 FP32 权重。转换已有 MXFP4 包时须先还原原值并重新选指数和码。
+- 老接口 `dg.transform_w2a8_weights` 省略 `weight_format` 时仍按 INT2 接收 int8 或已打包 uint8。自定义格式可显式传 `weight_format="mxfp2"`，或如下面的示例统一使用 `mma_type`。
+- 每个 rank 按全局 ID 顺序持有连续的 64 个专家。Linear1 的 N 前半为 gate，后半为 up。下表使用未压缩的逻辑 shape，行优先 packed W2 输入将权重最后一维除以 4。推荐先在 CPU 完成一次转换，再将结果拷到目标 NPU。
 
 | 张量 | 逻辑权重 | scale (int16) |
 | --- | --- | --- |
@@ -64,10 +84,14 @@ import torch
 import torch_npu
 import deep_gemm as dg
 
-w2 = 'fp8xint2+fp8xint2'
+# 原始 CPU 浮点权重按 rank 分片。若已有同格式的 packed 和 sf，直接使用。
+w2 = dg.MXFP2_W2A8
+q1, sf1 = dg.quantize_mxfp2(gate_up_weight)
+q2, sf2 = dg.quantize_mxfp2(down_weight)
 buf = dg.SymmBuffer(ep_group, 512, 4096, 12, 1536, 1536, num_shared_experts=1,
                     mma_type=w2, activation='situglu', m2_projected=True)
-routed = dg.transform_w2a8_weights((q1, sf1), (q2, sf2))
+routed = dg.transform_weights_for_mega_moe((q1, sf1), (q2, sf2),
+                                          mma_type=w2, activation='situglu')
 routed = tuple(tuple(t.npu() for t in pair) for pair in routed)
 shared = dg.transform_weights_for_mega_moe((sw1, ss1), (sw2, ss2),
                                           mma_type='fp8xfp8+fp8xfp8', activation='situglu')
@@ -85,7 +109,7 @@ out = dg.m2_mega_moe(x, ids, gates, down, up, *routed, *shared, buf,
 ## 内核审查位置
 
 - [离线打包](deepgemm/deep_gemm/mega/w2.py) 将 K32 NZ 顺序的四个连续 256 字节向量按列压成一个向量。每卡两层路由权重载荷为 108 MiB，另有 13.5 MiB scale。
-- [Ascend C SIMD](deepgemm/deep_gemm/include/deep_gemm/simd/w2_decode.hpp) 用寄存器查表直接输出 E4M3 NZ，避免整层展开写回 GM。
+- [Ascend C SIMD](deepgemm/deep_gemm/include/deep_gemm/simd/w2_decode.hpp) 的查表值由 JIT 模板常量决定，INT2 与 MXFP2 使用独立缓存键。寄存器查表直接输出 E4M3 NZ，无需 FP4 中间缓冲或整层展开写回 GM。
 - [设备主核](deepgemm/deep_gemm/include/deep_gemm/mega_moe.hpp) 的 `aiv0_w2_decode_pipeline` 使用三槽 16 KiB 预取、两槽 64 KiB 展开区和三槽 L1B。每个 N256 块按 K256 处理六次。AIV0、AIC 和 AIV1 使用相同调度参数，W2 关闭 W8 专用的 AIV0 激活协助。AIV1 交错推进拉取、激活和就绪行回传。可选的 `w2_return_burst` 仅在拉取完成且后处理本轮未前进时再尝试一次回传，沿用原来的发布、回收和最终归并屏障。
 - [主机派发](deepgemm/csrc/jit_kernels/mega_moe.hpp) 固定 W2 的低延迟模板，M≤64 用行均衡，65～128 用按目的卡回传，其余 M 走普通低延迟调度。这些边界沿用 M2 分支，尚未按 W2 性能重新选点。
 - [双流入口](deepgemm/deep_gemm/mega/inference.py) 在主流降维及量化期间让辅流准备路由 ID、权重和共享输入，两流在专家主核前汇合。共享专家计算继续在融合主核内执行。

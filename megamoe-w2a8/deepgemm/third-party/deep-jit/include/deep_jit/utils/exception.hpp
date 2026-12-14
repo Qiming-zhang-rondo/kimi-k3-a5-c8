@@ -1,6 +1,8 @@
 #pragma once
 
+#if __has_include(<elfutils/libdwfl.h>)
 #include <elfutils/libdwfl.h>
+#endif
 
 #include <array>
 #include <cstdint>
@@ -25,6 +27,7 @@ struct DwflApi {
         std::string file_line = "??:0";
     };
 
+#if __has_include(<elfutils/libdwfl.h>)
     void* handle = nullptr;
     decltype(&::dwfl_begin) dwfl_begin = nullptr;
     decltype(&::dwfl_linux_proc_report) dwfl_linux_proc_report = nullptr;
@@ -95,6 +98,12 @@ struct DwflApi {
         }
         return result;
     }
+#else
+    // Minimal CANN build environments may ship libdw without its headers.
+    // Retain dladdr + demangling in that case, omitting only file/line lookup.
+    void refresh() const {}
+    FrameInfo find(std::uintptr_t) const { return {}; }
+#endif
 };
 
 inline bool is_python_frame(const Dl_info& info) {

@@ -44,6 +44,11 @@ static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltyp
     return (value + divisor - 1) / divisor;
 }
 
+// Four little-endian E4M3 bytes indexed by 00,01,10,11. Keep the exact
+// values in the JIT key. Zero means the weights are not W2.
+constexpr uint32_t kMxFp2Lut = 0xc0b04030u;  // +0.5,+2,-0.5,-2 (project format)
+constexpr uint32_t kInt2Lut = 0xb8c03800u;   // 0,+1,-2,-1
+
 // Fixed shape and registered token capacity
 struct Config {
     uint32_t num_ranks;
@@ -59,7 +64,7 @@ struct Config {
     bool shared_w8a8 = false;  // Separate FP8 shared input alongside routed FP4
     bool routed_w8a8 = false;
     bool m2_projected = false;
-    bool routed_w2a8 = false;  // INT2 in GM, exact E4M3 tiles in L1B
+    uint32_t w2_lut = 0;  // Packed in GM, exact E4M3 tiles in L1B
     const bool combine_shared = num_shared_experts > 0 and not m2_projected;
     const uint32_t shared_hidden = m2_projected ? 3072 : hidden;
     constexpr bool shared_l1_fp4() const { return linear1_fp4 and not shared_w8a8; }
