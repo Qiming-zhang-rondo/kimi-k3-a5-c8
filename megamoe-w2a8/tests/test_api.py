@@ -248,7 +248,7 @@ class TestForward(unittest.TestCase):
 
     def test_auto_specialization(self):
         select = self.dg._select_w2_variant
-        for m, expected in ((0, 'mask'), (1, 'mask'), (64, 'mask'), (65, 'table'),
+        for m, expected in ((0, 'wide'), (1, 'mask'), (64, 'mask'), (65, 'table'),
                             (511, 'table'), (512, 'wide'), (1024, 'wide'), (1025, 'base'), (4096, 'base')):
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False), expected)
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', True), 'base')

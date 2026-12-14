@@ -26,6 +26,9 @@ def _select_w2_variant(mma_type, rows, variant, burst):
         return variant
     if mma_type != MXFP2_W2A8 or burst or rows > 1024:
         return 'base'
+    # Zero local rows can still mean many expert rows from other ranks.
+    if rows == 0:
+        return 'wide'
     return 'mask' if rows <= 64 else ('table' if rows < 512 else 'wide')
 
 
@@ -377,8 +380,9 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
 
     For W2 decode, w2_return_burst=True allows one extra nonblocking return
     attempt after dispatch when no epilogue progressed in this iteration.
-    'auto' selects 'mask' up to M=64, 'table' at 65..511 and 'wide' at 512..1024 for
-    MXFP2, with the original path elsewhere. 'mask' folds the bit shifts
+    'auto' selects 'mask' at M=1..64, 'table' at 65..511 and 'wide' at 512..1024 for
+    MXFP2. An empty source also runs 'wide' to return other ranks' rows.
+    Larger batches keep the original path. 'mask' folds the bit shifts
     into integer coefficients. 'flow' also distributes sparse pulls,
     rotates FIX buffers, and batches returns. 'table' adds a SiTUGLU
     activation lookup only for betas (10, 10). 'wide' batches up to eight

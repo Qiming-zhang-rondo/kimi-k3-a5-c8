@@ -58,17 +58,21 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool overlap_shared_dispatch = not is_low_latency and fp4_routed_fp8_shared and config.num_shared_experts == 1 and
         not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;
     // Row ownership and the dispatch-ready count are local to each rank.
-    const bool balance_decode_rows = config.m2_projected and is_low_latency and args.num_tokens <= 64;
+    // With no source tokens the local experts can still receive a full batch.
+    // Use the regular peer template for wide. Its independent pull and return
+    // owners must not use the short-batch shared-owner skip mask.
+    const bool receive_only = args.num_tokens == 0 and args.w2_variant == 26;
+    const bool balance_decode_rows = config.m2_projected and is_low_latency and args.num_tokens <= 64 and not receive_only;
     // Keep rows for a destination contiguous on the rank that computes the expert.
     const bool default_peer_return = config.m2_projected and is_low_latency and config.num_ranks == 8 and
         config.num_experts == 512 and config.num_topk == 12 and config.num_shared_experts == 1 and
         args.num_tokens > 64 and args.num_tokens <= 128;
     // Derive the runtime JIT dispatch from the same policy used by the
     // kernel. Only W2 policies extend the 65..128 baseline interval.
-    const bool peer_return = (args.w2_variant >= 24 and args.w2_variant <= 26)
+    const bool peer_return = receive_only or ((args.w2_variant >= 24 and args.w2_variant <= 26)
         ? mega_moe::W2Policy<24>::peer_return(args.num_tokens, default_peer_return)
         : (args.w2_variant == 10 or args.w2_variant == 14 or args.w2_variant == 16)
-            ? mega_moe::W2Policy<10>::peer_return(args.num_tokens, default_peer_return) : default_peer_return;
+            ? mega_moe::W2Policy<10>::peer_return(args.num_tokens, default_peer_return) : default_peer_return);
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
