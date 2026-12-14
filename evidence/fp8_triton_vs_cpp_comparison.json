@@ -1,0 +1,69 @@
+{
+  "comparison_date": "2026-12-14",
+  "machine": "2004 (10.83.63.148), NPU:0, Ascend950DT_9582",
+  "test_parameters": {
+    "keys": 4096,
+    "queries": 4,
+    "heads": 64,
+    "topk": 2048,
+    "rope_dim": 64,
+    "batch": 1,
+    "timing_mode": "graph",
+    "iterations": 20,
+    "warmup": 5
+  },
+  "triton_hot_fused_26e9dc4": {
+    "test_file": "kv-hot-fused/hotkv/test_kv_hot_fused_a5.py",
+    "version": "kv-hot-fused-a5-v3",
+    "reader": "triton_fused_c4_c8",
+    "status": "MEASURED",
+    "results": [
+      {
+        "name": "baseline_w0",
+        "read_us": 82.60,
+        "write_plus_read_us": 88.37,
+        "l2": 0.1011
+      },
+      {
+        "name": "baseline_w128",
+        "read_us": 2820.94,
+        "write_plus_read_us": 2835.83,
+        "ratio_vs_w0": 32.09,
+        "l2": 0.0967
+      },
+      {
+        "name": "alg2_max7_w0",
+        "read_us": 82.78,
+        "write_plus_read_us": 88.67,
+        "l2": 0.0813
+      },
+      {
+        "name": "alg2_max7_w128",
+        "read_us": 2820.92,
+        "write_plus_read_us": 2835.20,
+        "ratio_vs_w0": 31.99,
+        "l2": 0.0791
+      }
+    ]
+  },
+  "cpp_so_8e1534a": {
+    "test_file": "experimental/single_pass/run_batched_smoke.py",
+    "library": "/tmp/hot128_serving/reader-build-p-nopack/libqsfa_recent128_direct.so",
+    "kernel": "batched_kv_split4",
+    "gate_status": "DEVICE_BATCHED_READER_SELECTED_CASES_VALIDATED",
+    "gate_cases": "16/16",
+    "markers": {
+      "QsfaBatchedKvSplitNoPackLargeTEnabled": 1,
+      "QsfaBatchedKvSplitNoPackAbiVersion": 3,
+      "QsfaBatchedKvSplitTagPrefetchEnabled": 1,
+      "QsfaBatchedServingNoPackMaxAic": 32
+    },
+    "historical_performance_note": "C++ NoPack reader device time ~80.61us (combined), faster than native C4 82.74us, measured on same A5 hardware (see PERF_REPAIR_507015.md and PERFORMANCE_NOW.md for full history)"
+  },
+  "key_finding": {
+    "triton_w128_read_us": 2820.94,
+    "cpp_so_reader_us": 80.61,
+    "gap_factor": 35.0,
+    "conclusion": "The Triton-based triton_fused_c4_c8 reader (branch glm/recent128-fp8-1214, commit 26e9dc4) runs the W128 hot-window read path ~35x slower than the existing C++ NoPack reader. The C++ reader with NoPack large-T, tag prefetch, and direct query loading already achieves near-parity with native C4. The Triton prototype needs either significant optimization or should defer to the C++ .so for production hot-window reads."
+  }
+}
