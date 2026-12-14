@@ -52,6 +52,9 @@ struct Reader {
     bool recentRouteActive = true;
     uint32_t recentHotMask = 0;
     std::array<int64_t, 32> recentTileSlots{};
+    uint8_t recentHotRows[32];
+    uint32_t recentHotCount = 0;
+    // RECORD
     // READER
 };
 """
@@ -77,11 +80,15 @@ int main() {
                           mode == RANDOM ? rng() : 0xffffffffu;
         r.recentRouteActive = mode != RANDOM || rep % 2 == 0;
         unsigned hits = 0;
+        const uint32_t mask = r.recentHotMask;
+        r.recentHotMask = 0;
+        r.recentHotCount = 0;
         for (int row = 0; row < rows; ++row) {
             unsigned slot = mode == DUPLICATE ? first : mode == SHUFFLED ? rng() % 256 :
                             (first + row) % 256;
-            r.recentTileSlots[row] = slot;
-            if (!r.recentRouteActive || !(r.recentHotMask & (1u << row))) continue;
+            if (!r.recentRouteActive || !(mask & (1u << row))) continue;
+            r.RecordBHotRow(row, slot);
+            assert(r.recentHotRows[hits] == row && r.recentHotCount == hits + 1);
             ++hits;
             for (int d = 0; d < 576; ++d) {
                 want[(d / 16 * 33 + row) * 16 + d % 16] =
@@ -108,14 +115,16 @@ class TestBReader(unittest.TestCase):
         self.assertIn("#define GLM_B_COALESCE_ROPE 1", (BASE / "glm_b_early.asc").read_text())
         source = HEADER.read_text()
         start = source.index("::ReadRecentHotRows(") + 2
+        pos = source.index("void RecordBHotRow(")
+        record = source[pos:source.index("\n    }", pos) + 6]
         method = "void " + source[start:source.index("\n}", start) + 2]
         with tempfile.TemporaryDirectory() as tmp:
             src, exe = Path(tmp) / "test.cpp", Path(tmp) / "test"
-            src.write_text(MOCK.replace("// READER", method) + CASES)
+            src.write_text(MOCK.replace("// RECORD", record).replace("// READER", method) + CASES)
             for enabled in (0, 1):
                 with self.subTest(coalesced=enabled):
                     subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(BASE),
-                                    f"-DGLM_B_COALESCE_ROPE={enabled}", str(src), "-o", str(exe)],
+                                    f"-DGLM_B_COALESCE_ROPE={enabled}", f"-DGLM_B_SPARSE_ROWS={enabled}", str(src), "-o", str(exe)],
                                    check=True)
                     subprocess.run([str(exe)], check=True)
 

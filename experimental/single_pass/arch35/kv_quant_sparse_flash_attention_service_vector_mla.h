@@ -42,6 +42,9 @@
 #if GLM_B_COALESCE_ROPE && GLM_FP8_RECENT
 #error "GLM BF16 coalesced RoPE requires a BF16 ring"
 #endif
+#ifndef GLM_B_SPARSE_ROWS
+#define GLM_B_SPARSE_ROWS 0
+#endif
 #ifndef QSFA_RECENT_KV_SPLIT
 #define QSFA_RECENT_KV_SPLIT 0
 #endif
@@ -444,6 +447,18 @@ private:
     int64_t recentQueryFirst = 0;
     int64_t recentTileSlots[QSFA_RECENT_LOAD_ROWS];
     uint32_t recentHotMask = 0;
+#if GLM_B_SPARSE_ROWS
+    // Record rows at routing time. Keep the mask for the C4 vector decoder.
+    static_assert(QSFA_RECENT_ROUTE_FAST_PAIR && !GLM_FP8_RECENT, "BF16 fast pair only");
+    uint8_t recentHotRows[QSFA_RECENT_LOAD_ROWS];
+    uint32_t recentHotCount = 0;
+    __aicore__ inline void RecordBHotRow(uint32_t row, int64_t slot)
+    {
+        recentTileSlots[row] = slot;
+        recentHotRows[recentHotCount++] = static_cast<uint8_t>(row);
+        recentHotMask |= uint32_t(1) << row;
+    }
+#endif
     __aicore__ inline void PrepareRecentQuery(const RunInfo &runInfo, const ConstInfo &constInfo);
     __aicore__ inline int64_t ResolveRecentHotSlot(int64_t token);
     __aicore__ inline void ReadRecentHotRows(LocalTensor<Q_T> kvNz, int64_t rows);
@@ -660,22 +675,30 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t Recent128QSFAVectorService<T
                 const int64_t firstOffset = keyOffset0 < 0 ? keyOffset1 :
                     (swapPair ? keyOffset1 : keyOffset0);
                 if (firstSlot >= 0) {
+#if GLM_B_SPARSE_ROWS
+                    RecordBHotRow(startRow, firstSlot);
+#else
                     recentTileSlots[startRow] = firstSlot;
 #if GLM_FP8_RECENT
                     StageFp8(kvInUb, startRow, firstSlot);
 #endif
                     recentHotMask |= uint32_t(1) << startRow;
+#endif
                 } else {
                     CopyInSingleKv(kvInUb, startRow, firstOffset, combineBytes);
                 }
                 if (count == 2) {
                     const int64_t secondSlot = swapPair ? slot0 : slot1;
                     if (secondSlot >= 0) {
+#if GLM_B_SPARSE_ROWS
+                        RecordBHotRow(startRow + 1, secondSlot);
+#else
                         recentTileSlots[startRow + 1] = secondSlot;
 #if GLM_FP8_RECENT
                         StageFp8(kvInUb, startRow + 1, secondSlot);
 #endif
                         recentHotMask |= uint32_t(1) << (startRow + 1);
+#endif
                     } else {
                         CopyInSingleKv(kvInUb, startRow + 1,
                             swapPair ? keyOffset0 : keyOffset1, combineBytes);
@@ -964,10 +987,15 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::ReadRecentHotRows(LocalTensor<Q_T> kv
         return;
     }
 #endif
+#if GLM_B_SPARSE_ROWS
+    for (uint32_t hit = 0; hit < recentHotCount; ++hit) {
+        const int64_t row = recentHotRows[hit];
+#else
     for (int64_t row = 0; row < rows; ++row) {
         if (!(recentHotMask & (uint32_t(1) << row))) {
             continue;
         }
+#endif
         const int64_t slot = recentTileSlots[row];
 #if !GLM_FP8_RECENT
         p.blockCount = 32;
@@ -1609,6 +1637,9 @@ __aicore__ inline void Recent128QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseK
         int64_t dealRow = 0;
 #if QSFA_RECENT_ROUTE_HOT
         recentHotMask = 0;
+#if GLM_B_SPARSE_ROWS
+        recentHotCount = 0;
+#endif
 #endif
         // 1、copy kv in, gm ->ub
         LocalTensor<KV_T> kvInUb = stage0InQue.AllocTensor<KV_T>();
