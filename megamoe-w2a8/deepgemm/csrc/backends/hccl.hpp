@@ -2,6 +2,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -63,8 +66,7 @@ public:
         DJ_HOST_ASSERT(num_bytes > 0);
         DJ_HOST_ASSERT(num_ranks > 0 and rank_idx < num_ranks);
 
-        HcclComm comm = nullptr;
-        DG_HCCL_CHECK(HcclCommGetHandleWithName(group_name.c_str(), &comm));
+        HcclComm comm = lookup_comm(group_name, rank_idx, num_ranks);
         auto& pool = get_pool();
         std::lock_guard lock(pool.mutex);
         HCCLSymmetricBuffer* selected = nullptr;
@@ -91,6 +93,13 @@ public:
             symmetric_buffer->urma.reset();
             symmetric_buffer->leased = false;
         });
+    }
+
+    // Diagnostic only. Run in a separate group/process from registered-buffer tests.
+    static uint32_t probe_channels(const std::string& name, uint32_t rank, uint32_t size) {
+        DJ_HOST_ASSERT(size > 1 and rank < size);
+        auto comm = lookup_comm(name, rank, size);
+        return acquire_channels(comm, rank, size, nullptr, "bare", 0).size();
     }
 
     HCCLSymmetricBuffer(const HCCLSymmetricBuffer&) = delete;
@@ -120,36 +129,18 @@ private:
         // NOTES: Ranks must match process-wide registration order, including subgroup allocations
         static std::atomic<uint32_t> next_tag_idx = 0;
         memory_tag = "deep_gemm_mega_moe_" + std::to_string(next_tag_idx.fetch_add(1));
+        if (trace())
+            std::fprintf(stderr, "DG_HCCL rank=%u stage=register tag=%s bytes=%llu\n",
+                         rank_idx, memory_tag.c_str(), static_cast<unsigned long long>(num_bytes));
         DG_HCCL_CHECK(HcclCommMemReg(comm, memory_tag.c_str(), &memory, &memory_handle));
 
         peer_ptrs[rank_idx] = reinterpret_cast<uint64_t>(buffer);
         if (num_ranks == 1)
             return;
 
-        uint32_t* layers = nullptr;
-        uint32_t num_layers = 0;
-        DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
-        DJ_HOST_ASSERT(num_layers > 1, "UBMEM requires network layer 1; got {} layers", num_layers);
-        const uint32_t layer = layers[1];
-
-        std::vector<HcclChannelDesc> descriptors;
-        descriptors.reserve(num_ranks - 1);
-        for (uint32_t peer_rank_idx = 0; peer_rank_idx < num_ranks; ++peer_rank_idx) {
-            if (peer_rank_idx == rank_idx)
-                continue;
-            descriptors.push_back(make_peer_descriptor(
-                comm, layer, rank_idx, peer_rank_idx, &memory_handle));
-        }
-
-        std::vector<ChannelHandle> channels(descriptors.size(), 0);
-        DG_HCCL_CHECK(HcclChannelAcquire(
-            comm,
-            CommEngine::COMM_ENGINE_AIV,
-            descriptors.data(),
-            static_cast<uint32_t>(descriptors.size()),
-            channels.data()));
-
-        for (uint32_t idx = 0; idx < descriptors.size(); ++idx) {
+        const auto channels = acquire_channels(comm, rank_idx, num_ranks, &memory_handle, memory_tag, num_bytes);
+        for (uint32_t idx = 0; idx < channels.size(); ++idx) {
+            const uint32_t peer = idx < rank_idx ? idx : idx + 1;
             uint32_t num_remote_memories = 0;
             CommMem* remote_memories = nullptr;
             char** memory_tags = nullptr;
@@ -164,14 +155,21 @@ private:
             for (uint32_t memory_idx = 0; memory_idx < num_remote_memories; ++memory_idx) {
                 if (memory_tags[memory_idx] == nullptr or memory_tag != memory_tags[memory_idx])
                     continue;
-                DJ_HOST_ASSERT(remote_memories[memory_idx].size == num_bytes);
-                peer_ptrs[descriptors[idx].remoteRank] =
+                DJ_HOST_ASSERT(remote_memories[memory_idx].size == num_bytes and
+                               remote_memories[memory_idx].addr != nullptr,
+                               "Invalid UBMEM region rank={} peer={} tag={} bytes={}",
+                               rank_idx, peer, memory_tag, num_bytes);
+                peer_ptrs[peer] =
                     reinterpret_cast<uint64_t>(remote_memories[memory_idx].addr);
                 found = true;
                 break;
             }
-            DJ_HOST_ASSERT(found);
+            DJ_HOST_ASSERT(found, "Missing UBMEM mapping rank={} peer={} tag={} count={}",
+                           rank_idx, peer, memory_tag, num_remote_memories);
         }
+        if (trace())
+            std::fprintf(stderr, "DG_HCCL rank=%u stage=mapped tag=%s peers=%u\n",
+                         rank_idx, memory_tag.c_str(), num_ranks - 1);
     }
 
     // HcclCommMemReg has no matching HCCL unregister API. Keep registered allocations alive
@@ -181,41 +179,123 @@ private:
         return *pool;
     }
 
-    static HcclChannelDesc make_peer_descriptor(
-        HcclComm comm,
-        uint32_t layer,
-        uint32_t rank_idx,
-        uint32_t peer_rank_idx,
-        HcclMemHandle* memory_handle) {
-        CommLink* links = nullptr;
-        uint32_t num_links = 0;
-        DG_HCCL_CHECK(HcclRankGraphGetLinks(
-            comm, layer, rank_idx, peer_rank_idx, &links, &num_links));
+    static bool trace() {
+        const char* value = std::getenv("DG_HCCL_TRACE");
+        return value and std::string_view(value) == "1";
+    }
 
-        for (uint32_t link_idx = 0; link_idx < num_links; ++link_idx) {
-            const auto& link = links[link_idx];
-            if (link.linkAttr.linkProtocol != COMM_PROTOCOL_UB_MEM)
-                continue;
+    static HcclComm lookup_comm(const std::string& name, uint32_t rank, uint32_t size) {
+        HcclComm comm = nullptr;
+        DG_HCCL_CHECK(HcclCommGetHandleWithName(name.c_str(), &comm));
+        DJ_HOST_ASSERT(comm != nullptr);
+        uint32_t actual_rank = 0, actual_size = 0;
+        DG_HCCL_CHECK(HcclGetRankId(comm, &actual_rank));
+        DG_HCCL_CHECK(HcclGetRankSize(comm, &actual_size));
+        DJ_HOST_ASSERT(actual_rank == rank and actual_size == size,
+                       "HCCL rank/size mismatch {}/{} expected {}/{}", actual_rank, actual_size, rank, size);
+        return comm;
+    }
 
-            HcclChannelDesc descriptor;
-            DG_HCCL_CHECK(HcclChannelDescInit(&descriptor, 1));
-            descriptor.remoteRank = peer_rank_idx;
-            descriptor.channelProtocol = link.linkAttr.linkProtocol;
-            descriptor.localEndpoint.protocol = link.srcEndpointDesc.protocol;
-            descriptor.localEndpoint.commAddr = link.srcEndpointDesc.commAddr;
-            descriptor.localEndpoint.loc = link.srcEndpointDesc.loc;
-            descriptor.remoteEndpoint.protocol = link.dstEndpointDesc.protocol;
-            descriptor.remoteEndpoint.commAddr = link.dstEndpointDesc.commAddr;
-            descriptor.remoteEndpoint.loc = link.dstEndpointDesc.loc;
-            descriptor.notifyNum = 3;
-            descriptor.memHandles = memory_handle;
-            descriptor.memHandleNum = 1;
-            return descriptor;
+    static std::vector<ChannelHandle> acquire_channels(
+        HcclComm comm, uint32_t rank, uint32_t size, HcclMemHandle* memory,
+        const std::string& tag, uint64_t bytes) {
+        const char* value = std::getenv("DG_HCCL_DESC");
+        const std::string_view mode = value ? value : "full";
+        DJ_HOST_ASSERT(mode == "full" or mode == "legacy" or mode == "minimal",
+                       "DG_HCCL_DESC must be full, legacy or minimal");
+        // Layer IDs are topology-dependent. A local peer can belong to
+        // several domains. Try its innermost domain first, as in CANN MoE.
+        std::vector<std::vector<uint32_t>> candidates(size);
+        if (mode != "minimal") {
+            uint32_t* layers = nullptr;
+            uint32_t count = 0;
+            DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &count));
+            DJ_HOST_ASSERT(layers and count > 0, "No UBMEM network layers");
+            if (mode == "legacy" or count == 1) {
+                const uint32_t index = mode == "legacy" ? 1 : 0;
+                DJ_HOST_ASSERT(index < count, "Legacy mode requires network layer 1");
+                for (auto& list : candidates)
+                    list.push_back(layers[index]);
+            } else {
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t* ranks = nullptr;
+                    uint32_t n = 0;
+                    DG_HCCL_CHECK(HcclRankGraphGetRanksByLayer(comm, layers[i], &ranks, &n));
+                    DJ_HOST_ASSERT(ranks or !n);
+                    for (uint32_t j = 0; j < n; ++j) {
+                        DJ_HOST_ASSERT(ranks[j] < size);
+                        candidates[ranks[j]].push_back(layers[i]);
+                    }
+                }
+            }
         }
 
-        DJ_HOST_ASSERT(false, "No UBMEM link from rank {} to peer {} on layer {} ({} links)",
-                       rank_idx, peer_rank_idx, layer, num_links);
-        return {};
+        // Compact peer order must match HcclChannelGetRemoteMems above.
+        const uint32_t count = size - 1;
+        std::vector<HcclChannelDesc> descriptors(count);
+        DG_HCCL_CHECK(HcclChannelDescInit(descriptors.data(), count));
+        for (uint32_t idx = 0; idx < count; ++idx) {
+            const uint32_t peer = idx < rank ? idx : idx + 1;
+            auto& desc = descriptors[idx];
+            desc.remoteRank = peer;
+            desc.channelProtocol = COMM_PROTOCOL_UB_MEM;
+            desc.memHandles = memory;
+            desc.memHandleNum = memory ? 1U : 0U;
+            // In minimal mode HCCL resolves both endpoints from the peer and protocol.
+            if (mode == "minimal")
+                continue;
+
+            const CommLink* selected = nullptr;
+            for (uint32_t layer : candidates[peer]) {
+                CommLink* links = nullptr;
+                uint32_t num_links = 0;
+                const auto rc = HcclRankGraphGetLinks(comm, layer, rank, peer, &links, &num_links);
+                for (uint32_t i = 0; rc == HCCL_SUCCESS and links and i < num_links; ++i) {
+                    if (links[i].linkAttr.linkProtocol == COMM_PROTOCOL_UB_MEM) {
+                        selected = &links[i];
+                        break;
+                    }
+                }
+                if (trace())
+                    std::fprintf(stderr, "DG_HCCL rank=%u stage=link peer=%u layer=%u links=%u selected=%d rc=%d\n",
+                                 rank, peer, layer, num_links, selected != nullptr, static_cast<int>(rc));
+                if (selected)
+                    break;
+                DJ_HOST_ASSERT(rc == HCCL_SUCCESS or layer != candidates[peer].back(),
+                               "HcclRankGraphGetLinks() failed: {} rank={} peer={} layer={}",
+                               static_cast<int>(rc), rank, peer, layer);
+            }
+            DJ_HOST_ASSERT(selected, "No UBMEM link rank={} peer={} candidate layers={}",
+                           rank, peer, candidates[peer].size());
+            const auto& link = *selected;
+            if (mode == "legacy") {
+                desc.localEndpoint.protocol = link.srcEndpointDesc.protocol;
+                desc.localEndpoint.commAddr = link.srcEndpointDesc.commAddr;
+                desc.localEndpoint.loc = link.srcEndpointDesc.loc;
+                desc.remoteEndpoint.protocol = link.dstEndpointDesc.protocol;
+                desc.remoteEndpoint.commAddr = link.dstEndpointDesc.commAddr;
+                desc.remoteEndpoint.loc = link.dstEndpointDesc.loc;
+                desc.notifyNum = 3;
+            } else {
+                // Dispatch/combine use workspace flags, so keep the SDK's zero notify count.
+                desc.localEndpoint = link.srcEndpointDesc;
+                desc.remoteEndpoint = link.dstEndpointDesc;
+            }
+        }
+
+        std::vector<ChannelHandle> channels(count, 0);
+        if (trace())
+            std::fprintf(stderr, "DG_HCCL rank=%u stage=acquire mode=%s tag=%s peers=%u notify=%u handles=%u\n",
+                         rank, mode.data(), tag.c_str(), count, descriptors[0].notifyNum, descriptors[0].memHandleNum);
+        const auto rc = HcclChannelAcquire(comm, COMM_ENGINE_AIV, descriptors.data(), count, channels.data());
+        if (trace())
+            std::fprintf(stderr, "DG_HCCL rank=%u stage=acquire_done tag=%s rc=%d\n",
+                         rank, tag.c_str(), static_cast<int>(rc));
+        // A failing collective may have succeeded on some ranks. Never retry in this communicator.
+        DJ_HOST_ASSERT(rc == HCCL_SUCCESS,
+                       "HcclChannelAcquire(AIV, UBMEM) failed: {} ({}) rank={} peers={} mode={} tag={} bytes={}",
+                       static_cast<int>(rc), HcclGetErrorString(rc), rank, count, mode, tag, bytes);
+        return channels;
     }
 };
 

@@ -1,6 +1,7 @@
 """Exercise the real Python forward with a recording stream and fake launch boundary."""
 from contextlib import contextmanager
 import importlib.util
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -71,6 +72,64 @@ class TestForward(unittest.TestCase):
         projection = torch.zeros(3072, 1536, dtype=torch.bfloat16)
         return self.dg.m2_mega_moe(torch.zeros(m, 3072, dtype=torch.bfloat16), self.ids, self.gates,
                                    projection, projection, (), (), (), (), self.buf, **kwargs)
+
+    def test_local_ipc_reuse_and_close_order(self):
+        group = SimpleNamespace(rank=lambda: 3, size=lambda: 8)
+        keys = [[i + 1] + [0] * 64 for i in range(8)]
+        events = self.events
+
+        class Window:
+            @staticmethod
+            def pid():
+                return 103
+
+            def __init__(self, rank, size, pids):
+                events.append(('export', rank, size, pids))
+
+            def key(self):
+                return keys[3]
+
+            def map_peers(self, rows):
+                self.rows = rows
+                events.append('map')
+
+            def close_peers(self):
+                events.append('peers')
+
+            def close_local(self):
+                events.append('local')
+
+        def gather(outputs, row, group):
+            rows = [[i, 100 + i, 2048] for i in range(8)] if row.numel() == 3 else keys
+            self.assertEqual(row.tolist(), rows[3])
+            for target, data in zip(outputs, rows):
+                target.copy_(tensor(data))
+
+        tensor = torch.tensor
+        self.dg._C._Ep8IpcWindow = Window
+        self.dg._C.SymmBuffer = lambda owner: SimpleNamespace(buffer=torch.empty(2048, dtype=torch.int8))
+        self.dg._C.get_symm_buffer_size_for_mega_moe = lambda *args: (2048, lambda h: [None] * 13)
+        self.dg.dist = SimpleNamespace(group=SimpleNamespace(WORLD=group), all_gather=gather,
+                                       barrier=lambda group: events.append('barrier'))
+        self.dg.torch.npu.current_device = lambda: 3
+        self.dg.torch.npu.synchronize = lambda: events.append('sync')
+        args = (group, 512, 64, 12, 1536, 1536)
+        with patch.dict(os.environ, LOCAL_RANK='3', LOCAL_WORLD_SIZE='8'), \
+                patch.object(torch, 'tensor', lambda row, dtype, device: tensor(row, dtype=dtype)):
+            owner = self.dg.SymmBuffer(*args, mma_type='fp8xfp8+fp8xfp8', m2_projected=True, local_ipc=True)
+            other = self.dg.SymmBuffer(*args, mma_type=self.dg.MXFP2_W2A8, m2_projected=True, base=owner)
+            self.assertIs(other.handle, owner.handle)
+            self.assertEqual(owner._ipc_owner.rows, keys)
+            other.destroy()
+            owner.destroy()
+        self.assertEqual(events, [('export', 3, 2048, list(range(100, 108))), 'map', 'sync', 'barrier',
+                                  'sync', 'barrier', 'peers', 'barrier', 'sync', 'local'])
+
+    def test_local_ipc_rejects_multihost(self):
+        group = SimpleNamespace(rank=lambda: 0, size=lambda: 8)
+        self.dg.dist = SimpleNamespace(group=SimpleNamespace(WORLD=group))
+        with patch.dict(os.environ, LOCAL_RANK='0', LOCAL_WORLD_SIZE='4'), self.assertRaisesRegex(ValueError, 'single-host'):
+            self.dg._open_local_ipc(group, 2048)
 
     def test_preexpanded_w8_byte_oracle(self):
         rng = torch.Generator().manual_seed(613)

@@ -12,8 +12,8 @@ if (( $# )); then shift; fi
 case "$task" in
   compile) exec bash tests/compile_probe.sh "$root/deepgemm" "$root/.run/offline" ;;
   cpu) export TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"; exec "$py" -m unittest discover -s tests -v "$@" ;;
-  build|smoke|precision|perf) ;;
-  *) echo 'Usage: bash run.sh [cpu|compile|build|smoke|precision|perf] [test flags]' >&2; exit 2 ;;
+  build|hccl|smoke|precision|perf) ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|build|hccl|smoke|precision|perf] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -31,7 +31,8 @@ if [[ -z "${CXX:-}" && -z "${CC:-}" && "$(uname -m)" == aarch64 &&
       -x "$hcc/bin/$target-g++" && -x "$hcc/bin/$target-gcc" ]] &&
    ! printf '#include <format>\n' | c++ -std=c++20 -x c++ -E - >/dev/null 2>&1; then
     export CXX="$hcc/bin/$target-g++" CC="$hcc/bin/$target-gcc"
-    export LD_LIBRARY_PATH="$hcc/$target/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    # Do not prepend HCC's lib64. Its libstdc++ may lack the GLIBCXX_3.4.30
+    # condition_variable::wait export required by GE custom tiling plugins.
     echo "Using CANN host compiler $CXX"
 fi
 export DG_SKIP_BUILD=0 DG_USE_LOCAL_VERSION=0
@@ -71,6 +72,10 @@ if [[ "$task" == build ]]; then
     echo "Host extension built. JIT compilation takes place on the first EP8 call."
     exit 0
 fi
+# Configure the device NIC before the first torch_npu import. All torchrun
+# workers inherit one policy. Preserve an explicit site-assigned port range.
+export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
+echo "HCCL_NPU_SOCKET_PORT_RANGE=$HCCL_NPU_SOCKET_PORT_RANGE"
 "$py" - <<'PY'
 import torch, torch_npu
 from pathlib import Path
@@ -81,6 +86,21 @@ if torch.npu.device_count() < 8:
     raise RuntimeError("This test requires 8 allocated visible NPUs on one EP8 host")
 print('EP8', torch.npu.get_device_name(0), dg._C.__file__, flush=True)
 PY
+if [[ "$task" == hccl ]]; then
+    # One fresh communicator per invocation. Keep raw logs local to the host.
+    umask 077
+    out="results/hccl-$(date +%Y%m%d-%H%M%S)-$$"
+    mkdir "$out"
+    export DG_HCCL_TRACE=1 ASCEND_SLOG_PRINT_TO_STDOUT=1 ASCEND_GLOBAL_LOG_LEVEL=1
+    echo "revision=$W2_REVISION source=$W2_SOURCE_ID"
+    echo "Local logs in $out. Share only the reviewed summary.json."
+    rc=0
+    timeout --kill-after=30s "${DG_HCCL_TIMEOUT:-180s}" "$py" -m torch.distributed.run \
+        --standalone --nproc-per-node=8 tests/hccl_init.py "$@" --output-dir "$out" \
+        >"$out/console.log" 2>&1 || rc=$?
+    "$py" tests/hccl_summary.py "$out" --exit-code "$rc"
+    exit "$rc"
+fi
 case "$task" in
   smoke) args=(--task precision --sizes 1 64 65 129 --patterns uniform) ;;
   precision) args=(--task precision --sizes 1 2 3 4 8 32 63 64 65 128 129 256 --patterns uniform hot sparse zero --seeds 127 542) ;;

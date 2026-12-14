@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 import torch_npu
 import deep_gemm as dg
+from ep8_comm import make_buffer, warmup
 
 W8 = 'fp8xfp8+fp8xfp8'
 W2 = {'mxfp2': 'fp8xmxfp2+fp8xmxfp2', 'int2': 'fp8xint2+fp8xint2'}
@@ -183,9 +184,12 @@ def run(args):
     if dg.get_num_sms() != 32:
         raise RuntimeError("M2 EP8 decode requires 32 AICs per device")
     side = torch.npu.Stream() if 'stream' in args.modes else None
-    buffers = {name: dg.SymmBuffer(dist.group.WORLD, 512, args.capacity, 12, 1536, 1536,
-                                   num_shared_experts=1, mma_type=kind, activation='situglu', m2_projected=True)
-               for name, kind in (('w8', W8), ('w2', W2[args.weight_format]))}
+    warmup(torch, dist, rank)
+    # Both projected layouts have the same scratch requirements. Operations
+    # run sequentially, refill all inputs and produce independent BF16 outputs.
+    w8 = make_buffer(dg, dist.group.WORLD, args.capacity, W8, transport=args.transport)
+    w2 = make_buffer(dg, dist.group.WORLD, args.capacity, W2[args.weight_format], base=w8, transport=args.transport)
+    buffers = {'w8': w8, 'w2': w2}
     routed = routed_weights(rank, args.weight_format)
     down, up, shared = shared_weights()
     records = []
@@ -231,7 +235,7 @@ def run(args):
                     records.append(row)
                     print('M2_W2A8', json.dumps({k: v for k, v in row.items() if k != 'counts'}), flush=True)
     align()
-    for buffer in buffers.values():
+    for buffer in reversed(buffers.values()):
         buffer.destroy()
     dist.destroy_process_group()
     if rank == 0:
@@ -240,6 +244,7 @@ def run(args):
                     extension=str(so), extension_sha256=hashlib.sha256(so.read_bytes()).hexdigest(),
                     revision=os.environ.get('W2_REVISION'), source_id=os.environ.get('W2_SOURCE_ID'),
                     device=torch.npu.get_device_name(0), jit_cache=os.environ.get('DG_JIT_CACHE_DIR'),
+                    hccl_desc=os.environ.get('DG_HCCL_DESC', 'full'), shared_buffer=True,
                     low_latency=True, a8='MXFP8', ep=8, weight_format=args.weight_format,
                     mma_type=W2[args.weight_format],
                     w2=('custom_mxfp2_ue8m0_k32' if args.weight_format == 'mxfp2'
@@ -261,6 +266,8 @@ if __name__ == '__main__':
     parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero'], default=['uniform'])
     parser.add_argument('--modes', nargs='+', choices=['serial', 'stream', 'fused'], default=['serial', 'stream', 'fused'])
     parser.add_argument('--compare-burst', action='store_true', help='Add the second ready-return attempt for W2')
+    parser.add_argument('--transport', choices=['hccl', 'ipc'], default='hccl',
+                        help='Use AIV HCCL channels or single-node ACL IPC for the workspace')
     parser.add_argument('--capacity', type=int, default=4096)
     parser.add_argument('--max-error', type=float, default=0., help='Worst normalized row error, 0 requires exact equality')
     parser.add_argument('--samples', type=int, default=31)

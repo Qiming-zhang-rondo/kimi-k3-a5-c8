@@ -2,13 +2,13 @@
 
 本版优先使用项目自定义 MXFP2。两个路由专家矩阵在 HBM 保持 2 bit，AIV0 在片上直接展开为 E4M3，Cube 做 MXFP8 × MXFP8，AIV1 负责 Dispatch、激活量化和回传。共享专家用 W8A8，两个投影用 BF16。此目录是独立算子和测试工程，未修改仓库现有 K3 服务或 KV Cache 路径。
 
-已通过 16 项 CPU 检查与 dav-3510 的 12 组离线编译、链接和 AIC/AIV 元数据检查。主机扩展已在 CANN 9.2.1 和 9.3 两套环境完成构建、动态加载与 Python 绑定检查。尚未执行 NPU 跨卡精度、图重放或时延验证。实际 checkpoint 的编码和 scale 仍需核对。
+已通过 29 项 CPU 检查与 dav-3510 的 12 组离线编译、链接和 AIC/AIV 元数据检查。主机扩展已在 CANN 9.2.1 和 9.3 两套环境完成构建、动态加载与 Python 绑定检查。尚未执行 NPU 跨卡精度、图重放或时延验证。实际 checkpoint 的编码和 scale 仍需核对。
 
 ## 离线验证和构建
 
 将整个 `megamoe-w2a8` 目录带入内网即可。构建所需的 DeepGEMM、DeepJIT 和 magic_enum 源码已固定在 [deepgemm](deepgemm/UPSTREAM.md)。运行器不访问网络，不安装或替换环境中的 deep_gemm。
 
-构建主机扩展需要 Linux aarch64、CANN 工具链及配套 HCCL、Python 3.10+、torch、torch_npu、setuptools 和支持 C++20 `<format>` 的宿主编译器。先加载机器上的 CANN 环境。未设置 `CC` 和 `CXX` 且系统编译器缺少 `<format>` 时，脚本会在 aarch64 上优先选用 CANN 自带的 HCC 和对应的 libstdc++，仅在本次脚本进程内生效。为便于上游 JIT 调用编译器，解压目录避免空格。
+构建主机扩展需要 Linux aarch64、CANN 工具链及配套 HCCL、Python 3.10+、torch、torch_npu、setuptools 和支持 C++20 `<format>` 的宿主编译器。先加载机器上的 CANN 环境。未设置 `CC` 和 `CXX` 且系统编译器缺少 `<format>` 时，脚本会在 aarch64 上优先选用 CANN 自带的 HCC 编译主机扩展。脚本保留当前环境的 libstdc++ 搜索顺序。为便于上游 JIT 调用编译器，解压目录避免空格。
 
 ```bash
 cd megamoe-w2a8
@@ -33,6 +33,41 @@ bash run.sh build
 | `batched_syrk backend: aclnnGemmSyrk` | 使用工具包提供的原生 SYRK，按声明选择参数 |
 
 两种构建都使用同一套 MXFP2 Decode 内核。MegaMoE 不调用 `batched_syrk`。
+
+## EP8 建链复查
+
+旧版在首次 `HcclChannelAcquire` 返回错误 4。底层记录为 `DEV_NET` 监听 16666 失败，随后 `BatchCreateSockets` 和 `CreateChannels` 失败。另有 GE 加载 `custom_cot` 缺少 C++ 符号的日志。两者是否相关仍需分别复查。当前版本可继续用 CANN 9.2.1。
+
+在内网单机已分配的 8 张空闲 950DT 上，加载原 CANN 环境后执行以下命令。先确认 `npu-smi info` 中的卡和进程。脚本会自动重建过期的主机扩展。
+
+```bash
+cd megamoe-w2a8
+npu-smi info
+bash run.sh hccl
+```
+
+`hccl` 只做一次普通 all-reduce、创建工作区、核对 7 个 peer 的映射，再释放视图并销毁进程组。它不加载模型权重或启动 MegaMoE 内核。一次任务默认限时 180 秒，可用 `DG_HCCL_TIMEOUT` 调整。只有启动器正常退出、8 个 rank 全部完成才返回成功。初始化通过后仍要另行验证实际跨卡读写、精度与性能。
+
+- 只回传检查过的 `results/hccl-*/summary.json` 和提交号。原始 `console.log`、plog、进程信息和地址留在内网。摘要只提取已知字段。没有匹配项时仍可在内网查看原始日志。
+- `findings.listen_failed` 表示设备端口监听失败。`npu_ports` 是启动配置，`listen_observed` 记录日志中看到的设备端口类别。未指定时，脚本给全部 rank 设置 [HCCL_NPU_SOCKET_PORT_RANGE=auto](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/commlib/hcclug/docs/en/user_guide/hccl_env/HCCL_NPU_SOCKET_PORT_RANGE.md)。已有非空配置优先。如果仍然失败，核对当前设备是否已有其他任务及 [ServerInitAll 的实际端口](https://github.com/hicann/hcomm/blob/9.2.0/src/legacy/ascend950/framework/resource_manager/socket/socket_manager.cc#L251-L276)，可用内网分配的空闲 NPU 端口段再启一轮。torchrun 的 MASTER_PORT 管理主机 rendezvous，无法解决设备端监听失败。
+- `findings.ge_wait_symbol_error` 表示 GE 日志仍出现相应错误。`has_wait_3_4_30` 检查各进程已加载的 libstdc++ 能否解析 `std::condition_variable::wait@GLIBCXX_3.4.30`。若值为 false，在内网用 `readelf -Ws --wide /path/to/libcust_opmaster_rt2.0.so | grep condition_variable4wait` 核对插件实际要求，再检查是否有外层脚本给 LD_LIBRARY_PATH 前置了 HCC 的 lib64。无需修改系统库。
+- 若普通 all-reduce 已通过，错误仍限定在 HCCL 的 AIV 建链，另起进程执行 `bash run.sh hccl --transport ipc`。仅当这条路径 8/8 通过时才考虑在后续 smoke 中加同一参数。
+
+### 两条工作区映射路径
+
+默认 HCCL 路径按 peer 寻找由近到远可用的 UB_MEM 链路，复制完整端点并保留 SDK 的默认通知数量。W8 和 W2 依次使用同一份工作区。容量 4096 时每卡注册 606 MiB，省下第二份 606 MiB。两次计算各自填充输入并返回独立的 BF16 结果。两个视图不能并发运行。
+
+可选的 `--transport ipc` 仅适用于单机 torchrun EP8。在普通 HCCL 集合通信中交换进程号和 [ACL IPC](https://github.com/hicann/runtime/blob/9.2.0/docs/zh/api_ref/11-07_IPC_memory_sharing.md#L49-L99) 元数据，每卡只授权其他 7 个进程，绕开工作区的 HcclChannelAcquire。设备侧继续使用原 AIV 地址偏移表。销毁时先释放所有借用视图，再由所有 rank 同步关闭远端映射，最后释放本地内存。失败后结束该组进程，不在原通信域重试。该路径尚未经真机验证。
+
+需要进一步分离原因时，以下命令各自启动全新的进程组，按需选择。
+
+| 命令 | 目的 |
+| --- | --- |
+| `bash run.sh hccl --buffers bare` | 不注册自定义内存，仅申请 AIV 通道 |
+| `bash run.sh hccl --buffers tiny` | 注册 2 MiB 并校验所有 peer 的标签、大小和地址 |
+| `bash run.sh hccl --capacity 256` | 用小容量的实际工作区验证复用 |
+| `DG_HCCL_DESC=minimal bash run.sh hccl` | 由 HCCL 按协议和 rank 选择端点 |
+| `DG_HCCL_DESC=legacy bash run.sh hccl --buffers both --no-warmup` | 对照原先的第二层链路、3 个通知和两次独立注册 |
 
 ## 可选 EP8 验证
 

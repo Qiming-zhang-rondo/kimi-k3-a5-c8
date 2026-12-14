@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include <c10/core/DeviceGuard.h>
@@ -21,6 +22,7 @@
 #include <deep_gemm/layout/mega_moe.hpp>
 
 #include "../backends/hccl.hpp"
+#include "../backends/ep8_ipc.hpp"
 #include "../jit/jit.hpp"
 #include "../jit_kernels/mega_moe.hpp"
 
@@ -62,7 +64,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                               num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected, w2_lut}};
 }
 
-// The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
+// The root tensor retains the communication window and peer offsets; data views borrow its memory
 struct SymmBuffer {
     torch::Tensor buffer;
     torch::Tensor buffer_offsets;
@@ -70,7 +72,18 @@ struct SymmBuffer {
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
-        auto allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
+        bind(HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes), rank_idx, num_bytes);
+    }
+
+    explicit SymmBuffer(const std::shared_ptr<Ep8IpcWindow>& window) {
+        DJ_HOST_ASSERT(window and !window->in_use and
+                       std::all_of(window->peer_ptrs.begin(), window->peer_ptrs.end(), [](auto ptr) { return ptr != 0; }));
+        bind(window, window->rank, window->bytes);
+        window->in_use = true;
+    }
+
+    template <typename Window>
+    void bind(const std::shared_ptr<Window>& allocation, uint32_t rank_idx, int64_t num_bytes) {
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
@@ -80,6 +93,8 @@ struct SymmBuffer {
             // Wait for device work before the last owner returns the lease to the pool
             const c10::DeviceGuard guard(device);
             DJ_ACL_CHECK(aclrtSynchronizeDevice());
+            if constexpr (std::is_same_v<Window, Ep8IpcWindow>)
+                allocation->in_use = false;
         }, torch::TensorOptions().dtype(torch::kInt8).device(device));
     }
 
@@ -493,7 +508,17 @@ static void register_apis(py::module_& m) {
     m.def("_m2_shared_sum_", &m2_shared_sum_);
     m.def("_m2_project_and_add_shared", &m2_project_and_add_shared);
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
+    m.def("_probe_aiv_channels", &HCCLSymmetricBuffer::probe_channels,
+          py::arg("group_name"), py::arg("rank"), py::arg("size"));
+    py::class_<Ep8IpcWindow, std::shared_ptr<Ep8IpcWindow>>(m, "_Ep8IpcWindow")
+        .def(py::init<uint32_t, int64_t, std::vector<int32_t>>())
+        .def_static("pid", &Ep8IpcWindow::pid)
+        .def("key", &Ep8IpcWindow::key)
+        .def("map_peers", &Ep8IpcWindow::map_peers)
+        .def("close_peers", &Ep8IpcWindow::close_peers)
+        .def("close_local", &Ep8IpcWindow::close_local);
     py::class_<SymmBuffer>(m, "SymmBuffer")
+        .def(py::init<const std::shared_ptr<Ep8IpcWindow>&>())
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)

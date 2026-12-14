@@ -1,4 +1,5 @@
 import math
+import os
 from contextlib import nullcontext
 
 import torch
@@ -21,6 +22,36 @@ def _mma_formats(mma_type: str) -> tuple[bool, bool]:
     if mma_type in ('fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'):
         return True, mma_type == 'fp4xfp4+fp4xfp4'
     raise ValueError(f'Unsupported MegaMoE mma_type: {mma_type}')
+
+
+def _open_local_ipc(group, num_bytes):
+    """Exchange only fixed-length metadata on the already initialized EP8 group."""
+    rank = group.rank()
+    if (group is not dist.group.WORLD or group.size() != 8 or int(os.getenv('LOCAL_WORLD_SIZE', '0')) != 8
+            or int(os.getenv('LOCAL_RANK', '-1')) != rank or torch.npu.current_device() != rank):
+        raise ValueError('IPC requires single-host EP8 with one torchrun process per device')
+    if not 0 < num_bytes < 2**31:
+        raise ValueError('IPC requires a positive buffer size below 2 GiB')
+
+    def gather(row):
+        x = torch.tensor(row, dtype=torch.int32, device='npu')
+        out = [torch.empty_like(x) for _ in range(8)]
+        dist.all_gather(out, x, group=group)
+        return torch.stack(out).cpu().tolist()
+
+    info = gather([rank, _C._Ep8IpcWindow.pid(), num_bytes])
+    if any(r != i or n != num_bytes for i, (r, _, n) in enumerate(info)):
+        raise RuntimeError('IPC rank or workspace size mismatch')
+    window = _C._Ep8IpcWindow(rank, num_bytes, [pid for _, pid, _ in info])
+    keys = gather(window.key())
+    try:
+        window.map_peers(keys)
+    except Exception:
+        # Other ranks may already be importing our window. Keep our export
+        # alive until process exit on abort. Never retry in this process.
+        window.close_peers()
+        raise
+    return window
 
 
 class SymmBuffer:
@@ -51,6 +82,8 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
+    local_ipc=True is experimental for single-host M2 EP8. Drop every borrowed
+    view first, then call destroy() on the owning buffer collectively on all ranks.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
@@ -62,7 +95,8 @@ class SymmBuffer:
                  num_shared_experts: int = 0,
                  mma_type: str = 'fp8xfp4',
                  activation: str | None = None,
-                 base: 'SymmBuffer | None' = None, *, shared_w8a8: bool = False, m2_projected: bool = False):
+                 base: 'SymmBuffer | None' = None, *, shared_w8a8: bool = False, m2_projected: bool = False,
+                 local_ipc: bool = False):
         self.linear1_fp4, self.linear2_fp4 = _mma_formats(mma_type)
         if activation is None:
             activation = 'situglu' if m2_projected else 'swiglu'
@@ -83,10 +117,17 @@ class SymmBuffer:
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden, mma_type, activation, num_shared_experts, shared_w8a8, m2_projected)
+        self._ipc_owner = None
+        if local_ipc and (base is not None or not m2_projected):
+            raise ValueError('Use local_ipc only on the owning M2 buffer')
         if base is None:
             rank_idx = group.rank()
-            self.handle = _C.SymmBuffer(rank_idx, group.size(),
-                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
+            if local_ipc:
+                self._ipc_owner = _open_local_ipc(group, num_bytes)
+                self.handle = _C.SymmBuffer(self._ipc_owner)
+            else:
+                comm = group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx)
+                self.handle = _C.SymmBuffer(rank_idx, group.size(), comm, num_bytes)
             self.buffer = self.handle.buffer
             torch.npu.synchronize()
             dist.barrier(group)
@@ -125,9 +166,11 @@ class SymmBuffer:
 
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""
+        if self._ipc_owner is not None:
+            torch.npu.synchronize()
+            dist.barrier(group=self.group)
         self.handle = None
         self.buffer = None
-        self.group = None
         self.x = self.x_sf = None
         self.topk_idx = self.topk_weights = None
         self.shared_l1_acts = self.shared_l1_acts_sf = None
@@ -135,6 +178,14 @@ class SymmBuffer:
         self.l1_acts = self.l1_acts_sf = None
         self.l2_acts = self.l2_acts_sf = None
         self._expert_recv_count = None
+        if self._ipc_owner is not None:
+            self._ipc_owner.close_peers()
+            dist.barrier(group=self.group)
+            # Every peer has closed its import before any export is released.
+            torch.npu.synchronize()
+            self._ipc_owner.close_local()
+            self._ipc_owner = None
+        self.group = None
 
     @property
     def expert_recv_count(self) -> torch.Tensor:
