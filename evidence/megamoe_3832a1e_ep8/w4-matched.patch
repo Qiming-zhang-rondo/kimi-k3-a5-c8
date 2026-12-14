@@ -1,0 +1,82 @@
+--- a/megamoe-w2a8/deepgemm/csrc/jit_kernels/mega_moe.hpp
++++ b/megamoe-w2a8/deepgemm/csrc/jit_kernels/mega_moe.hpp
+@@ -65,7 +65,10 @@
+         args.num_tokens > 64 and args.num_tokens <= 128;
+     // Derive the runtime JIT dispatch from the same policy used by the
+     // kernel. Only W2 policies extend the 65..128 baseline interval.
+-    const bool peer_return = (args.w2_variant >= 24 and args.w2_variant <= 26)
++    const bool parity_w4 = config.m2_projected and is_low_latency and config.w2_lut == 0 and not config.routed_w8a8;
++    const uint32_t policy = (parity_w4 and args.num_tokens > 64 and args.num_tokens <= 1024)
++        ? (args.num_tokens < 512 ? 25u : 26u) : args.w2_variant;
++    const bool peer_return = (policy >= 24 and policy <= 26)
+         ? mega_moe::W2Policy<24>::peer_return(args.num_tokens, default_peer_return)
+         : (args.w2_variant == 10 or args.w2_variant == 14 or args.w2_variant == 16)
+             ? mega_moe::W2Policy<10>::peer_return(args.num_tokens, default_peer_return) : default_peer_return;
+@@ -82,7 +85,7 @@
+         is_low_latency, workspace.num_max_progress_blocks,
+         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
+         args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected, balance_decode_rows, peer_return,
+-        config.w2_lut, args.w2_return_burst, args.w2_variant);
++        config.w2_lut, args.w2_return_burst, policy);
+     if (runtime->get_dry_run()) {
+         jit->compile_without_load("mega_moe", code);
+         return;
+--- a/megamoe-w2a8/deepgemm/deep_gemm/include/deep_gemm/mega_moe.hpp
++++ b/megamoe-w2a8/deepgemm/deep_gemm/include/deep_gemm/mega_moe.hpp
+@@ -312,7 +312,7 @@
+                 }
+                 uint32_t ready = slot.pending;
+                 if constexpr (kBatchPreload) {
+-                    static_assert(kConfig.w2_lut != 0 and kConfig.num_ranks == 8 and not kHasSharedExperts and kNumInputs == 12);
++                    static_assert(kConfig.m2_projected and kConfig.num_ranks == 8 and not kHasSharedExperts and kNumInputs == 12);
+                     for (uint32_t bits = slot.pending; bits; bits &= bits - 1) {
+                         const uint32_t i = asc_ffz(~bits);
+                         if (not is_route_ready(slot.meta[i]))
+@@ -453,7 +453,7 @@
+         wait<PIPE_MTE2, PIPE_V>(kReduceFull);
+     }
+     constexpr bool kBatchRoutes = kPipelineM2Combine<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type>;
+-    constexpr bool kBatchPreload = kLowLatency and kConfig.w2_lut != 0 and W2Policy<kW2Variant>::batch_reduce;
++    constexpr bool kBatchPreload = kLowLatency and W2Policy<kW2Variant>::batch_reduce;
+     constexpr uint32_t kPreloadStages = not kLowLatency or kRMSNorm or
+         kConfig.num_topk + kConfig.combine_shared >= 32 or ub_reduce_inputs.shape_n < kConfig.hidden ?
+         0 : final_reduce_stages<kWorkspace, rmsnorm_type>();
+@@ -1694,7 +1694,7 @@
+
+         // A peer lane owns a contiguous source interval. A single BufferID
+         // protects the rows until their independent remote stores retire.
+-        constexpr bool kBatchSend = kConfig.w2_lut != 0 and kPeerReturn and W2Policy<kW2Variant>::batch_send;
++        constexpr bool kBatchSend = kPeerReturn and W2Policy<kW2Variant>::batch_send;
+         constexpr uint32_t kRowsPerSlot = kBatchSend ? W2Policy<kW2Variant>::send_rows : 1u;
+         static_assert(num_push_stages % kRowsPerSlot == 0);
+         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+@@ -1876,7 +1876,7 @@
+     constexpr bool kRoutedW2A8 = kW2Lut != 0;
+     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
+     static_assert(not kW2ReturnBurst or kRoutedW2A8);
+-    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 26));
++    static_assert(kW2Variant == 0 or ((kRoutedW2A8 or (kM2Projected and kLowLatency and not kRoutedW8A8 and kW2Variant >= 25)) and kW2Variant <= 26));
+     static_assert(not kRoutedW2A8 or (kM2Projected and kLowLatency and kNumRanks == 8 and kNumExperts == 512 and
+                   kNumTopk == 12 and kNumSharedExperts == 1 and kHidden == 1536 and kIntermediateHidden == 1536 and
+                   not kRMSNorm and not kRoutedW8A8 and not kLinear1FP4 and not kLinear2FP4 and not kSharedW8A8));
+--- a/megamoe-w2a8/deepgemm/deep_gemm/mega/inference.py
++++ b/megamoe-w2a8/deepgemm/deep_gemm/mega/inference.py
+@@ -459,7 +459,7 @@
+     # MegaMoE entry, after both branches have finished writing their views.
+     async_routes = packed_decode and caller_stream is not None
+     routes = None
+-    fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide')
++    fused_routes = sym_buffer.mma_type in _W4_FORMATS or w2_variant in ('mask', 'flow', 'table', 'wide')
+     if fused_input_prepare and 1 <= m <= (1024 if fused_routes else 8):
+         routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
+     elif not async_routes:
+--- a/megamoe-w2a8/tests/ep8_decode.py
++++ b/megamoe-w2a8/tests/ep8_decode.py
+@@ -323,6 +323,7 @@
+                                            'a8', 'ep', 'weight_format', 'mma_type')}
+             if args.compare_w4:
+                 public.update({k: meta[k] for k in ('codebook', 'w4_mma_type', 'w4_e2m1_codes')})
++                public['w4_control'] = 'same_m2_projection_dispatch_activation_combine'
+             public['args'] = {k: v for k, v in vars(args).items() if k != 'output'}
+             report = dict(meta=public, records=records)
+             bundle = path.with_suffix('.share.json.gz')
