@@ -1,0 +1,27 @@
+{
+  "test_date": "2026-12-14",
+  "branch": "glm/recent128-b-overlap-1214",
+  "commit": "a7b957d",
+  "machine": "2004 (10.83.63.148), NPU:0, Ascend950DT_9582",
+  "test_config": {
+    "batch": 1,
+    "queries": 4,
+    "heads": 64,
+    "keys": 4096,
+    "topk": 2048,
+    "timing": "graph",
+    "mean_hits": 128
+  },
+  "results": [
+    {"reader": "installed_W0", "read_p50_us": 82.00, "pipeline_p50_us": 88.23, "l2_bf16": 0.0802},
+    {"reader": "A_S4", "read_p50_us": 41.43, "pipeline_p50_us": 47.54, "vs_installed_read_ratio": 0.505, "median_saved_us": 40.6, "l2_bf16": 0.0802},
+    {"reader": "B_S4", "read_p50_us": 48.82, "pipeline_p50_us": 60.53, "vs_installed_read_ratio": 0.596, "median_saved_us": 33.2, "l2_bf16": 0.0770},
+    {"reader": "C_S4", "read_p50_us": 56.33, "pipeline_p50_us": 73.18, "vs_installed_read_ratio": 0.687, "median_saved_us": 25.7, "l2_bf16": 0.0772}
+  ],
+  "key_findings": [
+    "Results consistent with e06ec6f: A_S4 2x, B_S4 40%, C_S4 31% faster than installed baseline",
+    "New median_saved_us column confirms: A_S4 saves 40.6us, B_S4 saves 33.2us, C_S4 saves 25.7us per call vs installed",
+    "vs A_S4 baseline: B_S4 costs +7.5us, C_S4 costs +15.0us (hot window merge overhead)",
+    "L2 accuracy: B_S4 (0.0770) and C_S4 (0.0772) slightly better than A_S4/installed (0.0802)"
+  ]
+}
