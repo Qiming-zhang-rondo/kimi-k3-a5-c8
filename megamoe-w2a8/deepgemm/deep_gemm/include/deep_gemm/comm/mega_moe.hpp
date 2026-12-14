@@ -98,7 +98,7 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
 } while (false)
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency, bool kPeerReturn = false>
+template <const auto& kWorkspace, bool kLowLatency, bool kPeerReturn = false, bool kExpertPrefix = false>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
@@ -148,7 +148,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 // Core 0 initializes every route's destination before publishing this epoch
                 if (core_idx == 0)
                     *kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx) =
-                        expert_idx == ~uint32_t{0} ? ~uint32_t{0} : (expert_idx / kNumExpertsPerRank << 24) | 0x00ffffffu;
+                        expert_idx == ~uint32_t{0} ? ~uint32_t{0} : (expert_idx / kNumExpertsPerRank << 24) |
+                        (kExpertPrefix ? expert_idx % kNumExpertsPerRank : 0x00ffffffu);
                 if (expert_idx < expert_begin or expert_idx >= expert_end)
                     continue;
                 const uint32_t slot_idx = asc_atomic_add(ub_expert_send_count + expert_idx, 1u);
@@ -255,7 +256,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             __asc_simt_vf::printf("MegaMoE metadata count timeout: rank=%u core=%u packed_count=0x%x\n", rank_idx, core_idx, packed_count));
     }
 
-    // Large-batch early reduction needs each route's producer block; low-latency mode waits on the final prefix.
+    // Throughput routes need a reverse producer-block map. Low latency
+    // either waits for the final sentinel or uses the local expert number
+    // written above. The latter never needs a remote metadata rewrite.
     if constexpr (not kLowLatency) {
         asc_syncthreads();
         alignas(32) __ubuf__ uint32_t ub_expert_src_m_end[kNumExpertsPerRank * kConfig.src_m_end_ub_stride];

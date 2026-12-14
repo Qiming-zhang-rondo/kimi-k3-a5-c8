@@ -1,4 +1,4 @@
-"""M2 EP8 Decode. Compare custom MXFP2 or signed INT2 storage with the same weights expanded to E4M3."""
+"""M2 EP8 decode with identical routed weights in W2, W8 and optional packed W4."""
 import argparse
 import gzip
 import hashlib
@@ -16,20 +16,30 @@ from ep8_comm import make_buffer, warmup
 from decode_phases import profile_phases
 
 W8 = 'fp8xfp8+fp8xfp8'
+W4 = 'fp8xfp4+fp8xfp4'
 W2 = {'mxfp2': 'fp8xmxfp2+fp8xmxfp2', 'int2': 'fp8xint2+fp8xint2'}
 # Independent reference in code order 00, 01, 10, 11. Neither weight packing
 # nor device conversion provides the values used to construct the W8 baseline.
 CODEBOOK = {'mxfp2': (0.5, 2., -0.5, -2.), 'int2': (0, 1, -2, -1)}
+E2M1 = {'mxfp2': (1, 4, 9, 12), 'int2': (0, 2, 12, 10)}
 
 
-def routed_weights(rank, weight_format):
+def pack_w4(codes, weight_format):
+    """Encode the exact same four numbers as FP4, even K in the low nibble."""
+    table = torch.tensor(E2M1[weight_format], dtype=torch.uint8)
+    pairs = (table[:, None] << 4) | table[None, :]
+    indices = (codes[..., 0::2] & 3) | ((codes[..., 1::2] & 3) << 2)
+    return pairs.flatten()[indices.int()].view(torch.int8)
+
+
+def routed_weights(rank, weight_format, compare_w4=False):
     # Stage four experts at a time. CPU reference conversion is independent of
     # the kernel unpacker. Nonuniform per-K32 exponents expose misplaced scales.
     gen = torch.Generator().manual_seed(1729 + rank)
     codebook = torch.tensor(CODEBOOK[weight_format], dtype=torch.float32)
     out = {}
     for start in range(0, 64, 4):
-        raw, expanded = [], []
+        raw, expanded, fp4 = [], [], []
         for n, exp in ((3072, 122), (1536, 121)):
             if weight_format == 'mxfp2':
                 codes = torch.randint(0, 4, (4, n, 1536), generator=gen, dtype=torch.uint8)
@@ -37,14 +47,19 @@ def routed_weights(rank, weight_format):
                 q = dg.pack_mxfp2(codes)
             else:
                 q = torch.randint(-2, 2, (4, n, 1536), generator=gen, dtype=torch.int8)
+                codes = q
                 values = q.to(torch.float8_e4m3fn)
-            sf = torch.randint(exp - 1, exp + 2, (4, n, 48), generator=gen, dtype=torch.uint8)
-            raw.append((q, sf.view(torch.int16)))
-            expanded.append((values, sf.view(torch.int16)))
-        for name, layers in (
-            ('w8', dg.transform_weights_for_mega_moe(*expanded, mma_type=W8, activation='situglu')),
-            ('w2', dg.transform_w2a8_weights(*raw, weight_format=weight_format)),
-        ):
+            sf = torch.randint(exp - 1, exp + 2, (4, n, 48), generator=gen, dtype=torch.uint8).view(torch.int16)
+            raw.append((q, sf))
+            expanded.append((values, sf))
+            if compare_w4:
+                # The FP4 transform compensates the AIV's /64 internally.
+                fp4.append((pack_w4(codes, weight_format), sf))
+        weights = dict(w8=dg.transform_weights_for_mega_moe(*expanded, mma_type=W8, activation='situglu'),
+                       w2=dg.transform_w2a8_weights(*raw, weight_format=weight_format))
+        if compare_w4:
+            weights['w4'] = dg.transform_weights_for_mega_moe(*fp4, mma_type=W4, activation='situglu')
+        for name, layers in weights.items():
             if start == 0:
                 out[name] = [tuple(torch.empty((64, *t.shape[1:]), dtype=t.dtype, device='npu')
                                    for t in pair) for pair in layers]
@@ -161,13 +176,14 @@ def benchmark(ops, x, ids, gates, args):
                    p95_us=sorted(times)[math.ceil(0.95 * len(times)) - 1])
         if key.startswith('w2_'):
             mode = key.rsplit('_', 1)[1]
-            bases = ['w8_' + mode, 'w2_serial']
+            bases = ['w8_' + mode, 'w4_' + mode, 'w2_serial']
             if key != 'w2_' + mode and mode != 'serial':
                 bases.append('w2_' + mode)
             for base in bases:
                 if base in samples and base != key:
                     pairs = list(zip(times, samples[base]))
                     row['vs_' + base] = dict(wins=sum(a < b for a, b in pairs),
+                                             p50_speedup=statistics.median(samples[base]) / row['p50_us'],
                                              median_speedup=statistics.median(b / a for a, b in pairs))
         results[key] = row
     return results
@@ -187,12 +203,15 @@ def run(args):
         raise RuntimeError("M2 EP8 decode requires 32 AICs per device")
     side = torch.npu.Stream() if 'stream' in args.modes else None
     warmup(torch, dist, rank)
-    # Both projected layouts have the same scratch requirements. Operations
+    # All three projected layouts have the same scratch requirements. Operations
     # run sequentially, refill all inputs and produce independent BF16 outputs.
     w8 = make_buffer(dg, dist.group.WORLD, args.capacity, W8, transport=args.transport)
-    w2 = make_buffer(dg, dist.group.WORLD, args.capacity, W2[args.weight_format], base=w8, transport=args.transport)
-    buffers = {'w8': w8, 'w2': w2}
-    routed = routed_weights(rank, args.weight_format)
+    buffers = {'w8': w8}
+    if args.compare_w4:
+        buffers['w4'] = make_buffer(dg, dist.group.WORLD, args.capacity, W4, base=w8, transport=args.transport)
+    buffers['w2'] = make_buffer(dg, dist.group.WORLD, args.capacity, W2[args.weight_format], base=w8,
+                                transport=args.transport)
+    routed = routed_weights(rank, args.weight_format, args.compare_w4)
     down, up, shared = shared_weights()
     records = []
     for seed in args.seeds:
@@ -208,7 +227,7 @@ def run(args):
                 ops = {}
                 reference = None
                 for mode in args.modes:
-                    variants = [('w8', 'base'), ('w2', 'base')]
+                    variants = [(kind, 'base') for kind in buffers]
                     variants.extend(('w2', v) for v in args.variants)
                     if args.compare_burst:
                         variants.append(('w2', 'burst'))
@@ -261,6 +280,8 @@ def run(args):
                     w2=('custom_mxfp2_ue8m0_k32' if args.weight_format == 'mxfp2'
                         else 'int2_twos_complement_ue8m0_k32'),
                     codebook={f'{i:02b}': value for i, value in enumerate(CODEBOOK[args.weight_format])})
+        if args.compare_w4:
+            meta.update(w4_mma_type=W4, w4_e2m1_codes=list(E2M1[args.weight_format]))
         path = Path(args.output)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(dict(meta=meta, records=records), indent=2, allow_nan=False))
@@ -269,6 +290,8 @@ def run(args):
             # Keep full numeric samples but omit machine, path and JIT location.
             public = {k: meta[k] for k in ('revision', 'source_id', 'extension_sha256', 'low_latency',
                                            'a8', 'ep', 'weight_format', 'mma_type')}
+            if args.compare_w4:
+                public.update({k: meta[k] for k in ('codebook', 'w4_mma_type', 'w4_e2m1_codes')})
             public['args'] = {k: v for k, v in vars(args).items() if k != 'output'}
             report = dict(meta=public, records=records)
             bundle = path.with_suffix('.share.json.gz')
@@ -285,6 +308,10 @@ def run(args):
                     if ref is not None:
                         print(label, 'vs W8', round(ref['median_speedup'], 3), 'x, >=1.2x cases',
                               ref['cases_ge_1p2x'], '/', len(records), flush=True)
+                    ref = metrics.get('vs_w4_' + mode)
+                    if ref is not None:
+                        print(label, 'vs W4 paired', round(ref['median_speedup'], 3), 'x, W4/W2 P50 >=2x cases',
+                              ref['cases_p50_ge_2x'], '/', len(records), flush=True)
 
 
 if __name__ == '__main__':
@@ -296,8 +323,12 @@ if __name__ == '__main__':
     parser.add_argument('--seeds', nargs='+', type=int, default=[127])
     parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero'], default=['uniform'])
     parser.add_argument('--modes', nargs='+', choices=['serial', 'stream', 'fused'], default=['serial', 'stream', 'fused'])
-    parser.add_argument('--variants', nargs='+', choices=['lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer'], default=[],
-                        help='Also measure these AIV0 producers alongside the unmodified W2 and W8 controls')
+    parser.add_argument('--variants', nargs='+', default=[],
+                        choices=['lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales',
+                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith'],
+                        help='Also measure these W2 variants alongside the unmodified controls')
+    parser.add_argument('--compare-w4', action='store_true',
+                        help='Also run packed E2M1 W4A8 on the same inputs, routed values and K32 scales')
     parser.add_argument('--compare-burst', action='store_true', help='Add the second ready-return attempt for W2')
     parser.add_argument('--transport', choices=['hccl', 'ipc'], default='hccl',
                         help='Use AIV HCCL channels or single-node ACL IPC for the workspace')

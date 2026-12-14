@@ -11,15 +11,17 @@ from .w2 import transform_w2a8_weights
 W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
-_W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer')
+_W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
+                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith')
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
+_W4_FORMATS = ('fp8xfp4', 'fp8xfp4+fp8xfp4')
 
 BLOCK_N = _C._mega_moe_block_n
 
 
 def _mma_formats(mma_type: str) -> tuple[bool, bool]:
     """Native FP4 MMA selection for Linear1 and Linear2, respectively."""
-    if mma_type in _W2_FORMATS or mma_type in ('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp8xfp8+fp8xfp8'):
+    if mma_type in _W2_FORMATS or mma_type in _W4_FORMATS or mma_type == 'fp8xfp8+fp8xfp8':
         return False, False
     if mma_type in ('fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'):
         return True, mma_type == 'fp4xfp4+fp4xfp4'
@@ -69,6 +71,9 @@ class SymmBuffer:
     Use the same mma_type in transform_weights_for_mega_moe.
 
     fp8xfp8+fp8xfp8 takes routed E4M3 weights and E4M3 inputs for both layers.
+    For M2 EP8 decode, fp8xfp4+fp8xfp4 takes two E2M1 weights per int8 byte
+    (low nibble first), K32 UE8M0 scales and an unchanged W8A8 shared expert.
+    Use low_latency=True on every rank.
     fp8xmxfp2+fp8xmxfp2 uses project-specific W2 codes (+0.5,+2,-0.5,-2).
     fp8xint2+fp8xint2 uses signed INT2 codes (0,+1,-2,-1). Both require
     K32 UE8M0 scales, E4M3 inputs, one W8A8 shared expert and M2 EP8 with
@@ -361,12 +366,16 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
 
     For W2 decode, w2_return_burst=True allows one extra nonblocking return
     attempt after dispatch when no epilogue progressed in this iteration.
-    w2_variant selects a compile-time AIV0 producer. 'base' preserves the
+    w2_variant selects a compile-time specialization. 'base' preserves the
     original pipeline. 'lut' moves shifts out of the hot loop, 'pair' also
     batches reads, 'ahead' prefetches the next task, and 'stripe' additionally
     prioritizes the first tile. Cube variants build on 'ahead':
-    'overlap', 'double', 'compact', 'scales', 'combo', 'peer'. All variants
-    other than 'base' require w2_return_burst=False.
+    'overlap', 'double', 'compact', 'scales', 'combo', 'peer'. 'fix', 'dispatch',
+    'reduce' and 'early' build on 'combo'. 'send' and 'comm' build on 'peer'.
+    'bits' decodes MXFP2 by integer arithmetic. 'unroll2' and 'unroll4'
+    use the same four lookup tables. 'fifo', 'pipe', 'arith' use four
+    packed slots with the baseline, unroll4 and bits decoders respectively.
+    All variants other than 'base' require w2_return_burst=False.
 
     To overlap shared input quantization with routed input preparation, pass a
     dedicated NPU stream on x.device created before graph capture. The current
@@ -389,12 +398,13 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         raise ValueError("expected BF16 x [M,3072]")
     m = x.size(0)
     w2 = sym_buffer.mma_type in _W2_FORMATS
+    packed_decode = w2 or sym_buffer.mma_type in _W4_FORMATS
     if w2_variant not in _W2_VARIANTS or (w2_variant != 'base' and (not w2 or w2_return_burst)):
         raise ValueError('Choose one valid W2 decode variant, independently of burst')
     if w2_return_burst and not w2:
         raise ValueError("w2_return_burst is only valid for W2A8")
-    if w2 and (low_latency is not True or m > 4096):
-        raise ValueError("W2A8 requires explicit low_latency=True on every rank and M <= 4096")
+    if packed_decode and (low_latency is not True or m > 4096):
+        raise ValueError("M2 W2A8/W4A8 requires explicit low_latency=True on every rank and M <= 4096")
     if m > sym_buffer.num_max_tokens_per_rank:
         raise ValueError("token count exceeds registered capacity")
     if topk_ids.shape != (m, 12) or topk_ids.dtype not in (torch.int32, torch.int64):
@@ -427,10 +437,10 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         caller_stream = torch.npu.current_stream(x.device)
         # Fork before down projection; the side stream also observes the previous buffer use.
         shared_input_stream.wait_stream(caller_stream)
-    # With W2 the side stream handles both routing metadata and shared
+    # With W2/W4 the side stream handles both routing metadata and shared
     # quantization. Neither depends on the projected input. Join only at
     # MegaMoE entry, after both branches have finished writing their views.
-    async_routes = w2 and caller_stream is not None
+    async_routes = packed_decode and caller_stream is not None
     routes = None
     if fused_input_prepare and 1 <= m <= 8:
         routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
@@ -438,7 +448,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         sym_buffer.topk_idx[:m].copy_(topk_ids)
         sym_buffer.topk_weights[:m].copy_(gates[:, :12])
     routed = x.new_empty((m, 1536))
-    if m == 0 and w2:
+    if m == 0 and packed_decode:
         # Still launch the collective below, even on an empty source rank.
         pass
     elif fused_input_prepare:

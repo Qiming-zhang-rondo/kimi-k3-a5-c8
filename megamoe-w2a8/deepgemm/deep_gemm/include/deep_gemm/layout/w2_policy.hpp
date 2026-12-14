@@ -4,22 +4,32 @@
 namespace deep_gemm::mega_moe {
 
 // Stable JIT IDs: base, lut, pair, ahead, stripe, overlap, double, compact,
-// scales, combo, peer. The Cube comparisons all use the same ahead producer.
+// scales, combo, peer, fix, dispatch, reduce, send, early, comm.
+// IDs 17-22 compare decode instructions and packed-slot scheduling on base.
+// IDs 11-15 isolate one change against combo (send uses peer).
+// All communication candidates keep the same Cube and weight producer.
 template<unsigned Variant>
 struct W2Policy {
-    static_assert(Variant <= 10);
-    static constexpr unsigned producer = Variant < 5 ? Variant : 3;
-    static constexpr bool overlap = Variant >= 5;
-    static constexpr bool double_b = Variant == 6 || Variant >= 9;
-    static constexpr bool compact = Variant == 7 || Variant >= 9;
-    static constexpr bool two_sf = Variant == 8 || Variant >= 9;
+    static_assert(Variant <= 22);
+    static constexpr unsigned producer = Variant < 5 ? Variant : (Variant <= 16 ? 3 : Variant - 12);
+    static constexpr bool overlap = Variant >= 5 && Variant <= 16;
+    static constexpr bool double_b = Variant == 6 || (Variant >= 9 && Variant <= 16);
+    static constexpr bool compact = Variant == 7 || (Variant >= 9 && Variant <= 16);
+    static constexpr bool two_sf = Variant == 8 || (Variant >= 9 && Variant <= 16);
+
+    static constexpr bool rotate_fix = Variant == 11 || Variant == 16;
+    static constexpr bool sparse_dispatch = Variant == 12 || Variant == 16;
+    static constexpr bool batch_reduce = Variant == 13 || Variant == 16;
+    static constexpr bool batch_send = Variant == 14 || Variant == 16;
+    static constexpr bool early_prefix = Variant == 15 || Variant == 16;
+    static constexpr bool extend_peer = Variant == 10 || batch_send;
 
     static constexpr __aicore__ bool compact_a(bool direct, unsigned aligned_m, unsigned k) {
         return compact && !direct && aligned_m <= 32 && k == 1536;
     }
 
     static constexpr __aicore__ bool peer_return(unsigned m, bool original) {
-        return original || (Variant == 10 && m > 128 && m <= 256);
+        return original || (extend_peer && m > 128 && m <= 256);
     }
 };
 

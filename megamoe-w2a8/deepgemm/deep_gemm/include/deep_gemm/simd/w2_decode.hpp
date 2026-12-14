@@ -52,4 +52,72 @@ __simd_vf__ inline void vf_unpack_w2_nz(__ubuf__ uint8_t* src, __ubuf__ uint8_t*
     }
 }
 
+// Expose independent packed vectors to the compiler, preserving the four
+// consecutive 256-byte output vectors per input and the existing NZ layout.
+template <uint32_t kElements, uint32_t kE4M3Lut, uint32_t kUnroll>
+__simd_vf__ inline void vf_unpack_w2_unroll(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t lanes = sizeof(vector_uint8_t);
+    static_assert(kUnroll == 2 or kUnroll == 4);
+    static_assert(lanes == 256 and kElements % (4 * lanes * kUnroll) == 0);
+    const auto mask = asc_create_mask_b8(PAT_ALL);
+    vector_uint8_t table, t1, t2, t3;
+    vector_int8_t lane;
+    vector_uint8_t i1, i2, i3;
+    asc_duplicate_scalar(reinterpret_cast<vector_uint32_t&>(table), kE4M3Lut);
+    asc_arange(lane, static_cast<int8_t>(0));
+    asc_shiftright_scalar(i1, reinterpret_cast<vector_uint8_t&>(lane), 2, mask);
+    asc_shiftright_scalar(i2, reinterpret_cast<vector_uint8_t&>(lane), 4, mask);
+    asc_shiftright_scalar(i3, reinterpret_cast<vector_uint8_t&>(lane), 6, mask);
+    asc_gather(t1, table, i1);
+    asc_gather(t2, table, i2);
+    asc_gather(t3, table, i3);
+    for (uint32_t i = 0; i < kElements / (4 * lanes * kUnroll); ++i) {
+        vector_uint8_t packed[kUnroll];
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_loadalign_postupdate(packed[j], src, lanes);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j) {
+            vector_uint8_t a, b, c, d;
+            asc_gather(a, table, packed[j]);
+            asc_gather(b, t1, packed[j]);
+            asc_gather(c, t2, packed[j]);
+            asc_gather(d, t3, packed[j]);
+            asc_storealign_postupdate(dst, a, lanes, mask);
+            asc_storealign_postupdate(dst, b, lanes, mask);
+            asc_storealign_postupdate(dst, c, lanes, mask);
+            asc_storealign_postupdate(dst, d, lanes, mask);
+        }
+    }
+}
+
+// MXFP2 only. Process both bytes of each word independently: 3 * 0x50
+// fits in one byte and the masked result plus 0x30 is at most 0xc0.
+template <uint32_t kElements>
+__simd_vf__ inline void vf_unpack_w2_bits(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t lanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    static_assert(lanes == 128 and kElements % (8 * lanes) == 0);
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t codes, fields;
+    asc_duplicate_scalar(codes, uint16_t{0x0303});
+    asc_duplicate_scalar(fields, uint16_t{0x9090});
+    auto sp = reinterpret_cast<__ubuf__ uint16_t*>(src);
+    auto dp = reinterpret_cast<__ubuf__ uint16_t*>(dst);
+    for (uint32_t i = 0; i < kElements / (8 * lanes); ++i) {
+        vector_uint16_t packed;
+        asc_loadalign_postupdate(packed, sp, lanes);
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+            vector_uint16_t value = packed;
+            if (j != 0)
+                asc_shiftright_scalar(value, packed, 2 * j, mask);
+            asc_and(value, value, codes, mask);
+            asc_mul_scalar(value, value, uint16_t{0x50}, mask);
+            asc_and(value, value, fields, mask);
+            asc_add_scalar(value, value, uint16_t{0x3030}, mask);
+            asc_storealign_postupdate(dp, value, lanes, mask);
+        }
+    }
+}
+
 } // namespace deep_gemm::mega_moe

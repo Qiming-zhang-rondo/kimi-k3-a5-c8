@@ -1,7 +1,9 @@
 """Compare one exact EP8 decode run. Match samples by case and alternating-order round.
 
 P50/P95 cover EP-max microseconds per replay, averaged over --repeats.
-Overall speeds pool paired ratios within a mode. Every case has equal weight.
+median_speedup is the median paired ratio. p50_speedup divides the two
+latency medians. Assess the 2x W4 target per case via cases_p50_ge_2x.
+Overall metrics pool samples within a mode. Every case has equal weight.
 """
 import argparse
 import gzip
@@ -44,7 +46,13 @@ def manifest(meta):
     variants = variants + (['burst'] if a['compare_burst'] else [])
     require(len(variants) == len(set(variants)) and
             all(re.fullmatch('[a-z][a-z0-9_]{0,23}', v) for v in variants), 'Invalid or duplicate variant')
-    prefixes = ['w8', 'w2'] + ['w2_' + v for v in variants]
+    compare_w4 = a.get('compare_w4', False)
+    require(type(compare_w4) is bool, 'Invalid W4 selection')
+    if compare_w4:
+        require(meta.get('w4_mma_type') == 'fp8xfp4+fp8xfp4' and
+                meta.get('w4_e2m1_codes') == ([1, 4, 9, 12] if a['weight_format'] == 'mxfp2' else [0, 2, 12, 10]),
+                'Expected packed W4 with the same routed values')
+    prefixes = ['w8'] + (['w4'] if compare_w4 else []) + ['w2'] + ['w2_' + v for v in variants]
     labels = [p + '_' + mode for mode in a['modes'] for p in prefixes]
     cases = set(itertools.product(a['sizes'], a['seeds'], a['patterns']))
     return labels, cases
@@ -55,14 +63,17 @@ def metrics(times):
     for label, values in times.items():
         row = dict(p50_us=median(values), p95_us=sorted(values)[math.ceil(len(values) * .95) - 1])
         graph[label] = row
-        if label.startswith('w8_'):
+        if not label.startswith('w2_'):
             continue
         mode = label.rsplit('_', 1)[1]
         controls = ['w8_' + mode, 'w2_' + mode]
+        if 'w4_' + mode in times:
+            controls.append('w4_' + mode)
         # Isolate the changed step when the preceding implementation was timed.
         parent = {'pair': 'lut', 'ahead': 'pair', 'stripe': 'ahead', 'overlap': 'ahead',
                   'double': 'overlap', 'compact': 'overlap', 'scales': 'overlap',
-                  'combo': 'overlap', 'peer': 'combo'}.get(label.rsplit('_', 1)[0][3:])
+                  'combo': 'overlap', 'peer': 'combo', 'fix': 'combo', 'dispatch': 'combo',
+                  'reduce': 'combo', 'send': 'peer', 'early': 'combo', 'comm': 'peer'}.get(label.rsplit('_', 1)[0][3:])
         if parent and f'w2_{parent}_{mode}' in times:
             controls.append(f'w2_{parent}_{mode}')
         for base in controls:
@@ -72,8 +83,9 @@ def metrics(times):
             require(all(map(positive, ratios)), 'Invalid paired ratio')
             wins = sum(x > 1 for x in ratios)
             row['vs_' + base] = dict(pairs=len(ratios), median_speedup=median(ratios), wins=wins,
+                                     p50_speedup=median(times[base]) / row['p50_us'],
                                      win_rate=wins / len(ratios), ge_1p2x=sum(x >= 1.2 for x in ratios),
-                                     ge_1p5x=sum(x >= 1.5 for x in ratios))
+                                     ge_1p5x=sum(x >= 1.5 for x in ratios), ge_2x=sum(x >= 2 for x in ratios))
     return graph
 
 
@@ -112,10 +124,13 @@ def compare(data):
             if not ref.startswith('vs_'):
                 continue
             cells = [c['graph'][label][ref]['median_speedup'] for c in cases]
+            p50_ratios = [c['graph'][label][ref]['p50_speedup'] for c in cases]
             stats.update(cases_ge_1p2x=sum(x >= 1.2 for x in cells), cases_ge_1p5x=sum(x >= 1.5 for x in cells),
+                         cases_ge_2x=sum(x >= 2 for x in cells), cases_p50_ge_2x=sum(x >= 2 for x in p50_ratios),
+                         min_case_p50_speedup=min(p50_ratios),
                          regressions=[dict(size=c['size'], seed=c['seed'], pattern=c['pattern'], speedup=x)
                                       for c, x in zip(cases, cells) if x < 1])
-    return dict(ep=8, exact=True, overall=overall, cases=cases,
+    return dict(ep=8, exact=True, overall=overall, cases=cases, compare_w4=a.get('compare_w4', False),
                 **{k: a[k] for k in ('capacity', 'weight_format', 'transport', 'samples', 'repeats')})
 
 
@@ -142,8 +157,9 @@ def main():
         for ref, stats in row.items():
             if ref.startswith('vs_'):
                 print(f'{label} ({row["p50_us"]:.2f}/{row["p95_us"]:.2f} us P50/P95) vs {ref[3:]}: '
-                      f'{stats["median_speedup"]:.3f}x, wins {stats["win_rate"]:.1%}, '
+                      f'paired {stats["median_speedup"]:.3f}x, wins {stats["win_rate"]:.1%}, '
                       f'>=1.2x {stats["cases_ge_1p2x"]}/{n}, >=1.5x {stats["cases_ge_1p5x"]}/{n}, '
+                      f'P50 ratio >=2x {stats["cases_p50_ge_2x"]}/{n} (min {stats["min_case_p50_speedup"]:.3f}x), '
                       f'regressions {len(stats["regressions"])}/{n}')
 
 

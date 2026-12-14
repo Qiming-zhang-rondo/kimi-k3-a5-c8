@@ -13,16 +13,21 @@ tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
 
-def fixture():
+def fixture(compare_w4=False):
     args = dict(task='perf', weight_format='mxfp2', transport='hccl', modes=['serial', 'fused'], max_error=0.,
                 capacity=4096, samples=3, repeats=8, sizes=[1, 64], seeds=[127], patterns=['uniform'],
                 variants=['stripe', 'pair'], compare_burst=True, output='/private/raw')
     meta = dict(args=args, ep=8, low_latency=True, a8='MXFP8', weight_format='mxfp2',
                 device='192.0.2.12', extension='/private/extension', revision='secret')
+    if compare_w4:
+        args.update(compare_w4=True)
+        meta.update(w4_mma_type='fp8xfp4+fp8xfp4', w4_e2m1_codes=[1, 4, 9, 12])
     records = []
     for size in args['sizes']:
         w8 = [15, 45, 24] if size == 1 else [6, 5, 15]
         samples = dict(w8=w8, w2=[10, 20, 30], w2_stripe=[12, 10, 30], w2_pair=[10, 30, 20], w2_burst=[15, 20, 24])
+        if compare_w4:
+            samples['w4'] = [20, 60, 24] if size == 1 else [10, 12, 20]
         graph = {k + '_' + mode: dict(ep_max_us=values[:]) for k, values in samples.items() for mode in args['modes']}
         precision = {k: dict(exact=True, max_row_error=0.) for k in graph}
         records.append(dict(size=size, seed=127, pattern='uniform', precision=precision, graph=graph))
@@ -51,6 +56,38 @@ class TestCompare(unittest.TestCase):
             for field in ('graph', 'precision'):
                 record[field] = {k: v for k, v in record[field].items() if not k.startswith(('w2_stripe_', 'w2_pair_'))}
         self.assertIn('vs_w2_serial', tool.compare(data)['overall']['w2_burst_serial'])
+
+    def test_w4_p50_target_distinct_from_paired_ratios(self):
+        result = tool.compare(fixture(True))
+        graph = result['cases'][0]['graph']
+        self.assertEqual(graph['w4_fused'], dict(p50_us=24, p95_us=60))
+        self.assertIn('vs_w4_serial', graph['w2_serial'])
+        stripe = graph['w2_stripe_fused']['vs_w4_fused']
+        self.assertEqual(stripe['p50_speedup'], 2)
+        self.assertEqual(stripe['median_speedup'], 20 / 12)
+        self.assertEqual(stripe['ge_2x'], 1)
+        overall = result['overall']['w2_stripe_fused']['vs_w4_fused']
+        self.assertEqual((overall['cases_p50_ge_2x'], overall['cases_ge_2x']), (1, 0))
+        self.assertEqual(overall['min_case_p50_speedup'], 1)
+
+    def test_w4_rejects_mixed_or_nonexact_comparisons(self):
+        for change in (lambda d: d['meta']['args'].update(compare_w4=False),
+                       lambda d: d['meta'].pop('w4_mma_type'),
+                       lambda d: d['meta'].update(w4_mma_type='fp4xfp4+fp4xfp4'),
+                       lambda d: d['meta']['w4_e2m1_codes'].reverse(),
+                       lambda d: d['records'][0]['graph'].pop('w4_serial'),
+                       lambda d: d['records'][1]['precision']['w4_fused'].update(exact=False)):
+            data = fixture(True)
+            change(data)
+            with self.assertRaises(ValueError):
+                tool.compare(data)
+
+    def test_w2_parent_controls(self):
+        parents = dict(fix='combo', dispatch='combo', reduce='combo', send='peer', early='combo', comm='peer')
+        names = ['w8', 'w2', 'w2_combo', 'w2_peer'] + ['w2_' + key for key in parents]
+        graph = tool.metrics({name + '_stream': [1, 2, 3] for name in names})
+        for name, parent in parents.items():
+            self.assertIn(f'vs_w2_{parent}_stream', graph[f'w2_{name}_stream'])
 
     def test_incomplete_or_inexact(self):
         data = fixture()

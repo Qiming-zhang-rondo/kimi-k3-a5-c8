@@ -169,6 +169,50 @@ class TestForward(unittest.TestCase):
             decoded = torch.stack([lut[((vectors >> b) & 3).long()] for b in (0, 2, 4, 6)], dim=1)
             self.assertTrue(torch.equal(decoded.flatten(), ref.view(torch.uint8).flatten()))
 
+    def test_w4_routed_layout_and_scale_bias(self):
+        # Run the benchmark encoder and real NZ transform on CPU. Reconstruct
+        # the output of vf_cast_fp4_to_fp8_scaled independently for both layers.
+        with patch.dict(sys.modules, {'deep_gemm': self.dg, 'torch_npu': SimpleNamespace()}):
+            import ep8_decode as bench
+        rng = torch.Generator().manual_seed(420)
+        for fmt in ('int2', 'mxfp2'):
+            fp4, fp8 = [], []
+            for n in (512, 256):
+                shape = (2, n, 256)
+                if fmt == 'mxfp2':
+                    q = torch.randint(4, shape, generator=rng, dtype=torch.uint8)
+                    values = torch.tensor([.5, 2., -.5, -2.])[q.long()]
+                else:
+                    q = torch.randint(-2, 2, shape, generator=rng, dtype=torch.int8)
+                    values = q.float()
+                scale = torch.randint(120, 124, (2, n, 8), generator=rng, dtype=torch.uint8).view(torch.int16)
+                fp4.append((bench.pack_w4(q, fmt), scale))
+                fp8.append((values.to(torch.float8_e4m3fn), scale))
+            packed = self.dg.transform_weights_for_mega_moe(*fp4, mma_type=bench.W4, activation='situglu')
+            expanded = self.dg.transform_weights_for_mega_moe(*fp8, mma_type=bench.W8, activation='situglu')
+            for (w, sf), (ref, ref_sf) in zip(packed, expanded):
+                self.assertEqual(w.dtype, torch.int8)
+                self.assertEqual(w.numel() * 2, ref.numel())
+                b = w.view(torch.uint8)
+                nibble = torch.stack((b & 15, b >> 4), dim=-1).flatten(-2)
+                bits = ((nibble & 8) << 4) | ((nibble & 7) << 2)
+                self.assertTrue(torch.equal(bits.view(torch.float8_e4m3fn).float() * 64, ref.float()))
+                self.assertTrue(torch.equal(sf.view(torch.uint8), ref_sf.view(torch.uint8) + 6))
+
+    def test_w4_decode_stream_and_empty_rank(self):
+        for mode in ('fp8xfp4', 'fp8xfp4+fp8xfp4'):
+            self.buf.mma_type = mode
+            for opts in ({}, dict(low_latency=True, w2_variant='fix'), dict(low_latency=True, w2_return_burst=True)):
+                with self.assertRaises(ValueError):
+                    self.call(2, **opts)
+            self.events.clear()
+            self.call(2, low_latency=True, shared_input_stream=self.side)
+            self.assertEqual(self.events, [('side', 'wait', 'main'), ('side', 'quant', 3072),
+                                           ('main', 'quant', 1536), ('main', 'wait', 'side'), ('main', 'launch', False)])
+            self.events.clear()
+            self.call(0, low_latency=True, fused_input_prepare=True)
+            self.assertEqual(self.events, [('main', 'launch', False)])
+
     def test_mma_selection(self):
         for mode in ('fp8xmxfp2+fp8xmxfp2', 'fp8xint2+fp8xint2'):
             self.assertEqual(self.dg._mma_formats(mode), (False, False))
@@ -186,7 +230,8 @@ class TestForward(unittest.TestCase):
                                        ('main', 'quant', 1536), ('main', 'wait', 'side'), ('main', 'launch', True)])
 
     def test_variant_and_stage_boundaries(self):
-        for index, name in enumerate(('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer')):
+        for index, name in enumerate(('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact',
+                                      'scales', 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith')):
             self.events.clear()
             def phase(label, live):
                 self.assertIsInstance(live[0], torch.Tensor)

@@ -282,7 +282,8 @@ public:
         ActivationBuffer{next_offset, config.num_max_tokens_per_rank, config.shared_hidden, false} : input.acts;
     ActivationBuffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden, config.shared_l2_fp4()};
 
-    // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
+    // Per route: rank [31:24], threshold [23:0] (block, or local expert for
+    // W2 early return). 0xffffff waits for the rank, UINT32_MAX masks a route.
     Buffer<uint32_t> token_dst_metadata{
         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
 

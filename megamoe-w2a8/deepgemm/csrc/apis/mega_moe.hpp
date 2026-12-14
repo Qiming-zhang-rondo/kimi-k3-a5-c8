@@ -48,6 +48,9 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     const bool linear2_fp4 = mma_type == "fp4xfp4+fp4xfp4";
     const bool linear1_fp4 = linear2_fp4 or mma_type == "fp4xfp4+fp8xfp4";
     const bool routed_w8a8 = mma_type == "fp8xfp8+fp8xfp8";
+    // W4A8 keeps both activations and the shared expert in FP8. Only the
+    // routed weights go through the packed E2M1 -> E4M3 AIV0 pipeline.
+    const bool routed_w4a8 = mma_type == "fp8xfp4" or mma_type == "fp8xfp4+fp8xfp4";
     // Both formats have the same storage. The caller selects the codebook
     // explicitly, and the specialization carries it through to the AIV.
     const uint32_t w2_lut = mma_type == "fp8xmxfp2+fp8xmxfp2" ? layout::kMxFp2Lut :
@@ -55,10 +58,11 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     const bool routed_w2a8 = w2_lut != 0;
     if (routed_w2a8)
         DJ_HOST_ASSERT(m2_projected and num_ranks == 8, "W2A8 decode requires M2 EP8");
-    DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or routed_w2a8 or mma_type == "fp8xfp4" or mma_type == "fp8xfp4+fp8xfp4",
+    DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or routed_w2a8 or routed_w4a8,
                    "Unsupported MegaMoE mma_type: {}", mma_type);
     if (m2_projected)
-        DJ_HOST_ASSERT((routed_w8a8 or routed_w2a8) and not shared_w8a8 and num_shared_experts == 1 and hidden == 1536 and
+        DJ_HOST_ASSERT((routed_w8a8 or routed_w2a8 or (routed_w4a8 and num_ranks == 8)) and
+                       not shared_w8a8 and num_shared_experts == 1 and hidden == 1536 and
                        intermediate_hidden == 1536 and num_topk == 12 and num_experts == 512);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
                               num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected, w2_lut}};
@@ -253,11 +257,12 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     }
 
     const bool w2 = workspace.config.w2_lut != 0;
+    const bool m2_w4 = m2_projected and not (workspace.config.routed_w8a8 or w2);
     DJ_HOST_ASSERT(not w2_return_burst or w2);
-    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 10 and !w2_return_burst));
-    if (w2) {
+    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 22 and !w2_return_burst));
+    if (w2 or m2_w4) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,
-                       "W2A8 requires explicit low_latency=True on every rank and M <= 4096");
+                       "M2 W2A8/W4A8 requires explicit low_latency=True on every rank and M <= 4096");
         DJ_HOST_ASSERT(y.scalar_type() == torch::kBFloat16 and not rms_weight.has_value());
         const auto same_device = [&](const auto& pair) {
             return std::get<0>(pair).device() == y.device() and std::get<1>(pair).device() == y.device();

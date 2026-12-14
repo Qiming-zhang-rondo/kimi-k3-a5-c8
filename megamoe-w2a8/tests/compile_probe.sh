@@ -117,20 +117,26 @@ def verify_elf(path):
 
 failed = 0
 luts = {"mxfp2": 0xc0b04030, "int2": 0xb8c03800}
-variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "compact", "scales", "combo", "peer")
-selected = os.getenv("W2_PROBE_VARIANTS", "base,burst,lut,pair,ahead,stripe,overlap,double,compact,scales,combo,peer").split(",")
-if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst"}:
+variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "compact", "scales", "combo", "peer",
+            "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith")
+selected = os.getenv("W2_PROBE_VARIANTS", ",".join((*variants, "burst", "w4", "w8"))).split(",")
+if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst", "w4", "w8"}:
     sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")
 for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), selected):
     burst = name == "burst"
-    variant = 0 if burst else variants.index(name)
+    # W4 uses E2M1 weights with both activations kept at MXFP8.
+    if name in ("w4", "w8"):
+        if fmt != "mxfp2":
+            continue
+        fmt, lut = "ref", 0
+    variant = variants.index(name) if name in variants else 0
     label = "%s_m%d_%s" % (fmt, m, name)
     case = run / label
     case.mkdir()
     # M itself is a runtime argument. Mirror the two M-dependent JIT predicates.
     args = [8, 512, 1, capacity, 12, 1536, 1536, True, progress, "bfloat16_t",
-            False, False, False, False, False, False, False, False, True, True,
-            m <= 64, 64 < m <= (256 if name == "peer" else 128), lut, burst, variant]
+            False, False, False, False, False, False, False, name == "w8", True, True,
+            m <= 64, 64 < m <= (256 if name in ("peer", "send", "comm") else 128), lut, burst, variant]
     source = template.format(*(str(v).lower() for v in args))
     (case / "kernel.asc").write_text(source)
     row = {"label": label, "template_args": args, "status": "EMITTED"}
