@@ -27,6 +27,15 @@
 #ifndef QSFA_RECENT_EARLY_HOT
 #define QSFA_RECENT_EARLY_HOT 0
 #endif
+#ifndef GLM_B_GROUPED_META
+#define GLM_B_GROUPED_META 0
+#endif
+#ifndef GLM_B_OVERLAP_HOT
+#define GLM_B_OVERLAP_HOT 0
+#endif
+#if GLM_B_OVERLAP_HOT && (!QSFA_RECENT_EARLY_HOT || GLM_FP8_RECENT)
+#error "GLM BF16 overlap requires early, independent hot NZ writes"
+#endif
 #ifndef QSFA_RECENT_KV_SPLIT
 #define QSFA_RECENT_KV_SPLIT 0
 #endif
@@ -149,7 +158,7 @@ public:
         recentTagsGm.SetGlobalBuffer((__gm__ int64_t *)ringTags);
         recentPositionsGm.SetGlobalBuffer((__gm__ int64_t *)queryPositions);
         recentVToMte2 = GetTPipePtr()->AllocEventID<HardEvent::V_MTE2>();
-#if !QSFA_RECENT_EARLY_HOT
+#if !QSFA_RECENT_EARLY_HOT || GLM_B_OVERLAP_HOT
         recentMte2ToMte3 = GetTPipePtr()->AllocEventID<HardEvent::MTE2_MTE3>();
 #endif
     }
@@ -168,7 +177,12 @@ public:
         recentFaultsGm.SetGlobalBuffer((__gm__ int32_t *)faults);
         recentServingPools = pools;
         recentServingQueries = queries;
+#if GLM_B_GROUPED_META
+        // 32B each for valid, sticky-fault scratch, position, bank and epoch.
+        tPipe->InitBuffer(recentServingMeta, 5 * 32);
+#else
         tPipe->InitBuffer(recentServingMeta, 64);
+#endif
 #if QSFA_BATCHED_PREFETCH_TAGS
         // Dedicated storage; never alias KV tiles or the scalar fault buffer.
         tPipe->InitBuffer(recentServingTagCache,
@@ -346,6 +360,39 @@ private:
         SetFlag<HardEvent::MTE2_S>(recentMetaMte2S);
         WaitFlag<HardEvent::MTE2_S>(recentMetaMte2S);
         recentTagsReady = true;
+    }
+#endif
+#if GLM_B_GROUPED_META
+    // Four independent, tiny GM reads need a single MTE2 -> S join. Give
+    // every padded copy its own 32B block. Block 1 is reserved for faults.
+    template <typename M>
+    __aicore__ inline void QueueServingWord(GlobalTensor<M> &gm, uint64_t index, uint32_t block)
+    {
+        auto local = recentServingMeta.template Get<M>();
+        DataCopyExtParams copy{};
+        copy.blockCount = 1;
+        copy.blockLen = sizeof(M);
+        DataCopyPadExtParams<M> pad{};
+        pad.isPad = false;
+        DataCopyPad(local[block * (32 / sizeof(M))], gm[index], copy, pad);
+    }
+
+    __aicore__ inline void ReadBQueryMeta(uint64_t row, uint64_t batch)
+    {
+        // The batched Split-KV scheduler already checked the TND owner and
+        // query bounds. Keep the fresh validity read on every invocation.
+        QueueServingWord(recentQueryValidGm, row, 0);
+        QueueServingWord(recentPositionsGm, row, 2);
+        QueueServingWord(recentRequestBanksGm, batch, 3);
+        QueueServingWord(recentRequestEpochsGm, batch, 4);
+        SetFlag<HardEvent::MTE2_S>(recentMetaMte2S);
+        WaitFlag<HardEvent::MTE2_S>(recentMetaMte2S);
+        recentRouteActive = recentServingMeta.template Get<uint8_t>().GetValue(0) != 0;
+        recentQueryPosition = recentServingMeta.template Get<int64_t>().GetValue(2 * 4);
+        recentServingBank = recentServingMeta.template Get<int32_t>().GetValue(3 * 8);
+        recentServingEpoch = recentServingMeta.template Get<int64_t>().GetValue(4 * 4);
+        SetFlag<HardEvent::S_MTE2>(recentMetaSMte2);
+        WaitFlag<HardEvent::S_MTE2>(recentMetaSMte2);
     }
 #endif
     template <typename M>
@@ -795,12 +842,18 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::PrepareRecentQuery(
             constInfo.dSizeVInput == 400 && constInfo.dSizeNope == 512 &&
             constInfo.dSizeRope == 64 && constInfo.sparseBlockSize == 1;
         if (recentRouteActive) {
+#if GLM_B_GROUPED_META
+            ReadBQueryMeta(globalRow, runInfo.boIdx);
+#else
             recentRouteActive = ReadServingScalar(recentQueryValidGm, globalRow) != 0;
+#endif
         }
         if (recentRouteActive) {
+#if !GLM_B_GROUPED_META
             recentQueryPosition = ReadServingScalar(recentPositionsGm, globalRow);
             recentServingBank = ReadServingScalar(recentRequestBanksGm, runInfo.boIdx);
             recentServingEpoch = ReadServingScalar(recentRequestEpochsGm, runInfo.boIdx);
+#endif
             if (recentQueryPosition < 0 || recentServingBank < 0 ||
                 recentServingBank >= recentServingPools || recentServingEpoch < 0) {
                 MarkServingFault();
@@ -1536,6 +1589,11 @@ __aicore__ inline void Recent128QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseK
             stage0InQue.FreeTensor(kvInUb);
             return;
         }
+#if GLM_B_OVERLAP_HOT
+        // Signal cold MTE2 -> V before BF16 transfers. This event covers
+        // only packed C4 rows and cannot stall cold VF on the hot DMA.
+        stage0InQue.EnQue(kvInUb);
+#endif
 #if QSFA_RECENT_EARLY_HOT
         LocalTensor<Q_T> kvDequantOutUb;
         const bool hasEarlyHot = recentRouteActive && recentHotMask != 0;
@@ -1546,7 +1604,9 @@ __aicore__ inline void Recent128QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseK
             ReadRecentHotRows(kvDequantOutUb, dealRow);
         }
 #endif
+#if !GLM_B_OVERLAP_HOT
         stage0InQue.EnQue(kvInUb);
+#endif
         kvInUb = stage0InQue.DeQue<KV_T>();
 
         // 2、dequant by vf
@@ -1556,9 +1616,15 @@ __aicore__ inline void Recent128QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseK
             kvDequantOutUb = stage0OutQue.AllocTensor<Q_T>();
         }
         DequantKvRouted(kvDequantOutUb, kvInUb, dealRow, constInfo);
+#if GLM_B_OVERLAP_HOT
+        // VF writes only cold NZ rows. MTE3 must wait on BOTH producers:
+        // hot MTE2 via this event, cold V via the VECOUT queue below.
+        WaitRecentHotRows();
+#else
         // Both cold and hot MTE2 writes completed at input DeQue above.
         // The normal output V->MTE3 queue join below completes the transitive
         // MTE2->V->MTE3 dependency. No second MTE2->MTE3 event is needed.
+#endif
 #else
         LocalTensor<Q_T> kvDequantOutUb = stage0OutQue.AllocTensor<Q_T>();
 #if QSFA_RECENT_ROUTE_HOT

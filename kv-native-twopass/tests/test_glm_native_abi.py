@@ -1,4 +1,4 @@
-"""Compile the real GLM host ABI, replacing only the two A5 launchers.
+"""Compile the real GLM host ABI, replacing only the A5 launchers.
 
 These tests check host serialization and dispatch, never device execution.
 """
@@ -45,6 +45,10 @@ static int32_t record(void *stream, const BatchedSeparateQueryBuffers *s,
 extern "C" int32_t GlmLaunchBf16(void *stream, const BatchedSeparateQueryBuffers *s,
                                 uint32_t n, uint32_t w) {
     return record(stream, s, n, w, 41);
+}
+extern "C" int32_t GlmLaunchBf16Early(void *stream, const BatchedSeparateQueryBuffers *s,
+                                     uint32_t n, uint32_t w) {
+    return record(stream, s, n, w, 43);
 }
 extern "C" int32_t GlmLaunchFp8(void *stream, const BatchedSeparateQueryBuffers *s,
                                uint32_t n, uint32_t w) {
@@ -128,7 +132,7 @@ class NativeHostAbiTests(unittest.TestCase):
         self.assertEqual(buf.raw, initial)
 
     def test_dispatch_buffer_order_and_element_strides(self):
-        for mode, window, result in ((0, 0, 41), (1, 128, 41), (2, 128, 42)):
+        for mode, window, result in ((0, 0, 41), (1, 128, 41), (2, 128, 42), (3, 128, 43)):
             for splits in (2, 4):
                 with self.subTest(mode=mode, splits=splits):
                     rc = self.lib.GlmRecentRun(self.trace, self.pointers, 19, mode, splits)
@@ -142,7 +146,7 @@ class NativeHostAbiTests(unittest.TestCase):
         run = self.lib.GlmRecentRun
         self.assertEqual(run(None, self.pointers, 19, 1, 2), -1)
         self.assertEqual(run(self.trace, None, 19, 1, 2), -1)
-        for n, mode, splits in ((18, 1, 2), (20, 1, 2), (19, 3, 2), (19, 1, 1), (19, 1, 8)):
+        for n, mode, splits in ((18, 1, 2), (20, 1, 2), (19, 4, 2), (19, 1, 1), (19, 1, 8)):
             self.assertEqual(run(self.trace, self.pointers, n, mode, splits), -1)
         for i in range(19):
             for bad in (None, self.pointers[i] + 16):

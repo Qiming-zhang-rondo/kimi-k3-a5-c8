@@ -41,6 +41,7 @@ if(NOT ASCENDC_RUNTIME_LIBRARY)
 endif()
 message(STATUS "Matched ASC runtime: ${ASCENDC_RUNTIME_LIBRARY}")
 add_library(glm_recent128 SHARED batched_separate_query_wrapper.asc glm_fp8.asc
+    glm_b_store.asc glm_b_early.asc
     kv_split_reduce.asc kv_split_reduce_head4.asc glm_abi.cpp)
 option(GLM_FP8_MASKED "One masked E4M3 vector function per mixed tile" ON)
 set(GLM_FP8_LOAD_ROWS "32" CACHE STRING "FP8 VECIN gather rows (16 or 32)")

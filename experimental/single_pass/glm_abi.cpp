@@ -33,11 +33,11 @@ extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t GlmRecentPlan(
 }
 
 // Fields are ordered explicitly to keep the Python side free of C++ padding.
-// mode 0 = W0, 1 = BF16 W128, 2 = E4M3FN/128 W128.
+// mode 0 = W0, 1 = BF16 W128, 2 = E4M3FN/128 W128, 3 = BF16 early prefetch W128.
 extern "C" QSFA_SINGLE_PASS_EXPORT int32_t GlmRecentRun(
     void *stream, uint8_t *const *p, uint32_t count, uint32_t mode, uint32_t splits)
 {
-    if (!stream || !p || count != 19 || mode > 2 || (splits != 2 && splits != 4)) return -1;
+    if (!stream || !p || count != 19 || mode > 3 || (splits != 2 && splits != 4)) return -1;
     for (uint32_t i = 0; i < count; ++i) {
         if (!p[i] || reinterpret_cast<uintptr_t>(p[i]) % 32) return -2;
     }
@@ -51,6 +51,7 @@ extern "C" QSFA_SINGLE_PASS_EXPORT int32_t GlmRecentRun(
     b.output = p[16]; b.workspace = p[17]; b.tiling = p[18];
     s.queryHeadStride = 512; s.queryTokenStride = 64 * 512;
     s.ropeHeadStride = 64; s.ropeTokenStride = 64 * 64; s.headCount = 64;
+    if (mode == 3) return GlmLaunchBf16Early(stream, &s, splits, 128);
     return mode == 2 ? GlmLaunchFp8(stream, &s, splits, 128)
                      : GlmLaunchBf16(stream, &s, splits, mode == 1 ? 128 : 0);
 }
