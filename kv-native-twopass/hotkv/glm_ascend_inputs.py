@@ -60,7 +60,7 @@ class _Packer:
         self.t, self.npu = torch, torch_npu
         self.padding = torch.zeros((CAPACITY, 16), dtype=torch.uint8, device=device)
 
-    def cold(self, kv, rope):
+    def cold(self, kv, rope, *, out=None):
         q, s = self.npu.npu_dynamic_mx_quant(
             kv.view(-1, 1, 512), dst_type=self.npu.float4_e2m1fn_x2, **C4_ARGS)
         n = len(kv)
@@ -70,7 +70,7 @@ class _Packer:
         u8 = self.t.uint8
         return self.t.cat((q.contiguous().view(u8).reshape(n, 256),
                            rope.view(u8).reshape(n, 128),
-                           s.contiguous().view(u8).reshape(n, 16)), dim=-1)
+                           s.contiguous().view(u8).reshape(n, 16)), dim=-1, out=out)
 
     def hot(self, kv):
         q, s = self.npu.npu_dynamic_block_quant(

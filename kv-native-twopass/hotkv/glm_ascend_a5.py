@@ -13,6 +13,8 @@ import traceback
 import numpy as np
 
 import glm_graph as graphs
+import glm_b_dist
+from glm_b_overlap import BReader, COMM, DUAL, SERIAL
 from glm_ascend_inputs import AscendInputs
 from glm_ascend_reader import InstalledC4, Library, Reader
 from glm_cases import hot_stats, make_case, parse_hits
@@ -38,6 +40,8 @@ def verify_graph(t, reader, graph, pipeline):
     try:
         for cache, slots in rows:
             cache.index_fill_(0, slots, 165)
+        if pipeline and isinstance(reader, BReader):
+            reader.poison()
         graph.output.fill_(float('nan'))
         if isinstance(reader, Reader):
             # A replay that only includes the reducer must fail too.
@@ -82,6 +86,29 @@ def validate(t, reader, inputs, hits, item, warmup):
     return g
 
 
+def comparisons(readers, team):
+    """Each pair isolates one change or checks the complete path against stock B."""
+    for name in readers:
+        if name == "installed_W0":
+            continue
+        mode, split = name.split("_")
+        if team is not None:
+            if mode in ("Bhide", "Bone"):
+                yield name, "Bcomm_" + split, ("pipeline",)
+        elif mode in ("A", "B", "C"):
+            if mode != "A":
+                yield name, "A_" + split, SCOPES
+            if "installed_W0" in readers:
+                yield name, "installed_W0", SCOPES
+        else:
+            yield name, "B_" + split, ("pipeline",)
+            if mode == "Bearly":
+                yield name, "Bstore_" + split, SCOPES
+            if mode in DUAL:
+                base = "Bstore_" if mode == "Bdual" else "Bearly_"
+                yield name, base + split, ("pipeline",)
+
+
 def run_case(t, lib, data, args, entry, save):
     inputs = AscendInputs(data, args.device, keys=getattr(args, "keys", 8192),
                           b_only=bool(getattr(args, "b_candidates", ())))
@@ -89,18 +116,35 @@ def run_case(t, lib, data, args, entry, save):
     entry.update(input_sha256=identity(data), source_kind=data["source_kind"],
                  selection_source=data["selection_source"], hot=info, **inputs.metadata,
                  results={}, status="VALIDATING")
+    team = getattr(args, "team", None)
+    candidates = getattr(args, "b_candidates", ())
+    if team is not None:
+        settings = dict(library=lib.sha256, splits=args.splits, timing=args.timing,
+                        repeats=args.repeats, iterations=args.iterations, warmup=args.warmup,
+                        candidates=candidates, metadata=inputs.metadata)
+        entry["rank_agreement"] = team.check_case(entry["input_sha256"], settings)
     readers = {}
-    if not args.skip_installed:
+    if team is None and not args.skip_installed:
         readers["installed_W0"] = InstalledC4(t, inputs.variants["A"], inputs.scale)
     for n in args.splits:
         for mode, variant in inputs.variants.items():
-            readers[f"{mode}_S{n}"] = Reader(t, lib, variant, n, inputs.scale)
+            if team is None or mode == "B":
+                readers[f"{mode}_S{n}"] = Reader(t, lib, variant, n, inputs.scale)
+        for kind in candidates:
+            readers[f"{kind}_S{n}"] = BReader(t, lib, inputs.variants["B"], n, inputs.scale, kind, team)
     captures = {}
     for name, reader in readers.items():
         item = entry["results"][name] = dict(reader.variant.metadata, status="CHECKING")
+        if isinstance(reader, BReader):
+            item.update(reader.details)
         save()
         try:
             captures[name] = validate(t, reader, inputs, info["recent_selected_per_row"], item, args.warmup)
+            if isinstance(reader, BReader):
+                stock = captures[f"B_S{reader.splits}"]["pipeline"].reference
+                item["vs_original_B"] = gate(captures[name]["pipeline"].reference, stock, CONSISTENCY)
+                if team is not None:
+                    team.check_case(entry["input_sha256"], dict(validated=name))
         except Exception:
             item.update(status="REJECTED")
             entry.update(status="REJECTED", failed_at=name)
@@ -114,21 +158,19 @@ def run_case(t, lib, data, args, entry, save):
     # Complete every accuracy check first. Keep timing private until the last
     # replay and sticky fault check have passed for every reader on this case.
     measurements = {}
-    for name, pair in captures.items():
-        if name == "installed_W0":
-            continue
-        control = "A_" + name.split("_")[1]
-        baselines = [control] if control != name else []
-        if "installed_W0" in readers:
-            baselines.append("installed_W0")
-        for base in baselines:
-            measurements[name + "_vs_" + base] = {
-                scope: graphs.paired(t, captures[base][scope], pair[scope],
-                                     iterations=args.iterations, repeats=args.repeats)
-                for scope in SCOPES}
+    for name, base, scopes in comparisons(readers, team):
+        pair = measurements[name + "_vs_" + base] = {}
+        for scope in scopes:
+            lhs, rhs = captures[base][scope], captures[name][scope]
+            if team is None:
+                pair[scope] = graphs.paired(t, lhs, rhs, iterations=args.iterations, repeats=args.repeats)
+            else:
+                pair[scope] = team.paired(graphs, lhs, rhs, args.iterations, args.repeats)
     for reader in readers.values():
         if isinstance(reader, Reader):
             reader.check_faults()
+    if team is not None:
+        team.check_case(entry["input_sha256"], dict(measured=list(measurements)))
     entry.update(paired=measurements, status="MEASURED")
 
 
@@ -155,7 +197,10 @@ def summary(report):
 def parse(argv):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--lib", type=Path, required=True)
-    p.add_argument("--device", required=True)
+    p.add_argument("--device")
+    p.add_argument("--b-suite", choices=("serial", "overlap"),
+                   help="BF16 B ablations. overlap also runs the two-stream schedules.")
+    p.add_argument("--tp-physical-ids", help="torchrun only, allocated HCCL devices in rank order")
     p.add_argument("--physical-id", type=int, help="npu-smi ID if remapped")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--timing", choices=("none", "graph"), default="none")
@@ -171,7 +216,16 @@ def parse(argv):
     p.add_argument("--iterations", type=int, default=50)
     p.add_argument("--repeats", type=int, default=10)
     a = p.parse_args(argv)
-    if not re.fullmatch(r"npu:[0-9]+", a.device):
+    a.b_candidates = ()
+    a.team = None
+    if a.tp_physical_ids is not None:
+        if a.b_suite != "overlap" or a.device is not None or a.physical_id is not None:
+            p.error("Use --b-suite overlap with --tp-physical-ids only under torchrun")
+        glm_b_dist.prepare(a)
+        a.b_candidates, a.skip_installed = COMM, True
+    elif a.b_suite:
+        a.b_candidates = SERIAL if a.b_suite == "serial" else SERIAL + DUAL
+    if not re.fullmatch(r"npu:[0-9]+", a.device or ""):
         p.error("Select an allocated logical NPU explicitly, e.g. npu:0")
     if a.physical_id is not None and a.physical_id < 0:
         p.error("Invalid physical card ID")
@@ -201,9 +255,10 @@ def main(argv=None):
     root = args.output.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     src = Path(__file__).resolve().parent
-    report = dict(status="STARTED", version="glm-ascendc-recent128-v1", device=args.device,
+    report = dict(status="STARTED", version="glm-ascendc-recent128-v2", device=args.device,
                   limits=dict(decoded=MATCH, consistency=CONSISTENCY), cases=[],
                   geometry=dict(batch=1, keys=args.keys, queries=4, heads=64, dim=512, topk=2048, tile=128),
+                  b_suite=args.b_suite, b_candidates=args.b_candidates,
                   timing=args.timing, installed_control=not args.skip_installed, splits=args.splits,
                   scope="fixed Q and TopK; read includes reduction; pipeline adds four KV writes including quantization",
                   source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -232,7 +287,13 @@ def main(argv=None):
                       device_name=torch.npu.get_device_name(torch.npu.current_device()),
                       library_sha256=lib.sha256, fp8_gather_rows=lib.fp8_load_rows,
                       fp8_masked=lib.masked)
-        with torch.inference_mode():
+        if args.tp_physical_ids is not None:
+            args.team = glm_b_dist.Team(torch, args)
+            report.update(hccl=dict(world=args.team.world, rank=args.team.rank,
+                                    physical_ids=args.team.physical_ids,
+                                    scope="sharded four-row KV, replicated Q4, single-host collective microbenchmark"))
+        # HCCL workers may mutate output tensors outside the inference-mode context.
+        with torch.inference_mode(args.team is None):
             for data in cases(args):
                 entry = {}
                 report["cases"].append(entry)
@@ -250,6 +311,8 @@ def main(argv=None):
         print(report["error"], file=sys.stderr)
         return 1
     finally:
+        if args.team is not None:
+            args.team.close()
         save()
         print(summary(report), end="", flush=True)
 
