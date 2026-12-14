@@ -1,0 +1,30 @@
+{
+  "test_date": "2026-12-14",
+  "branch": "glm/recent128-va-1214",
+  "commit": "cc61e88",
+  "machine": "2004 (10.83.63.148), NPU:0, Ascend950DT_9582",
+  "results": {
+    "inspect": {
+      "status": "manual_port_required",
+      "tap_point": "_mxfp4_custom_kv_rmsnorm_rope at line 218",
+      "overlay": "not yet installed"
+    },
+    "build": {
+      "status": "VA_BUILD_OK",
+      "output": "/tmp/va_run_Ep7JM7/build/libqsfa_recent128_direct.so",
+      "cmake": "used existing CANN root (cann-9.2.1)"
+    },
+    "gate": {
+      "status": "VA_READER_GRAPH_OK",
+      "note": "service pending",
+      "baseline_check": "passed",
+      "candidate_check": "passed"
+    }
+  },
+  "notes": [
+    "idle_device gate patched (A5 base HBM ~4800MB; same fix as before)",
+    "SFA_SDK_ROOT set to CANN root for bisheng compiler match",
+    "Single-operator reader graph validation passed",
+    "Full VA serving A/B comparison (TTFT/TPOT) pending service deployment"
+  ]
+}
