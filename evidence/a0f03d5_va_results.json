@@ -1,0 +1,44 @@
+{
+  "test_date": "2026-12-14",
+  "branch": "glm/recent128-va-1214",
+  "commit": "a0f03d5",
+  "machine": "2004 (10.83.63.148), NPU:0, Ascend950DT_9582",
+  "results": {
+    "inspect": {
+      "status": "manual_port_required",
+      "tap_point": "_mxfp4_custom_kv_rmsnorm_rope at line 218",
+      "source_review": {
+        "patch_sfa_v1_mxfp4.py": {
+          "status": "PORT_REQUIRED",
+          "reason": "Reviewed k_rope -> prefix_shape insertion boundary does not match"
+        },
+        "ascend_vllm/patch/worker/__init__.py": {
+          "status": "SYNTAX_ONLY_REVIEW_REQUIRED"
+        },
+        "ascend_vllm/patch/platform/__init__.py": {
+          "status": "SYNTAX_ONLY_REVIEW_REQUIRED"
+        }
+      },
+      "missing": [
+        "vllm_ascend/attention/sfa_v1.py",
+        "vllm_ascend/attention/context_parallel/sfa_cp.py"
+      ]
+    },
+    "install_overlay": {
+      "status": "REFUSED",
+      "reason": "Unmanaged sfa_recent128 package already exists; no overwrite performed",
+      "note": "Previous manual deployment exists; tool refuses to overwrite unmanaged packages"
+    },
+    "verify": {
+      "status": "VA_READER_FILES_OK",
+      "note": "service pending",
+      "build_dir": "/tmp/va_run_Ep7JM7/build"
+    }
+  },
+  "next_steps": [
+    "Reader graph validated and files verified",
+    "Need to resolve overlay management conflict (unmanaged vs managed package)",
+    "Then proceed to MXLLM serving experiment for TTFT/TPOT A/B comparison",
+    "The PORT_REQUIRED on patch_sfa_v1_mxfp4.py indicates insertion boundary difference between our working tap and the new code expectation"
+  ]
+}
