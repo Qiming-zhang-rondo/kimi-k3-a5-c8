@@ -1,0 +1,33 @@
+{
+  "test_date": "2026-12-14",
+  "branch": "feat/megamoe-w2a8-decode",
+  "commit": "cf90427",
+  "machine": "2004 (10.83.63.148), 8x Ascend950DT_9582, CANN 9.2.1",
+  "results": {
+    "cpu_tests": {"status": "PASS", "details": "16/16"},
+    "compile_probe": {"status": "PASS", "details": "12/12"},
+    "torch_extension_build": {"status": "PASS", "details": "CANN 9.2.1 compatible build successful, deep_gemm imports OK"},
+    "smoke_ep8": {
+      "status": "FAIL",
+      "error": "HcclChannelAcquire(comm, CommEngine::COMM_ENGINE_AIV, descriptors.data(), channels.data()) failed: 4 (internal error)",
+      "location": "inference.py:88 -> hccl.hpp:145",
+      "ranks_affected": "rank 0 first, then all ranks fail",
+      "launch": "torch.distributed.run --standalone --nproc-per-node=8"
+    }
+  },
+  "root_cause_analysis": {
+    "issue": "HCCL AIV channel acquisition fails with internal error 4",
+    "context": "W2A8 decode pipeline uses AIV (AI Vector) cores for communication (per README: AIV1 performs Dispatch and Combine). The HCCL call to acquire AIV engine channels fails during MegaMoE initialization.",
+    "possible_causes": [
+      "CANN 9.2.1 driver may not support COMM_ENGINE_AIV in this container configuration",
+      "HCCL root info or channel configuration may be incomplete",
+      "The container may need specific HCCL environment variables (HCCL_BUFFSIZE, etc.)"
+    ],
+    "environment": {
+      "cann": "9.2.1 (V100R001C12SPC002B201)",
+      "hccl_config": "/etc/hccl_rootinfo.json mounted",
+      "hccn_config": "/etc/hccn.conf mounted",
+      "visible_devices": "0,1,2,3,4,5,6,7"
+    }
+  }
+}
