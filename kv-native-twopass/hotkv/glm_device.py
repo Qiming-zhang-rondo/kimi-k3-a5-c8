@@ -13,7 +13,7 @@ def idle_device(info, physical_id):
         fields = [x.strip() for x in line.strip().strip("|").split("|")]
         if len(fields) > 2 and fields[0] == str(physical_id):
             fields = [" ".join(fields[:2]), *fields[2:]]
-        if not fields or not re.fullmatch(rf"{physical_id}\s+Ascend\s*950DT", fields[0], re.I):
+        if not fields or not re.fullmatch(rf"{physical_id}\s+Ascend\s*950DT(?:_[0-9]+)?", fields[0], re.I):
             continue
         usage = [x.strip() for x in lines[i+1].strip().strip("|").split("|")]
         if len(fields) < 2 or fields[1] != "OK" or len(usage) < 4:

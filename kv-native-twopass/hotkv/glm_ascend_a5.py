@@ -67,10 +67,14 @@ def validate(t, reader, inputs, hits, item, warmup):
         reader.check_faults()
     item["vs_decoded"] = gate(ref, variant.reference, MATCH)
     item["vs_bf16"] = compare(ref, inputs.bf16_reference)
+    before = [cache.clone() for cache, _ in variant.records]
     g = {}
     for scope in SCOPES:
         call = getattr(reader, scope)
         result = call()
+        if scope == "pipeline" and not all(
+                t.equal(cache, saved) for (cache, _), saved in zip(variant.records, before)):
+            raise GateError("Four-row writer changed precomputed bytes before capture")
         item[scope + "_vs_eager"] = gate(inputs.host(result), ref, CONSISTENCY)
         g[scope] = graphs.capture(t, call, result, warmup=warmup)
         item[scope + "_replay"] = verify_graph(t, reader, g[scope], scope == "pipeline")
@@ -148,7 +152,7 @@ def summary(report):
 
 
 def parse(argv):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--lib", type=Path, required=True)
     p.add_argument("--device", required=True)
     p.add_argument("--physical-id", type=int, help="npu-smi ID if remapped")
@@ -229,7 +233,12 @@ def main(argv=None):
             for data in cases(args):
                 entry = {}
                 report["cases"].append(entry)
-                run_case(torch, lib, data, args, entry, save)
+                try:
+                    run_case(torch, lib, data, args, entry, save)
+                except Exception:
+                    entry["status"] = "REJECTED"
+                    entry.pop("paired", None)
+                    raise
                 save()
         report["status"] = "MEASURED" if args.timing == "graph" else "VALIDATED"
         return 0
