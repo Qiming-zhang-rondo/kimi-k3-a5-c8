@@ -1,0 +1,620 @@
+{
+  "scope": "CPU_SIMULATION_ONLY",
+  "seed": 20261120,
+  "versions": {
+    "torch": "2.15.0",
+    "numpy": "2.5.5"
+  },
+  "shape": "B1 Q4 KV8192 H64 D512 TopK2048 tile128",
+  "formats": {
+    "A": "MXFP4 W0",
+    "B": "MXFP4 + BF16 W128",
+    "C": "MXFP4 + E4M3FN W128"
+  },
+  "cold": "Surrogate E2M1 E8M0/32 with floor(log2(amax))-2. No alg2_max7 parity claim.",
+  "hot": "CPU torch E4M3FN with amax/448 per 128, BF16 cast after decode",
+  "math": "FP32 online softmax and normalized split merge with FP32 probabilities. BF16 output.",
+  "checks": "FP64 dense over selected TopK. Merge vs BF16-decoded operands <=1e-4, final vs decoded values before BF16 rounding <=1e-2, global and per query/head.",
+  "passed": 36,
+  "total": 36,
+  "worst": {
+    "fp32_merge_vs_effective": {
+      "global_l2": 1.5594899003914984e-07,
+      "worst_head_l2": 2.674081247902012e-07
+    },
+    "bf16_output_vs_decoded": {
+      "global_l2": 0.0016915398795441323,
+      "worst_head_l2": 0.002619057170646589
+    }
+  },
+  "groups": [
+    {
+      "hits": 0,
+      "rope_dim": 64,
+      "scale": 0.041666666666666664,
+      "input_sha256": "d09c2aa23c57f875e2ef4231407ac1aae5b3c3c16b0eace84a8c15a2c4086e83",
+      "selected_recent": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "results": [
+        {
+          "variant": "A",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5209982954112322e-07,
+            "worst_head_l2": 2.674081247902012e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016604879840516659,
+            "worst_head_l2": 0.0024988003217293548
+          },
+          "output_vs_original_bf16_l2": 0.10119536227997682,
+          "passed": true
+        },
+        {
+          "variant": "A",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5130075825009808e-07,
+            "worst_head_l2": 2.068322811941735e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016604879809658077,
+            "worst_head_l2": 0.0024988003217293548
+          },
+          "output_vs_original_bf16_l2": 0.10119521314360014,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5209982954112322e-07,
+            "worst_head_l2": 2.674081247902012e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016604879840516659,
+            "worst_head_l2": 0.0024988003217293548
+          },
+          "output_vs_original_bf16_l2": 0.10119536227997682,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5130075825009808e-07,
+            "worst_head_l2": 2.068322811941735e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016604879809658077,
+            "worst_head_l2": 0.0024988003217293548
+          },
+          "output_vs_original_bf16_l2": 0.10119521314360014,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5209982954112322e-07,
+            "worst_head_l2": 2.674081247902012e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016604879840516659,
+            "worst_head_l2": 0.0024988003217293548
+          },
+          "output_vs_original_bf16_l2": 0.10119536227997682,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5130075825009808e-07,
+            "worst_head_l2": 2.068322811941735e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016604879809658077,
+            "worst_head_l2": 0.0024988003217293548
+          },
+          "output_vs_original_bf16_l2": 0.10119521314360014,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "hits": "uniform",
+      "rope_dim": 64,
+      "scale": 0.041666666666666664,
+      "input_sha256": "0de93232f538fd960aa0592fea9d2e86965a63b197109d300c2c256629f7cede",
+      "selected_recent": [
+        43,
+        33,
+        30,
+        34
+      ],
+      "results": [
+        {
+          "variant": "A",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5594899003914984e-07,
+            "worst_head_l2": 2.368359202351602e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016560887967816099,
+            "worst_head_l2": 0.0024034961356103604
+          },
+          "output_vs_original_bf16_l2": 0.10355744601437168,
+          "passed": true
+        },
+        {
+          "variant": "A",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5077731083474884e-07,
+            "worst_head_l2": 2.3508103377901903e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016560888133290727,
+            "worst_head_l2": 0.0024034961356103604
+          },
+          "output_vs_original_bf16_l2": 0.10355720619946625,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.538968353619458e-07,
+            "worst_head_l2": 2.0996964684835472e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016669559090826663,
+            "worst_head_l2": 0.0022745198716209105
+          },
+          "output_vs_original_bf16_l2": 0.10192244401346731,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.510509021980634e-07,
+            "worst_head_l2": 2.2780241176656574e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016669559108733656,
+            "worst_head_l2": 0.0022745198716209105
+          },
+          "output_vs_original_bf16_l2": 0.10192244591891637,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.540227659714602e-07,
+            "worst_head_l2": 2.2900418116978391e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016653345459901516,
+            "worst_head_l2": 0.0021770065676307154
+          },
+          "output_vs_original_bf16_l2": 0.10190061213669577,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.508593703624661e-07,
+            "worst_head_l2": 2.3286276592457474e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016653335504969785,
+            "worst_head_l2": 0.0021770065676307154
+          },
+          "output_vs_original_bf16_l2": 0.10190061587321211,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "hits": 128,
+      "rope_dim": 64,
+      "scale": 0.041666666666666664,
+      "input_sha256": "8f06b24dac0505da8e0561dee50e9f3ebb79ac524021305a50714402b1b97bd4",
+      "selected_recent": [
+        128,
+        128,
+        128,
+        128
+      ],
+      "results": [
+        {
+          "variant": "A",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5483550143593362e-07,
+            "worst_head_l2": 2.27157650628231e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016529096899924964,
+            "worst_head_l2": 0.002244618805435279
+          },
+          "output_vs_original_bf16_l2": 0.10192094436352349,
+          "passed": true
+        },
+        {
+          "variant": "A",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5129645944789557e-07,
+            "worst_head_l2": 2.1980654381500596e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.001652909683786821,
+            "worst_head_l2": 0.002244618805435279
+          },
+          "output_vs_original_bf16_l2": 0.10192099644802141,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5389666209122601e-07,
+            "worst_head_l2": 2.366602306195399e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016681995947035535,
+            "worst_head_l2": 0.0022283962514624946
+          },
+          "output_vs_original_bf16_l2": 0.09621151303375482,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5232758660401003e-07,
+            "worst_head_l2": 2.2144671952734108e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.001668199593925351,
+            "worst_head_l2": 0.0022283962514624946
+          },
+          "output_vs_original_bf16_l2": 0.09621149126995396,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5473253270791177e-07,
+            "worst_head_l2": 2.263113403895472e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016915398795441323,
+            "worst_head_l2": 0.0024029104303291875
+          },
+          "output_vs_original_bf16_l2": 0.09637349516777846,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.5449415058763527e-07,
+            "worst_head_l2": 2.2432346237909912e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016915287003447892,
+            "worst_head_l2": 0.0024029104303291875
+          },
+          "output_vs_original_bf16_l2": 0.09637348098070568,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "hits": 0,
+      "rope_dim": 0,
+      "scale": 0.04419417382415922,
+      "input_sha256": "48ed8d3df50ed7e556fc54fc54d7ff6d94c0df927ce8248ebfcd93578f15f396",
+      "selected_recent": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "results": [
+        {
+          "variant": "A",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4422776917311884e-07,
+            "worst_head_l2": 2.4139584681114797e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.001641298502095068,
+            "worst_head_l2": 0.0025627391209831524
+          },
+          "output_vs_original_bf16_l2": 0.10041349466679986,
+          "passed": true
+        },
+        {
+          "variant": "A",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.3892964842785398e-07,
+            "worst_head_l2": 2.1678599252795496e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016412985017993105,
+            "worst_head_l2": 0.0025627391209831524
+          },
+          "output_vs_original_bf16_l2": 0.10041349434387002,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4422776917311884e-07,
+            "worst_head_l2": 2.4139584681114797e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.001641298502095068,
+            "worst_head_l2": 0.0025627391209831524
+          },
+          "output_vs_original_bf16_l2": 0.10041349466679986,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.3892964842785398e-07,
+            "worst_head_l2": 2.1678599252795496e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016412985017993105,
+            "worst_head_l2": 0.0025627391209831524
+          },
+          "output_vs_original_bf16_l2": 0.10041349434387002,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4422776917311884e-07,
+            "worst_head_l2": 2.4139584681114797e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.001641298502095068,
+            "worst_head_l2": 0.0025627391209831524
+          },
+          "output_vs_original_bf16_l2": 0.10041349466679986,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.3892964842785398e-07,
+            "worst_head_l2": 2.1678599252795496e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016412985017993105,
+            "worst_head_l2": 0.0025627391209831524
+          },
+          "output_vs_original_bf16_l2": 0.10041349434387002,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "hits": "uniform",
+      "rope_dim": 0,
+      "scale": 0.04419417382415922,
+      "input_sha256": "5767e56cda90701f050ffb757be2601c1bf3eebe624e6b48cf0cbba1f425bfe7",
+      "selected_recent": [
+        43,
+        33,
+        30,
+        34
+      ],
+      "results": [
+        {
+          "variant": "A",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4428936337284609e-07,
+            "worst_head_l2": 2.1110792126187299e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016554586298309002,
+            "worst_head_l2": 0.0020720712142404192
+          },
+          "output_vs_original_bf16_l2": 0.1027224433065681,
+          "passed": true
+        },
+        {
+          "variant": "A",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4242489460762996e-07,
+            "worst_head_l2": 2.154425892196955e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.001655458631525097,
+            "worst_head_l2": 0.0020720712142404192
+          },
+          "output_vs_original_bf16_l2": 0.102722450557995,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4356429899703118e-07,
+            "worst_head_l2": 1.9811617061687565e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016913563690342105,
+            "worst_head_l2": 0.0023711438665676124
+          },
+          "output_vs_original_bf16_l2": 0.1010832215754322,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4038334664753078e-07,
+            "worst_head_l2": 2.0166780395983953e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016913563417720338,
+            "worst_head_l2": 0.0023711438665676124
+          },
+          "output_vs_original_bf16_l2": 0.10108309276027026,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4311044320019434e-07,
+            "worst_head_l2": 2.0433450699463682e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016910659096933656,
+            "worst_head_l2": 0.002522485872827618
+          },
+          "output_vs_original_bf16_l2": 0.10107962154648804,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4044530623416936e-07,
+            "worst_head_l2": 2.067263336520405e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016910652697513411,
+            "worst_head_l2": 0.002522485872827618
+          },
+          "output_vs_original_bf16_l2": 0.1010795336550141,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "hits": 128,
+      "rope_dim": 0,
+      "scale": 0.04419417382415922,
+      "input_sha256": "5be0f1b17c0cb0e95d65d8b64f4cd771ede28201013cd82d09b70e5c95601a1c",
+      "selected_recent": [
+        128,
+        128,
+        128,
+        128
+      ],
+      "results": [
+        {
+          "variant": "A",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4408863053175325e-07,
+            "worst_head_l2": 1.9894046128336917e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.001661397607957165,
+            "worst_head_l2": 0.002619057170646589
+          },
+          "output_vs_original_bf16_l2": 0.1010633949061406,
+          "passed": true
+        },
+        {
+          "variant": "A",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4193628889242483e-07,
+            "worst_head_l2": 2.3430010949970653e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016613976119139206,
+            "worst_head_l2": 0.002619057170646589
+          },
+          "output_vs_original_bf16_l2": 0.10106340665222552,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4522196149018773e-07,
+            "worst_head_l2": 1.9700700732940533e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016456444124075007,
+            "worst_head_l2": 0.0021914712342336828
+          },
+          "output_vs_original_bf16_l2": 0.09531513544951364,
+          "passed": true
+        },
+        {
+          "variant": "B",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4298436846220787e-07,
+            "worst_head_l2": 2.0197893629699804e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016456444098740667,
+            "worst_head_l2": 0.0021914712342336828
+          },
+          "output_vs_original_bf16_l2": 0.09531512631053665,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 2,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4408413643574416e-07,
+            "worst_head_l2": 2.541238497430483e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016576823525944044,
+            "worst_head_l2": 0.0021636465051227856
+          },
+          "output_vs_original_bf16_l2": 0.09548820478723336,
+          "passed": true
+        },
+        {
+          "variant": "C",
+          "splits": 4,
+          "fp32_merge_vs_effective": {
+            "global_l2": 1.4152445013986537e-07,
+            "worst_head_l2": 2.1895382400588792e-07
+          },
+          "bf16_output_vs_decoded": {
+            "global_l2": 0.0016576706908993843,
+            "worst_head_l2": 0.0021636465051227856
+          },
+          "output_vs_original_bf16_l2": 0.09548822403561273,
+          "passed": true
+        }
+      ]
+    }
+  ]
+}

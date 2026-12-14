@@ -18,6 +18,7 @@ import traceback
 import numpy as np
 
 import glm_graph as graphs
+from glm_device import GateError, idle_device
 from glm_cases import hot_stats, make_case, parse_hits
 from glm_single_pass import SinglePass
 from kv_native_twopass import NativeTwoPassBackend
@@ -32,10 +33,6 @@ TWOPASS = {
 }
 SINGLE = {"s1": (1, False), "s2": (2, False), "s4": (4, False), "s4db": (4, True)}
 MATCH, CONSISTENCY = .01, .001
-
-
-class GateError(RuntimeError):
-    pass
 
 
 def check(entry, key, output, expected, limit):
@@ -84,30 +81,6 @@ def verify_rewrite(torch, owner, graph):
     finally:
         for raw, saved in snapshots:
             raw.copy_(saved)
-
-
-def idle_device(info, physical_id):
-    """Check the allocated physical card before importing the NPU runtime."""
-    lines = info.splitlines()
-    for i, line in enumerate(lines[:-1]):
-        fields = [x.strip() for x in line.strip().strip("|").split("|")]
-        if len(fields) > 2 and fields[0] == str(physical_id):
-            fields = [" ".join(fields[:2]), *fields[2:]]
-        if not fields or not re.fullmatch(rf"{physical_id}\s+Ascend\s*950DT", fields[0], re.I):
-            continue
-        usage = [x.strip() for x in lines[i+1].strip().strip("|").split("|")]
-        if len(fields) < 2 or fields[1] != "OK" or len(usage) < 4:
-            break
-        memory = re.fullmatch(r"(\d+)\s*/\s*(\d+)", usage[-1])
-        if not memory or not usage[-3].rstrip("%").isdigit():
-            break
-        used, capacity = map(int, memory.groups())
-        occupied = any(re.match(rf"^\s*\|\s*{physical_id}\s*\|\s*\d+\s*\|", row)
-                       for row in lines)
-        if occupied or int(usage[-3].rstrip("%")) or used > 2048 or capacity - used < 8192:
-            raise GateError(f"Physical NPU {physical_id} is busy or lacks headroom, no work launched")
-        return dict(physical_id=physical_id, hbm_used_mb=used, hbm_capacity_mb=capacity)
-    raise GateError("Cannot confirm an idle 950DT from npu-smi info. Check physical ID and table format.")
 
 
 def record_case(data, backend, args, record, save):
