@@ -1,3 +1,11 @@
+# 12 月 14 日后续任务 · 接入 VA 并测服务性能
+
+**单卡 B 版已完成 208 组配对。当前请切到 [glm/recent128-va-1214](https://github.com/Qiming-zhang-rondo/kimi-k3-a5-c8/tree/glm/recent128-va-1214) 分支，阅读该分支根目录 [AGENTS.md](https://github.com/Qiming-zhang-rondo/kimi-k3-a5-c8/blob/glm/recent128-va-1214/AGENTS.md) 和 [VA_TODAY.md](https://github.com/Qiming-zhang-rondo/kimi-k3-a5-c8/blob/glm/recent128-va-1214/VA_TODAY.md)。** 首次交付 `cc61e88`。在独立干净目录操作，不覆盖当前的测试结果或代码。
+
+本轮需核对内网 VA 的实际写入和读取、接入 C4 + BF16 热环的小 T reader、确认真实回放命中并实测 TTFT、TPOT、吞吐。下方 `--b-task` 仅用于历史单算子复测，不能代替服务验证。仅使用已分配的空闲测试资源，禁止操作现有服务。
+
+---
+
 # GLM Recent-128 · Ascend 950DT 单遍读取实验
 
 ## 本轮先跑 B 版，给内网 Agent 的入口
