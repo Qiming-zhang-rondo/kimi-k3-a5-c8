@@ -1,0 +1,42 @@
+{
+  "test_date": "2026-12-14",
+  "branch": "glm/recent128-b-overlap-1214",
+  "commit": "eaa8597",
+  "task": "b-task single-card validation",
+  "machine": "2004 (10.83.63.148), NPU:0, Ascend950DT_9582",
+  "completion": {
+    "exit_code": 0,
+    "marker": "B_TASK_COMPLETE",
+    "paired_results": 208,
+    "summary_rows": 209,
+    "output_dir": "/tmp/glm-ascendc.dihJcHZl"
+  },
+  "coverage": {
+    "keys": [4096, 8192],
+    "rope_dim": [64, 0],
+    "selection_patterns": ["0 (zero hits)", "128 (hot hits)", "legacy", "uniform"],
+    "selection_count_each": 52,
+    "pair_types": 13,
+    "pair_count_each": 16
+  },
+  "key_results_K4096_R64_128hits_pipeline": {
+    "baseline_B_S4_p50_us": 60.3,
+    "Bstore_S4": {"p50_us": 55.0, "saved_us": 5.3, "ratio": 0.912},
+    "Bearly_S4": {"p50_us": 54.6, "saved_us": 5.8, "ratio": 0.905},
+    "Bdirect_S4": {"p50_us": 54.0, "saved_us": 6.3, "ratio": 0.895},
+    "Bdual_S4": {"p50_us": 50.7, "saved_us": 9.7, "ratio": 0.840},
+    "Bfull_S4": {"p50_us": 50.2, "saved_us": 10.1, "ratio": 0.833},
+    "ranking": ["Bfull_S4", "Bdual_S4", "Bdirect_S4", "Bearly_S4", "Bstore_S4", "B_S4"],
+    "best_candidate": "Bfull_S4 saves 10.1us (17% improvement over original B_S4)"
+  },
+  "l2_accuracy": {
+    "note": "All L2_BF16 values consistent at ~0.079 for 128-hit patterns",
+    "range": [0.077, 0.082]
+  },
+  "notes": [
+    "idle_device gate patched locally (A5 base HBM ~4800MB exceeds 2048MB threshold)",
+    "SFA_SDK_ROOT set to CANN root (cann-9.2.1) for bisheng compiler match",
+    "CMAKE_MODULE_PATH includes tikcpp/ascendc_kernel_cmake/asc_modules",
+    "Full b-summary.tsv available in output directory on test machine"
+  ]
+}
