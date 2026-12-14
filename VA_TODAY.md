@@ -1,5 +1,7 @@
 # GLM Recent-128 在 VA 上的首次实测
 
+**目标是接入 MXLLM。** 已经有 Reader Graph 结果时先复核产物，接着走 [MXLLM 启动入口](#mxllm)。直接用 MXLLM 的 shell 启动器时无需另造 engine JSON。
+
 <a id="resume"></a>
 ## 从 b0ee3a6 续跑
 
@@ -11,7 +13,7 @@ F=framework_integration
 V=$F/va_today.py
 RUN=$(mktemp -d)
 # MX_TEST 是自己的 MXLLM 源码副本，VA_ROOT 包含 vllm_ascend，H 为实际每 rank 的 head 数
-python "$V" inspect --mxllm-root "$MX_TEST" --va-root "$VA_ROOT" --engine-json "$D_ENGINE"
+python "$V" inspect --mxllm-root "$MX_TEST" --va-root "$VA_ROOT"
 # OUT 取上轮含 reader-gate.json 的构建根目录，不能传单个 so
 python "$V" verify --out "$OUT" --heads "$H"
 ```
@@ -80,7 +82,33 @@ python "$V" gate --out "$OUT" --device "$PHYS" --heads "$H" 2>&1 | tee "$RUN/gat
 - 同一输入验证 K8192、TopK2048、B1Q1、B1Q4、B2Q4、B1Q16。第一轮完整连续热区，第二轮回放打散热区并注入无效 padding。对 FP64 混合缓存参考验证相对 L2 ≤1%、最差行 ≤2%，验证 stale epoch 能锁存故障。基线和候选对应输出摘要必须逐项一致。真实模型的量化误差另测。
 - 仅 `VA_READER_GRAPH_OK` 表示这组 reader 通过，未覆盖模型与服务。失败查 `$OUT/check-{baseline,candidate}/results.json`，控制失败不发布性能。
 
-## 3　准备隔离的 A、B 服务配置
+<a id="mxllm"></a>
+## 3　把 Reader 接到 MXLLM 的最终启动命令
+
+先按第 1 节把当前版本的三个接入点安装到独立 MXLLM 副本。已有旧版托管副本需用 `--update-runtime` 更新。保留原 MXFP4 写入和 PD 传输。按实际启动方式选下面一条路径。
+
+### MXLLM 直接运行 vllm serve
+
+隔离测试脚本中，在加载 shell 环境及构造原参数之后，将最后的 `vllm serve` 包一层 [mxllm_serve.py](framework_integration/mxllm_serve.py)。P、D 各自保留原脚本的完整 argv。下方 `ORIGINAL_ARGS` 是原命令 `serve` 后的 Bash 参数数组，可直接原样保留原脚本的行和引号。使用本次授权的设备、通信组、日志路径和端口，核查旧脚本无共享清理操作。不要执行生产启动脚本来做预检。
+
+```bash
+WRAPPER=("$PYTHON" "$REPO/framework_integration/mxllm_serve.py"
+  --mxllm-root "$MX_TEST" --out "$OUT" --heads "$H"
+  --arm "$ARM" --query-limit "$MAX_QUERY_PER_REQUEST"
+  --diagnostics "$RUN/$ROLE-$ARM-diag")
+# 两条命令均须在脚本内保留全部原始参数。第一条只检查，第二条在确认隔离资源后启动测试实例。
+"${WRAPPER[@]}" -- vllm serve "${ORIGINAL_ARGS[@]}"
+"${WRAPPER[@]}" --execute -- vllm serve "${ORIGINAL_ARGS[@]}"
+```
+
+- `REPO` 是此算子仓库的绝对路径。使用 MXLLM 实际环境中的 Python 和 vllm。P 固定 `ARM=baseline`，D 依次 `baseline` 和 `candidate`。混部则整个实例按 A、B 分开。各端的 H 使用真实 local heads，查询上界按本端调度器确定。
+- 脚本会检查 MXLLM 插件注册和白名单、已安装补丁、原始 Reader 报告和两份库。它在当前子进程中将独立副本排到 PYTHONPATH 首位，设置 direct query、预期版本和预期 MXLLM 根目录。不覆盖原 `--additional_config` 的其他字段。
+- **只有 `indexer_kv_dtype=fp8` 时，主 KV 模式仍未指定。** 如果本次就是要启用主 KV 的 C4，在两组 WRAPPER 都加 `--enable-main-mxfp4`。它仅补缺少的 `attention_config.mla_kv_quant_mode=mxfp4`，保留 indexer 的值和原 `--kv-cache-dtype`。已显式配置其他主 KV 模式会报错，先核对测试模板。
+- `MXLLM_ARGV_OK` 只代表启动检查通过。对实际 worker 运行 [collect_live_decode_state](framework_integration/collect_decode_state.py) 并核对 `mxllm_hooks.verified`、`mismatched_modules`、`runner_class` 和 `runner_methods`。若实际类为独立 V2，当前 V1 runner hook 不会自动覆盖，需适配真实元数据入口。不要通过修改白名单或静默改变 runner 绕过这个问题。然后执行下方 worker 故障核验和第 4 节。
+
+### 已有 engine JSON 的启动器
+
+若不走上面的包装入口，在两端实际 worker 环境中指定 `SFA_RECENT128_EXPECT_MX_ROOT` 为已装补丁副本的绝对路径，并确保该副本位于 PYTHONPATH 首位。使用原生配置路径。
 
 ```bash
 python "$V" stage --out "$OUT" --engine-json "$D_ENGINE" --dest "$RUN/d"

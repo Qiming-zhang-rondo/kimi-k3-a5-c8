@@ -6,6 +6,7 @@ MXFP4 quantization. A packed-cache copy is never used as high precision KV.
 Serving uses the explicit Prolog producer scope instead of this native tap.
 """
 from functools import wraps
+import os
 
 from .contract import parse_recent128_config
 from .launch_guard import require_explicit_config
@@ -45,6 +46,11 @@ def install():
         require_explicit_config(getattr(config,"additional_config",None))
         impl._recent128_config = parse_recent128_config(getattr(config, "additional_config", None))
         impl._recent128_runtime = None
+        if os.environ.get("SFA_RECENT128_EXPECT_MX_ROOT"):
+            cfg = impl._recent128_config
+            if (not cfg.enabled or cfg.execution != "serving" or cfg.single_pass_kernel != "batched_kv_split4"
+                    or not getattr(impl, "enable_mxfp4_kv", False)):
+                raise RuntimeError("MXLLM test launch lost its MXFP4/Recent128 configuration before SFA init")
         if impl._recent128_config.enabled and impl._recent128_config.execution == "serving":
             if not callable(original_prolog):
                 raise RuntimeError("Serving recent128 requires the real _sfa_preprocess_prolog_v3 entry before loading weights")

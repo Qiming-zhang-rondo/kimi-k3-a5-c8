@@ -101,6 +101,11 @@ class Recent128HookTests(unittest.TestCase):
             config["diagnostics_path"]="/tmp/framework-hook-fixture-no-runtime-files"
         return self.impl_class(additional_config={"sfa_recent128":config},marker="original_marker")
 
+    def test_opt_in_mxllm_launch_fails_on_silent_off(self):
+        with patch.dict("os.environ", {"SFA_RECENT128_EXPECT_MX_ROOT": "/isolated"}):
+            with self.assertRaisesRegex(RuntimeError, "lost its MXFP4/Recent128"):
+                self.construct()
+
     def test_off_does_not_import_or_create_runtime_and_delegates_original_calls(self):
         impl=self.construct()
         self.assertIsNone(impl._recent128_runtime)

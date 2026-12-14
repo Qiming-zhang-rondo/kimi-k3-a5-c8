@@ -6,9 +6,102 @@ A fresh standalone interpreter cannot inspect a running HTTP server's workers.
 """
 from collections import Counter
 from dataclasses import is_dataclass, fields
+import dis
 import hashlib
+from inspect import getattr_static
+import os
 from pathlib import Path
 import sys
+from types import FunctionType
+
+
+_MX_FILES = {
+    "ascend_vllm": "ascend_vllm/__init__.py",
+    "ascend_vllm.patch.platform": "ascend_vllm/patch/platform/__init__.py",
+    "ascend_vllm.patch.worker": "ascend_vllm/patch/worker/__init__.py",
+    "ascend_vllm.patch.worker.patch_sfa_v1_mxfp4": "ascend_vllm/patch/worker/patch_sfa_v1_mxfp4.py",
+    "sfa_recent128": "sfa_recent128/__init__.py",
+    "sfa_recent128.config_bridge": "sfa_recent128/config_bridge.py",
+    "sfa_recent128.hooks": "sfa_recent128/hooks.py",
+    "sfa_recent128.serving_runner": "sfa_recent128/serving_runner.py",
+    "sfa_recent128.serving_runtime": "sfa_recent128/serving_runtime.py",
+}
+
+
+def _namespace(name):
+    # Do not trigger module __getattr__ or import a missing plugin from the RPC.
+    try:
+        return object.__getattribute__(sys.modules.get(name), "__dict__")
+    except AttributeError:
+        return {}
+
+
+def _origin(value):
+    if type(value) is str and os.path.isabs(value):
+        try:
+            return str(Path(value).resolve())
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return None
+
+
+def _owned_by(fn, module):
+    # functools.wraps can disguise the wrapper's __module__ and __name__.
+    return type(fn) is FunctionType and fn.__globals__ is _namespace(module)
+
+
+def _tap_loaded():
+    name = "ascend_vllm.patch.worker.patch_sfa_v1_mxfp4"
+    fn = _namespace(name).get("_mxfp4_custom_kv_rmsnorm_rope")
+    if not _owned_by(fn, name) or "sfa_recent128.hooks" not in fn.__code__.co_names:
+        return False
+    # Inspect the loaded helper, never the file on disk. A mere import does
+    # not count as the tap call inserted by install_overlay.patch_source.
+    loads = []
+    for op in dis.get_instructions(fn):
+        if op.argval == "npu_dynamic_mx_quant":
+            return False
+        if op.opname.startswith("LOAD_FAST"):
+            # Some CPython versions combine two local loads.
+            loads.extend(op.argval if isinstance(op.argval, tuple) else (op.argval,))
+        elif op.opname in ("PUSH_NULL", "PRECALL"):
+            continue
+        elif op.opname in ("CALL", "CALL_FUNCTION") and op.arg == 3 and loads == [
+                "capture_native_kv", "impl", "k_nope", "k_rope"]:
+            return True
+        else:
+            loads.clear()
+    return False
+
+
+def _mxllm_hooks(runner):
+    requested = os.environ.get("SFA_RECENT128_EXPECT_MX_ROOT")
+    root = _origin(requested)
+    paths = {name: _origin(_namespace(name).get("__file__")) for name in _MX_FILES}
+    valid_root = bool(root and Path(root).parent != Path(root))
+    wrong = [name for name, rel in _MX_FILES.items()
+             if not valid_root or paths[name] != str(Path(root) / rel)]
+    factory = _namespace("vllm_ascend.ascend_config").get("init_ascend_config")
+    bridge = (_owned_by(factory, "sfa_recent128.config_bridge")
+              and getattr_static(factory, "_sfa_recent128_config_bridge", None) is True)
+    impl = _namespace("vllm_ascend.attention.sfa_v1").get("AscendSFAImpl")
+    sfa = getattr_static(impl, "_recent128_installed", None) is True
+    read = getattr_static(impl, "_execute_sparse_flash_attention_process", None)
+    cls = type(runner)
+    marker = getattr_static(cls, "_recent128_serving_runner", None) is True
+    # A subclass may inherit the marker while replacing the actual methods.
+    methods = {name: _owned_by(getattr_static(runner, name, None), "sfa_recent128.serving_runner")
+               for name in ("execute_model", "_build_attention_metadata")}
+    tap = _tap_loaded()
+    reader = _owned_by(read, "sfa_recent128.hooks")
+    verified = not wrong and bridge and tap and sfa and reader and marker and all(methods.values())
+    status = ("UNKNOWN_EXPECTED_ROOT" if not requested else "INVALID_EXPECTED_ROOT" if not valid_root
+              else "VERIFIED" if verified else "MISMATCH")
+    return dict(status=status, verified=verified, expected_root=root, loaded_paths=paths,
+                paths_match=not wrong, mismatched_modules=wrong, config_bridge=bridge, raw_kv_tap=tap,
+                ascend_sfa_installed=sfa, reader_hook=reader, runner_hook=marker, runner_methods=methods,
+                runner_class=cls.__module__+"."+cls.__qualname__ if runner is not None else None,
+                recent_replay_proven=False)
 
 
 def _scalar(value):
@@ -40,11 +133,12 @@ def _wrapper(value):
 def collect_live_decode_state(worker):
     """Pass to the already-supported worker RPC; never create a new engine."""
     runner=getattr(worker,"model_runner",None)
+    hooks=_mxllm_hooks(runner)
     if runner is None:
-        return {"status":"UNKNOWN_NO_MODEL_RUNNER","recent_replay_proven":False}
+        return {"status":"UNKNOWN_NO_MODEL_RUNNER","recent_replay_proven":False,"mxllm_hooks":hooks}
     vc=getattr(runner,"vllm_config",None)
     drafter=getattr(runner,"drafter",None)
-    result=dict(status="LIVE_METADATA_ONLY",recent_replay_proven=False,
+    result=dict(status="LIVE_METADATA_ONLY",recent_replay_proven=False,mxllm_hooks=hooks,
         target=_wrapper(getattr(runner,"model",None)),
         draft_runnable=_wrapper(getattr(drafter,"_runnable",None)),
         draft_model=_wrapper(getattr(drafter,"model",None)),

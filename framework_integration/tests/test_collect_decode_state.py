@@ -1,9 +1,10 @@
 import builtins
 from dataclasses import dataclass
 import importlib.util
+import os
 from pathlib import Path
 import sys
-from types import SimpleNamespace as NS
+from types import ModuleType, SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
@@ -61,5 +62,79 @@ class CollectDecodeStateTests(unittest.TestCase):
         self.assertEqual(item['prepared_buckets_not_replay_evidence'][0]['tokens'],4)
         self.assertEqual(item['prepared_buckets_not_replay_evidence'][0]['derived_old_aic'],4)
         self.assertFalse(result['recent_replay_proven'])
+
+class MxllmHookTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path("/isolated/mx")
+        self.mods = {name: ModuleType(name) for name in M._MX_FILES}
+        for name, relative in M._MX_FILES.items():
+            self.mods[name].__file__ = str(self.root / relative)
+        self.mods["sfa_recent128.serving_runtime"]._STATES = {}
+        self.patch_module = self.mods["ascend_vllm.patch.worker.patch_sfa_v1_mxfp4"]
+        exec("""def _mxfp4_custom_kv_rmsnorm_rope(impl, k_nope, k_rope):
+    from sfa_recent128.hooks import capture_native_kv
+    capture_native_kv(impl, k_nope, k_rope)
+    return npu_dynamic_mx_quant(k_nope)""", vars(self.patch_module))
+
+        def wrapper(name):
+            mod = self.mods["sfa_recent128." + name]
+            exec("def wrapped(*args): raise AssertionError('unexpected invocation')", vars(mod))
+            return mod.wrapped
+
+        factory = wrapper("config_bridge")
+        factory._sfa_recent128_config_bridge = True
+        self.mods["vllm_ascend.ascend_config"] = NS(init_ascend_config=factory)
+        impl = type("Impl", (), dict(_recent128_installed=True,
+                    _execute_sparse_flash_attention_process=wrapper("hooks")))
+        self.mods["vllm_ascend.attention.sfa_v1"] = NS(AscendSFAImpl=impl)
+        self.runner = type("LocalRunner", (), dict(_recent128_serving_runner=True,
+                           execute_model=wrapper("serving_runner"),
+                           _build_attention_metadata=wrapper("serving_runner")))
+
+    def collect(self, root="/isolated/mx", runner=None):
+        env = {} if root is None else {"SFA_RECENT128_EXPECT_MX_ROOT": root}
+        with patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, self.mods):
+            result = M.collect_live_decode_state(NS(model_runner=runner or self.runner()))
+        return result["mxllm_hooks"]
+
+    def test_live_hooks_are_not_device_replay_proof(self):
+        result = self.collect()
+        self.assertEqual(result["status"], "VERIFIED")
+        self.assertTrue(result["verified"])
+        self.assertTrue(result["runner_class"].endswith(".LocalRunner"))
+        self.assertFalse(result["recent_replay_proven"])
+        self.assertEqual(result["mismatched_modules"], [])
+
+    def test_root_required_and_module_shadowing_detected(self):
+        self.assertEqual(self.collect(None)["status"], "UNKNOWN_EXPECTED_ROOT")
+        self.assertEqual(self.collect("relative")["status"], "INVALID_EXPECTED_ROOT")
+        self.assertFalse(self.collect("/")["verified"])
+        name = "ascend_vllm.patch.platform"
+        self.mods[name].__file__ = "/isolated/mx-old/ascend_vllm/patch/platform/__init__.py"
+        result = self.collect()
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["mismatched_modules"], [name])
+
+    def test_marker_cannot_mask_overridden_methods(self):
+        class OtherRunner(self.runner):
+            def execute_model(self):
+                raise AssertionError("must not execute")
+        result = self.collect(runner=OtherRunner())
+        self.assertTrue(result["runner_hook"])
+        self.assertFalse(result["runner_methods"]["execute_model"])
+        self.assertEqual(result["status"], "MISMATCH")
+
+    def test_import_only_or_missing_module_fails_without_loading_it(self):
+        exec("""def _mxfp4_custom_kv_rmsnorm_rope(impl, k_nope, k_rope):
+    from sfa_recent128.hooks import capture_native_kv
+    return npu_dynamic_mx_quant(k_nope)""", vars(self.patch_module))
+        self.assertFalse(self.collect()["raw_kv_tap"])
+        self.mods["vllm_ascend.ascend_config"] = None
+        self.mods["vllm_ascend.attention.sfa_v1"] = None
+        result = self.collect()
+        self.assertFalse(result["config_bridge"])
+        self.assertFalse(result["ascend_sfa_installed"])
+        self.assertFalse(result["verified"])
+
 
 if __name__=='__main__':unittest.main()
