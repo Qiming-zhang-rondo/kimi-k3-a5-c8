@@ -39,6 +39,34 @@ def report(arm):
 
 
 class TestVaToday(unittest.TestCase):
+    def test_unknown_profile_checks_each_insertion_without_changing_private_files(self):
+        import install_overlay as overlay
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            patch_file = root/overlay.PATCH
+            worker = root/overlay.WORKER
+            platform = root/overlay.PLATFORM
+            worker.parent.mkdir(parents=True)
+            platform.parent.mkdir(parents=True)
+            source = ("def _mxfp4_custom_kv_rmsnorm_rope(impl, kv):\n"
+                      "    k_nope = norm(kv)\n    k_rope = rope(kv)\n    prefix_shape = kv.shape\n")
+            patch_file.write_text(source)
+            worker.write_text("from ascend_vllm.patch.worker import patch_sfa_v1_mxfp4\n")
+            platform.write_text("raise RuntimeError('do not execute')\n")
+            result = va.overlay_review(root)
+            self.assertEqual(result[str(overlay.PATCH)]["insert_before"], 4)
+            self.assertTrue(all(not item["matches"] and item["status"] == "SYNTAX_ONLY_REVIEW_REQUIRED"
+                                for item in result.values()))
+            self.assertEqual(patch_file.read_text(), source)
+            self.assertFalse((root/"sfa_recent128").exists())
+            patch_file.write_text(source.replace("k_nope", "latent"))
+            worker.write_text("pass\n")
+            platform.unlink()
+            result = va.overlay_review(root)
+            self.assertIn("k_nope", result[str(overlay.PATCH)]["reason"])
+            self.assertEqual(result[str(overlay.WORKER)]["status"], "PORT_REQUIRED")
+            self.assertEqual(result[str(overlay.PLATFORM)]["status"], "MISSING_OR_LINKED")
+
     def test_policy(self):
         self.assertEqual(va.validate_report(report("baseline"), "baseline", 64),
                          va.validate_report(report("candidate"), "candidate", 64))
@@ -145,6 +173,16 @@ class TestVaToday(unittest.TestCase):
             with patch.dict(os.environ, {}, clear=True), patch.object(va.subprocess, "check_output", return_value=info), \
                     patch.object(va.subprocess, "run", side_effect=fake):
                 va.gate(args)
+            va.verify(args)
+            with self.assertRaisesRegex(ValueError, "head count"):
+                va.verify(SimpleNamespace(out=root, heads=128))
+            raw = root/"check-candidate"/"results.json"
+            changed = json.loads(raw.read_text())
+            changed["cases"]["b1_q4_eager"]["faults_zero"] = False
+            raw.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(ValueError, "b1_q4_eager"):
+                va.verify(args)
+            raw.write_text(json.dumps(report("candidate")))
             va.write(args.engine_json, dict(additional_config=dict(sfa_recent128=dict(
                 execution="serving", window=128, reader="single_pass", max_query_chunk=4, single_pass_kernel="batched_v4"))))
             va.stage(args)

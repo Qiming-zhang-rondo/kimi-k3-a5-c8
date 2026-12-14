@@ -51,6 +51,49 @@ def checkout(specified, package):
     return None
 
 
+def overlay_review(mx):
+    """Evaluate the installer's exact transforms in memory, without changing its pins."""
+    import install_overlay as overlay
+    checks = {}
+    for i, (rel, transform) in enumerate(((overlay.PATCH, overlay.patch_source),
+                                         (overlay.WORKER, overlay.worker_source),
+                                         (overlay.PLATFORM, overlay.patch_platform_source))):
+        path = mx / rel
+        item = checks[str(rel)] = {}
+        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(mx.resolve()):
+            item["status"] = "MISSING_OR_LINKED"
+            continue
+        data = path.read_bytes()
+        item["matches"] = [name for name, pins in overlay.SOURCE_PROFILES.items()
+                           if pins[i] == overlay.sha(data)]
+        if b"SFA_RECENT128_" in data:
+            item["status"] = "CHECK_EXISTING_OVERLAY"
+            continue
+        try:
+            proposed = transform(data)
+            compile(proposed, str(rel), "exec")
+            if rel == overlay.PATCH:
+                tree = ast.parse(data)
+                helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                              and n.name == "_mxfp4_custom_kv_rmsnorm_rope")
+                item["helper_line"] = helper.lineno
+                item["insert_before"] = next(n.lineno for n in helper.body if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "prefix_shape" for t in n.targets))
+                bound = {a.arg for a in helper.args.posonlyargs + helper.args.args + helper.args.kwonlyargs}
+                for stmt in helper.body:
+                    if stmt.lineno >= item["insert_before"]:
+                        break
+                    if isinstance(stmt, ast.Assign):
+                        bound.update(n.id for n in ast.walk(stmt) if isinstance(n, ast.Name)
+                                     and isinstance(n.ctx, ast.Store))
+                missing = sorted({"impl", "k_nope", "k_rope"} - bound)
+                require(not missing, "Review tap arguments: " + ", ".join(missing))
+            item["status"] = "SYNTAX_ONLY_REVIEW_REQUIRED"
+        except (ValueError, SyntaxError) as error:
+            item.update(status="PORT_REQUIRED", reason=str(error))
+    return checks
+
+
 def inspect(args):
     from install_overlay import PATCH, PLATFORM, WORKER, SOURCE_PROFILES
     va = checkout(args.va_root, "vllm_ascend")
@@ -71,7 +114,10 @@ def inspect(args):
         result["hooks"][str(rel)] = [
             [node.lineno, node.name, [a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs]]
             for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names]
-    if mx and all((mx / p).is_file() for p in (PATCH, WORKER, PLATFORM)):
+    if mx:
+        result["source_review"] = overlay_review(mx)
+    if mx and all((mx / p).is_file() and not (mx / p).is_symlink()
+                  and (mx / p).resolve().is_relative_to(mx) for p in (PATCH, WORKER, PLATFORM)):
         hashes = tuple(digest(mx / p) for p in (PATCH, WORKER, PLATFORM))
         result["overlay"] = next((key for key, values in SOURCE_PROFILES.items() if hashes == values),
                                  "managed_check_required" if (mx / "sfa_recent128/.sfa_recent128_overlay.json").is_file()
@@ -204,6 +250,20 @@ def gate(args):
     print("VA_READER_GRAPH_OK (service pending)")
 
 
+def verify(args):
+    """Recheck the two private builds and their raw reports, without launching an NPU."""
+    check = json.loads((args.out / "reader-gate.json").read_text())
+    require(check["status"] == "VA_READER_GRAPH_OK", "Missing paired reader gate")
+    require(type(args.heads) is int and args.heads > 0 and args.heads % 64 == 0
+            and check["heads"] == args.heads, "Validate the actual worker's local head count")
+    require(check["libraries"]["baseline"] != check["libraries"]["candidate"], "Need distinct libraries")
+    for name in VARIANTS:
+        require(digest(args.out / name / LIB) == check["libraries"][name], name + " library changed")
+        report = json.loads((args.out / ("check-" + name) / "results.json").read_text())
+        require(validate_report(report, name, args.heads) == check["outputs"], name + " output mismatch")
+    print("VA_READER_FILES_OK (service pending)")
+
+
 def stage(args):
     doc = json.loads(args.engine_json.read_text())
     check = json.loads((args.out / "reader-gate.json").read_text())
@@ -223,7 +283,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for function in (inspect, build, gate, stage):
+    for function in (inspect, build, gate, verify, stage):
         p = commands.add_parser(function.__name__)
         p.set_defaults(run=function)
         if function != inspect:
@@ -237,6 +297,7 @@ def main():
             p.add_argument("--jobs", type=int, default=4)
         if function == gate:
             p.add_argument("--device", type=int, required=True, help="Assigned physical 950DT ID")
+        if function in (gate, verify):
             p.add_argument("--heads", type=int, required=True, help="Actual local attention heads")
         if function == stage:
             p.add_argument("--dest", type=Path, required=True, help="New private engine config directory")

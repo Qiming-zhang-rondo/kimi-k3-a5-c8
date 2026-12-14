@@ -1,5 +1,7 @@
 # 今天的任务 · GLM Recent-128 接入 vLLM-Ascend
 
+**从 b0ee3a6 继续。** 已回传 Reader Graph 通过摘要，当前缺 MXLLM 接入和真实服务数据。按 [续跑步骤](VA_TODAY.md#resume) 复用两份已验证的库，先解开 `manual_port_required`。不要只返回同一份门禁摘要。
+
 本分支 `glm/recent128-va-1214` 的执行入口是 [VA_TODAY.md](VA_TODAY.md)。请在内网已授权的隔离测试环境自主完成实际 VA 源码核对、接入、编译、精度验证、启动测试实例与性能对照。旧分支的 `--b-task` 已经完成，不能替代服务验证。
 
 ```bash

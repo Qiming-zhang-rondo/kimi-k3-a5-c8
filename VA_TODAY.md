@@ -1,5 +1,28 @@
 # GLM Recent-128 在 VA 上的首次实测
 
+<a id="resume"></a>
+## 从 b0ee3a6 续跑
+
+[上轮摘要](evidence/cc61e88_va_results.json) 记录了基线、候选 Reader Graph 通过和 MXLLM 未安装。摘要只列出一个库路径，实际构建根目录应含两份库。先在内网核对，不要覆盖旧结果。
+
+```bash
+npu-smi info
+F=framework_integration
+V=$F/va_today.py
+RUN=$(mktemp -d)
+# MX_TEST 是自己的 MXLLM 源码副本，VA_ROOT 包含 vllm_ascend，H 为实际每 rank 的 head 数
+python "$V" inspect --mxllm-root "$MX_TEST" --va-root "$VA_ROOT" --engine-json "$D_ENGINE"
+# OUT 取上轮含 reader-gate.json 的构建根目录，不能传单个 so
+python "$V" verify --out "$OUT" --heads "$H"
+```
+
+1. 查看 `source_review`。三文件哈希组合未命中内置版本时就会出现 `manual_port_required`，不代表三处代码都不兼容。第 218 行仅为上次报告中的函数位置。按实际函数体确认 BF16 的 `k_nope` 和旋转后的 `k_rope` 均已生成，尚未进入 C4 量化。确认 worker 在加载 MXFP4 补丁后挂钩，platform 在初始化配置前安装桥接。
+2. `PORT_REQUIRED` 给出插入条件失败的原因。在个人副本针对实际接口适配后复查。`SYNTAX_ONLY_REVIEW_REQUIRED` 表示现有改写能在内存中通过语法检查。审查真实三文件及调用顺序后，如仅版本哈希有差异，可用安装器已有的 `--expected-source-sha256`、`--expected-worker-sha256`、`--expected-platform-sha256` 分别固定已审查的版本，先 `--check` 后在隔离副本 `--apply` 并保留备份。不能盲目接受哈希，不能动现有服务。
+3. `verify` 离线核对双库 SHA、实际头数和两份原始报告。出现 `VA_READER_FILES_OK` 后保留原 OUT，完成第 1 节接入，跳过第 2 节，直接执行第 3、4 节。若文件不完整，先在本次测试目录找原件，仍缺再用新目录验证，不能重写或伪造结果。空闲卡按第 2 节配置已核实的系统预留，不修改检查代码。
+4. 优先交付一组真实单并发解码的双版本命中、fault、输出和 TTFT/TPOT。多卡暂不可用时仍可先完成源码适配。若受阻，回传三个文件的状态、具体失败点和下一步所需资源，私有源码及路径留在内网。
+
+## 适用条件
+
 **先看 T 和实际缓存格式。** 这次只替换小 T 的 BF16 读取调度，沿用同一份权重、MXFP4 写入和 BF16 热环。T 是 padding 后整个批次的查询行数，和单个请求 Q、并发数都可能不同。先让单并发解码命中优化，再测高并发回退占比。
 
 | 运行时条件 | 应看到的路径 |
