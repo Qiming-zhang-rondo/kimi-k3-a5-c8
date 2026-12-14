@@ -231,7 +231,7 @@ class TestForward(unittest.TestCase):
 
     def test_variant_and_stage_boundaries(self):
         for index, name in enumerate(('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact',
-                                      'scales', 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith')):
+                                      'scales', 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide')):
             self.events.clear()
             def phase(label, live):
                 self.assertIsInstance(live[0], torch.Tensor)
@@ -245,6 +245,19 @@ class TestForward(unittest.TestCase):
         self.buf.mma_type = 'fp8xfp8+fp8xfp8'
         with self.assertRaises(ValueError):
             self.call(2, low_latency=True, w2_variant='lut')
+
+    def test_auto_specialization(self):
+        select = self.dg._select_w2_variant
+        for m, expected in ((0, 'mask'), (1, 'mask'), (64, 'mask'), (65, 'table'),
+                            (511, 'table'), (512, 'wide'), (1024, 'wide'), (1025, 'base'), (4096, 'base')):
+            self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False), expected)
+            self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', True), 'base')
+            for fmt in (self.dg.W2A8, 'fp8xfp4+fp8xfp4', 'fp8xfp8+fp8xfp8'):
+                self.assertEqual(select(fmt, m, 'auto', False), 'base')
+        self.call(2, low_latency=True)
+        self.assertEqual(self.variant, 23)
+        self.call(2, low_latency=True, w2_variant='base')
+        self.assertEqual(self.variant, 0)
 
     def test_empty_source_still_participates(self):
         self.assertEqual(self.call(0, low_latency=True, shared_input_stream=self.side).shape, (0, 3072))

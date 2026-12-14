@@ -120,4 +120,43 @@ __simd_vf__ inline void vf_unpack_w2_bits(__ubuf__ uint8_t* src, __ubuf__ uint8_
     }
 }
 
+// Same bytes as vf_unpack_w2_bits. A packed pair at bit offsets 0,2,4
+// can stay in place: 80,20,5 absorb the right shift. Only the fourth
+// pair needs a shift. Keep the four independent chains together.
+template <uint32_t kElements>
+__simd_vf__ inline void vf_unpack_mxfp2_mask(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t lanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    static_assert(lanes == 128 and kElements % (8 * lanes) == 0);
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t m0, m1, m2, fields;
+    asc_duplicate_scalar(m0, uint16_t{0x0303});
+    asc_duplicate_scalar(m1, uint16_t{0x0c0c});
+    asc_duplicate_scalar(m2, uint16_t{0x3030});
+    asc_duplicate_scalar(fields, uint16_t{0x9090});
+    auto sp = reinterpret_cast<__ubuf__ uint16_t*>(src);
+    auto dp = reinterpret_cast<__ubuf__ uint16_t*>(dst);
+    for (uint32_t i = 0; i < kElements / (8 * lanes); ++i) {
+        vector_uint16_t word, v[4];
+        asc_loadalign_postupdate(word, sp, lanes);
+        asc_shiftright_scalar(v[3], word, 6, mask);
+        asc_and(v[0], word, m0, mask);
+        asc_and(v[1], word, m1, mask);
+        asc_and(v[2], word, m2, mask);
+        asc_and(v[3], v[3], m0, mask);
+        asc_mul_scalar(v[0], v[0], uint16_t{80}, mask);
+        asc_mul_scalar(v[1], v[1], uint16_t{20}, mask);
+        asc_mul_scalar(v[2], v[2], uint16_t{5}, mask);
+        asc_mul_scalar(v[3], v[3], uint16_t{80}, mask);
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j)
+            asc_and(v[j], v[j], fields, mask);
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j)
+            asc_add_scalar(v[j], v[j], uint16_t{0x3030}, mask);
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j)
+            asc_storealign_postupdate(dp, v[j], lanes, mask);
+    }
+}
+
 } // namespace deep_gemm::mega_moe

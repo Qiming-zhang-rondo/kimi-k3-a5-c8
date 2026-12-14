@@ -120,7 +120,7 @@ std::vector<const uint8_t*> expected;
 size_t loads, reads, writes, stores, transfers, max_read_ahead;
 unsigned variant, l1_state;
 bool grouped() { return variant>=2 && variant<=4; }
-bool fifo() { return variant>=8; }
+bool fifo() { return variant>=8 && variant<=10; }
 size_t packed_slots() { return grouped() ? 6 : fifo() ? 4 : 3; }
 constexpr uint8_t int2_bytes[] = {0,0x38,0xc0,0xb8};
 constexpr uint8_t mxfp2_bytes[] = {0x30,0x40,0xb0,0xc0};
@@ -215,6 +215,7 @@ void check_decode_vfs() {
         verify(vf_unpack_w2_unroll<elements,layout::kInt2Lut,2>,int2_bytes);
         verify(vf_unpack_w2_unroll<elements,layout::kInt2Lut,4>,int2_bytes);
         verify(vf_unpack_w2_bits<elements>,mxfp2_bytes);
+        verify(vf_unpack_mxfp2_mask<elements>,mxfp2_bytes);
     }
 }
 
@@ -258,9 +259,9 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
         aiv0_w2_decode_pipeline<ws,Balance,Variant>(metadata.data(),m,owners.size(),weights,core);
         assert(loads==expected.size() && stores==loads && !l1_state);
         constexpr bool tables=(Variant>=1 && Variant<=6) || Variant==9;
-        constexpr bool bits=(Variant==7 || Variant==10) && Lut==layout::kMxFp2Lut;
+        constexpr bool bits=(Variant==7 || Variant==10 || Variant==11) && Lut==layout::kMxFp2Lut;
         constexpr unsigned unroll=Variant==5 ? 2 : (Variant==6 || Variant==9) ? 4 : 1;
-        assert(aranges==(tables ? loads : 0) && shifts==loads*(tables ? 3 : 3*64));
+        assert(aranges==(tables ? loads : 0) && shifts==loads*(tables ? 3 : (Variant==11 && bits ? 64 : 3*64)));
         assert(word_loads==(bits ? loads*64 : 0));  // INT2 must fall back to byte decoding
         assert(max_read_ahead==(loads ? unroll*256 : 0));
         assert(transfers==(grouped() ? loads/2 : loads));
@@ -309,5 +310,5 @@ int main() {
     layout::Weights weights{{raw.data(),nullptr},{raw.data()+64*12*256*384,nullptr},{},{}};
     run<0>(weights); run<1>(weights); run<2>(weights); run<3>(weights); run<4>(weights);
     run<5>(weights); run<6>(weights); run<7>(weights);
-    run<8>(weights); run<9>(weights); run<10>(weights);
+    run<8>(weights); run<9>(weights); run<10>(weights); run<11>(weights);
 }

@@ -10,17 +10,22 @@ namespace deep_gemm::mega_moe {
 // All communication candidates keep the same Cube and weight producer.
 template<unsigned Variant>
 struct W2Policy {
-    static_assert(Variant <= 22);
-    static constexpr unsigned producer = Variant < 5 ? Variant : (Variant <= 16 ? 3 : Variant - 12);
+    static_assert(Variant <= 26);
+    // 23 mask, 24 flow, 25 table, 26 wide use the same packed NZ format.
+    static constexpr bool flow = Variant >= 24;
+    static constexpr bool activation_table = Variant >= 25;
+    static constexpr unsigned send_rows = Variant == 26 ? 8u : (flow ? 4u : 2u);
+    static constexpr unsigned producer = Variant < 5 ? Variant :
+        (Variant <= 16 ? 3 : (Variant <= 22 ? Variant - 12 : 11));
     static constexpr bool overlap = Variant >= 5 && Variant <= 16;
     static constexpr bool double_b = Variant == 6 || (Variant >= 9 && Variant <= 16);
     static constexpr bool compact = Variant == 7 || (Variant >= 9 && Variant <= 16);
     static constexpr bool two_sf = Variant == 8 || (Variant >= 9 && Variant <= 16);
 
-    static constexpr bool rotate_fix = Variant == 11 || Variant == 16;
-    static constexpr bool sparse_dispatch = Variant == 12 || Variant == 16;
-    static constexpr bool batch_reduce = Variant == 13 || Variant == 16;
-    static constexpr bool batch_send = Variant == 14 || Variant == 16;
+    static constexpr bool rotate_fix = flow || Variant == 11 || Variant == 16;
+    static constexpr bool sparse_dispatch = flow || Variant == 12 || Variant == 16;
+    static constexpr bool batch_reduce = flow || Variant == 13 || Variant == 16;
+    static constexpr bool batch_send = flow || Variant == 14 || Variant == 16;
     static constexpr bool early_prefix = Variant == 15 || Variant == 16;
     static constexpr bool extend_peer = Variant == 10 || batch_send;
 
@@ -29,7 +34,7 @@ struct W2Policy {
     }
 
     static constexpr __aicore__ bool peer_return(unsigned m, bool original) {
-        return original || (extend_peer && m > 128 && m <= 256);
+        return original || (extend_peer && m > 128 && m <= (flow ? 1024u : 256u));
     }
 };
 

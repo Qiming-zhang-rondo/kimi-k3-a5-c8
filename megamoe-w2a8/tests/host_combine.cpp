@@ -146,7 +146,7 @@ template<unsigned kW2Variant,bool kPeerReturn,unsigned num_push_stages> void sen
         src_metadata_base[r]=(5u<<24)|(r*101%256);
         std::fill_n(src_block+r*H,H,r+1);
     }
-    expected_rows=kPeerReturn && W2Policy<kW2Variant>::batch_send ? 2 : 1;
+    expected_rows=kPeerReturn && W2Policy<kW2Variant>::batch_send ? (kW2Variant == 26 ? 8 : (kW2Variant >= 24 ? 4 : 2)) : 1;
     expected_stages=num_push_stages/expected_rows;
     loads=writes=0;
     struct { unsigned m_idx_in_block,valid_m,stage_idx; } push{256-count,256,0};
@@ -165,7 +165,9 @@ template<unsigned kW2Variant,bool kPeerReturn,unsigned num_push_stages> void sen
 int main() {
     using namespace deep_gemm::mega_moe;
     receive<9>(false); receive<13>(false); receive<16>(true);
-    for (auto n : {0,1,2,3,16,17,31,32,129,255,256}) {
+    for (auto n : {0,1,2,3,4,5,7,8,9,16,17,31,32,129,255,256}) {
         send<9,true,16>(n); send<14,true,16>(n); send<16,true,32>(n); send<16,false,16>(n);
+        send<24,true,32>(n); send<25,true,16>(n); send<25,true,32>(n); send<25,false,16>(n);
+        send<26,true,16>(n); send<26,true,32>(n); send<26,false,16>(n);
     }
 }

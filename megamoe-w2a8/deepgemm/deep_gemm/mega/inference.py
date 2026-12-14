@@ -12,11 +12,21 @@ W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
 _W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
-                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith')
+                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide')
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 _W4_FORMATS = ('fp8xfp4', 'fp8xfp4+fp8xfp4')
 
 BLOCK_N = _C._mega_moe_block_n
+
+
+def _select_w2_variant(mma_type, rows, variant, burst):
+    # A local choice only. The collective template, route metadata and final
+    # retirement handshake are identical across all automatic choices.
+    if variant != 'auto':
+        return variant
+    if mma_type != MXFP2_W2A8 or burst or rows > 1024:
+        return 'base'
+    return 'mask' if rows <= 64 else ('table' if rows < 512 else 'wide')
 
 
 def _mma_formats(mma_type: str) -> tuple[bool, bool]:
@@ -299,7 +309,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
                      situglu_betas: tuple[float, float] = (10.0, 10.0), w2_return_burst: bool = False,
-                     w2_variant: str = 'base') -> torch.Tensor | None:
+                     w2_variant: str = 'auto') -> torch.Tensor | None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     Activation defaults to the SymmBuffer configuration. For SiTUGLU the two betas
@@ -310,6 +320,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    w2_variant = _select_w2_variant(sym_buffer.mma_type, y.size(0), w2_variant, w2_return_burst)
     if w2_variant not in _W2_VARIANTS or (w2_variant != 'base' and
                                           (sym_buffer.mma_type not in _W2_FORMATS or w2_return_burst)):
         raise ValueError('Choose one valid W2 decode variant, independently of burst')
@@ -338,7 +349,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                 fused_input_prepare: bool = False, activation: str | None = None,
                 situglu_betas: tuple[float, float] | None = None,
                 cumulative_local_expert_recv_stats: torch.Tensor | None = None,
-                w2_return_burst: bool = False, w2_variant: str = 'base', _phase=None) -> torch.Tensor:
+                w2_return_burst: bool = False, w2_variant: str = 'auto', _phase=None) -> torch.Tensor:
     """Project BF16 tokens, run routed and shared experts together, and return BF16 [M,3072].
 
     down_projection is BF16 [3072,1536] in matmul order. Pass up_projection as
@@ -366,7 +377,12 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
 
     For W2 decode, w2_return_burst=True allows one extra nonblocking return
     attempt after dispatch when no epilogue progressed in this iteration.
-    w2_variant selects a compile-time specialization. 'base' preserves the
+    'auto' selects 'mask' up to M=64, 'table' at 65..511 and 'wide' at 512..1024 for
+    MXFP2, with the original path elsewhere. 'mask' folds the bit shifts
+    into integer coefficients. 'flow' also distributes sparse pulls,
+    rotates FIX buffers, and batches returns. 'table' adds a SiTUGLU
+    activation lookup only for betas (10, 10). 'wide' batches up to eight
+    return rows instead of four. 'base' preserves the
     original pipeline. 'lut' moves shifts out of the hot loop, 'pair' also
     batches reads, 'ahead' prefetches the next task, and 'stripe' additionally
     prioritizes the first tile. Cube variants build on 'ahead':
@@ -399,6 +415,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     m = x.size(0)
     w2 = sym_buffer.mma_type in _W2_FORMATS
     packed_decode = w2 or sym_buffer.mma_type in _W4_FORMATS
+    w2_variant = _select_w2_variant(sym_buffer.mma_type, m, w2_variant, w2_return_burst)
     if w2_variant not in _W2_VARIANTS or (w2_variant != 'base' and (not w2 or w2_return_burst)):
         raise ValueError('Choose one valid W2 decode variant, independently of burst')
     if w2_return_burst and not w2:
@@ -442,7 +459,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     # MegaMoE entry, after both branches have finished writing their views.
     async_routes = packed_decode and caller_stream is not None
     routes = None
-    if fused_input_prepare and 1 <= m <= 8:
+    fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide')
+    if fused_input_prepare and 1 <= m <= (256 if fused_routes else 8):
         routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
     elif not async_routes:
         sym_buffer.topk_idx[:m].copy_(topk_ids)

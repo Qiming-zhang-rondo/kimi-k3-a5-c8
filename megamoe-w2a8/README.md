@@ -2,7 +2,28 @@
 
 本版优先使用项目自定义 MXFP2。两个路由专家矩阵在 HBM 保持 2 bit，AIV0 在片上直接展开为 E4M3，Cube 做 MXFP8 × MXFP8，AIV1 负责 Dispatch、激活量化和回传。共享专家用 W8A8，两个投影用 BF16。此目录是独立算子和测试工程，未修改仓库现有 K3 服务或 KV Cache 路径。
 
-原版在 950DT EP8 的合成输入上已与预展开 W8 对照精确一致。主机扩展已在 CANN 9.2.1 和 9.3 两套环境完成构建、动态加载与 Python 绑定检查。新增优化的真机精度、图重放与性能需要单独复查。实际 checkpoint 的编码和 scale 仍需核对。
+原版在 950DT EP8 的合成输入上已与预展开 W8 对照精确一致。主机扩展已在 CANN 9.2.1 和 9.3 两套环境完成构建、动态加载与 Python 绑定检查。实际 checkpoint 的编码和 scale 仍需核对。
+
+## 默认 MXFP2 解码路径
+
+`m2_mega_moe(..., low_latency=True, w2_variant='auto')` 按本卡输入行数选择已编译的模板。每个 rank 使用同一个低延迟通信协议。空卡也必须调用。INT2、W4、W8、显式 Burst 以及 M>1024 沿用原路径。需要回归时指定 `w2_variant='base'`。
+
+| 本卡 M | 模板 | 主要变化 |
+| --- | --- | --- |
+| 0～64 | `mask` | AIV0 用位掩码和整数乘加直接生成 E4M3 字节，保留小批量行均衡 |
+| 65～511 | `table` | 叠加稀疏拉取、FIX 槽轮换和按目的卡分组。利用连续来源索引，合读至多 4 行，按 Top-12 槽位逐行写回 |
+| 512～1024 | `wide` | 同上，每次合读至多 8 行，尾部只搬有效行 |
+
+`table` 和 `wide` 在两个 beta 均为 10 时启用 SiTUGLU 激活查表，自定义 beta 仍直接计算。`flow` 便于单独测量关闭激活查表时的四行回传。所有默认路径都保留完整的跨卡完成握手。单独的 `early` 和 `comm` 实验才启用提前通知。
+
+输入准备可选主辅双流或融合入口。后者在 1～256 行且布局允许时将路由 ID 和门控复制并入降维，避免单独发射复制任务。前者在辅流完成共享输入量化和路由复制，主流负责降维与量化。
+
+```bash
+bash run.sh precision --compare-w4 --sizes 1 64 65 256 511 512 1024 1025 --patterns uniform hot sparse zero mixed
+bash run.sh speed --seeds 127 542 983
+```
+
+`speed` 记录 W8、W4、原 W2 和自动选择的 W2，分别测试融合入口和双流。标签 `w2_auto_*` 表示优化版，`w2_*` 中没有候选名的为原版。每次 eager 和改输入后的首次图回放前清空目标路由，计时后再对照同模式的 W8。图回放校验结果记录在 `replay` 和 `timed`。`mixed` 仅用于精度，八卡各取 M 和 [0, 1, 64, 65, 128, 512, 1024, M] 对应值的较小者。
 
 ## W4A8 整层对照与通信实验
 
@@ -30,7 +51,7 @@ bash run.sh precision --compare-w4 --variants bits comm
 
 ## W2 提速实验
 
-在内网已分配的空闲 8 卡 950DT 上加载 CANN 后执行。若时间有限，先跑第一条。脚本自动构建并在同一进程对照 W8、原 W2 和候选，默认算子保持原路径。
+在内网已分配的空闲 8 卡 950DT 上加载 CANN 后执行。若时间有限，先跑第一条。脚本自动构建并在同一进程对照 W8、原 W2 和候选，原路径在数据中仍作为独立基线。
 
 ```bash
 bash run.sh tune
@@ -212,7 +233,7 @@ out = dg.m2_mega_moe(x, ids, gates, down, up, *routed, *shared, buf,
 ## 内核审查位置
 
 - [离线打包](deepgemm/deep_gemm/mega/w2.py) 将 K32 NZ 顺序的四个连续 256 字节向量按列压成一个向量。每卡两层路由权重载荷为 108 MiB，另有 13.5 MiB scale。
-- [Ascend C SIMD](deepgemm/deep_gemm/include/deep_gemm/simd/w2_decode.hpp) 的查表值由 JIT 模板常量决定，INT2 与 MXFP2 使用独立缓存键。寄存器查表直接输出 E4M3 NZ，无需 FP4 中间缓冲或整层展开写回 GM。
+- [Ascend C SIMD](deepgemm/deep_gemm/include/deep_gemm/simd/w2_decode.hpp) 由 JIT 模板常量选择权重解包方式，INT2 与 MXFP2 使用独立缓存键。整数展开和原始寄存器查表都直接输出 E4M3 NZ，无需 FP4 中间缓冲或整层展开写回 GM。
 - [设备主核](deepgemm/deep_gemm/include/deep_gemm/mega_moe.hpp) 的 `aiv0_w2_decode_pipeline` 使用三槽 16 KiB 预取、两槽 64 KiB 展开区和三槽 L1B。每个 N256 块按 K256 处理六次。AIV0、AIC 和 AIV1 使用相同调度参数，W2 关闭 W8 专用的 AIV0 激活协助。AIV1 交错推进拉取、激活和就绪行回传。可选的 `w2_return_burst` 仅在拉取完成且后处理本轮未前进时再尝试一次回传，沿用原来的发布、回收和最终归并屏障。
-- [主机派发](deepgemm/csrc/jit_kernels/mega_moe.hpp) 固定 W2 的低延迟模板，M≤64 用行均衡，65～128 用按目的卡回传，其余 M 走普通低延迟调度。这些边界沿用 M2 分支，尚未按 W2 性能重新选点。
+- [主机派发](deepgemm/csrc/jit_kernels/mega_moe.hpp) 固定 W2 的低延迟模板，M≤64 用行均衡，自动选择的 MXFP2 在 65～1024 行按目的卡回传，其余 M 沿用原调度。
 - [双流入口](deepgemm/deep_gemm/mega/inference.py) 在主流降维及量化期间让辅流准备路由 ID、权重和共享输入，两流在专家主核前汇合。共享专家计算继续在融合主核内执行。

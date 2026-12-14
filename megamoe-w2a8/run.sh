@@ -12,8 +12,8 @@ if (( $# )); then shift; fi
 case "$task" in
   compile) exec bash tests/compile_probe.sh "$root/deepgemm" "$root/.run/offline" ;;
   cpu) export TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"; exec "$py" -m unittest discover -s tests -v "$@" ;;
-  build|hccl|smoke|precision|perf|tune|cube|comm|vector|phases) ;;
-  *) echo 'Usage: bash run.sh [cpu|compile|build|hccl|smoke|precision|perf|tune|cube|comm|vector|phases] [test flags]' >&2; exit 2 ;;
+  build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|phases) ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|phases] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -68,6 +68,10 @@ if [[ "$task" == build || ! -f .run/source-id || "$(cat .run/source-id)" != "$W2
     printf '%s\n' "$W2_SOURCE_ID" > .run/source-id
 fi
 export W2_REVISION="$(git rev-parse HEAD 2>/dev/null || echo archive)"
+if [[ "$W2_REVISION" == archive && -f .source-revision ]]; then
+    rev="$(cat .source-revision)"
+    [[ "$rev" =~ ^[a-f0-9]{40}$ ]] && export W2_REVISION="$rev"
+fi
 if [[ "$task" == build ]]; then
     echo "Host extension built. JIT compilation takes place on the first EP8 call."
     exit 0
@@ -102,14 +106,15 @@ if [[ "$task" == hccl ]]; then
     exit "$rc"
 fi
 case "$task" in
-  smoke) args=(--task precision --sizes 1 64 65 129 --patterns uniform) ;;
-  precision) args=(--task precision --sizes 1 2 3 4 8 32 63 64 65 128 129 256 --patterns uniform hot sparse zero --seeds 127 542) ;;
+  smoke) args=(--task precision --variants auto --sizes 1 64 65 129 --patterns uniform) ;;
+  precision) args=(--task precision --variants auto --sizes 1 2 3 4 8 32 63 64 65 128 129 256 --patterns uniform hot sparse zero --seeds 127 542) ;;
   tune) args=(--task perf --sizes 8 32 64 65 129 256 --patterns uniform --seeds 127 542 --modes fused stream --variants lut pair ahead stripe --repeats 8 --samples 15 --share) ;;
   cube) args=(--task perf --sizes 8 32 64 65 128 129 256 --patterns uniform --seeds 127 542 --modes fused stream --variants ahead overlap double compact scales combo peer --repeats 8 --samples 15 --share) ;;
   comm) args=(--task perf --compare-w4 --sizes 8 32 64 65 128 129 256 --patterns uniform --seeds 127 542 --modes fused stream --variants combo peer fix dispatch reduce send early comm --repeats 8 --samples 15 --share) ;;
   vector) args=(--task perf --compare-w4 --sizes 8 32 64 65 128 129 256 --patterns uniform --seeds 127 542 --modes fused --variants unroll2 unroll4 bits fifo pipe arith --repeats 8 --samples 15 --share) ;;
-  phases) args=(--task phases --sizes 8 32 256 --patterns uniform --seeds 127 --modes serial stream fused --variants ahead --repeats 4 --samples 15 --share) ;;
-  perf) args=(--task perf --sizes 1 8 32 64 65 128 129 256 --patterns uniform --seeds 127 542 --repeats 8 --samples 31) ;;
+  speed) args=(--task perf --compare-w4 --sizes 1 8 32 64 65 128 129 256 384 512 768 1024 --patterns uniform --seeds 127 542 --modes fused stream --variants auto --repeats 8 --samples 31 --share) ;;
+  phases) args=(--task phases --sizes 8 32 256 --patterns uniform --seeds 127 --modes serial stream fused --variants auto --repeats 4 --samples 15 --share) ;;
+  perf) args=(--task perf --variants auto --sizes 1 8 32 64 65 128 129 256 --patterns uniform --seeds 127 542 --repeats 8 --samples 31) ;;
 esac
 out="results/$task-$(date +%Y%m%d-%H%M%S)-$$.json"
 echo "revision=$W2_REVISION source=$W2_SOURCE_ID"

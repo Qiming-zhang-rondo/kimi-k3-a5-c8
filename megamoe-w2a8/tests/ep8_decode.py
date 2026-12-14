@@ -83,9 +83,15 @@ def shared_weights():
     return matrix(3072, 1536), matrix(3072, 1536), shared
 
 
-def inputs(rank, size, seed, pattern):
+def local_rows(rank, size, pattern):
     # Even an empty source rank may own experts receiving remote tokens.
-    m = 0 if rank == 0 and pattern == 'zero' else size
+    if pattern == 'mixed':
+        return min(size, (0, 1, 64, 65, 128, 512, 1024, size)[rank])
+    return 0 if rank == 0 and pattern == 'zero' else size
+
+
+def inputs(rank, size, seed, pattern):
+    m = local_rows(rank, size, pattern)
     gen = torch.Generator().manual_seed(983 * rank + 31 * seed + m)
     x = torch.randn(m, 3072, generator=gen, dtype=torch.bfloat16)
     ids = torch.rand(m, 512, generator=gen).topk(12).indices
@@ -121,7 +127,15 @@ def check(actual, ref, label, limit, stats=None, expected=None):
     return dict(exact=not differs, max_row_error=worst)
 
 
-def benchmark(ops, x, ids, gates, args):
+def clear_routes(buf, m):
+    # Do not let a missed copy pass by reading a previous variant's routes.
+    # This runs only on idle buffers and outside the timed interval.
+    if m:
+        buf.topk_idx[:m].fill_(-1)
+        buf.topk_weights[:m].zero_()
+
+
+def benchmark(ops, x, ids, gates, args, buffers):
     # Retain graph outputs and the auxiliary stream through replay. No stats,
     # host transfers, barriers or reductions inside the timed interval.
     graphs = {}
@@ -133,6 +147,7 @@ def benchmark(ops, x, ids, gates, args):
         with torch.npu.graph(graphs[label]):
             outputs[label] = op()
         align()
+    replay = {}
     saved_gate = gates[:, 12].clone()
     x.neg_()
     ids.copy_(ids.flip(1))
@@ -140,10 +155,11 @@ def benchmark(ops, x, ids, gates, args):
     for label, graph in graphs.items():
         gold = ops['w8_' + label.rsplit('_', 1)[1]]()
         align()
+        clear_routes(buffers[label.split('_')[0]], x.size(0))
         for _ in range(4):
             graph.replay()
         align()
-        check(outputs[label], gold, 'replay ' + label, args.max_error)
+        replay[label] = check(outputs[label], gold, 'replay ' + label, args.max_error)
 
     # Restore exactly the inputs checked in eager mode before collecting times.
     gates[:, 12].copy_(saved_gate)
@@ -166,13 +182,22 @@ def benchmark(ops, x, ids, gates, args):
             dist.all_reduce(us, op=dist.ReduceOp.MAX)
             samples[label].append(us.item())
     align()
+    # Compare the last timed outputs with an independent eager W8 invocation
+    # on the restored input. Keep the check outside the event interval.
+    final = {}
+    for mode in args.modes:
+        gold = ops['w8_' + mode]()
+        align()
+        for label in labels:
+            if label.endswith('_' + mode):
+                final[label] = check(outputs[label], gold, 'timed ' + label, args.max_error)
     for graph in graphs.values():
         graph.reset()
     results = {}
     for key, times in samples.items():
         if not all(math.isfinite(t) and t > 0 for t in times):
             raise ValueError(f'Invalid NPU elapsed time for {key}: {times}')
-        row = dict(ep_max_us=times, p50_us=statistics.median(times),
+        row = dict(ep_max_us=times, replay=replay[key], timed=final[key], p50_us=statistics.median(times),
                    p95_us=sorted(times)[math.ceil(0.95 * len(times)) - 1])
         if key.startswith('w2_'):
             mode = key.rsplit('_', 1)[1]
@@ -224,6 +249,11 @@ def run(args):
                 row = dict(size=size, seed=seed, pattern=pattern, counts=counts.tolist(),
                            max_expert_rows=counts.max().item(), idle_experts=(counts == 0).sum().item(),
                            precision={})
+                if 'auto' in args.variants:
+                    from deep_gemm.mega.inference import _select_w2_variant
+                    row['auto_by_rank'] = [
+                        _select_w2_variant(W2[args.weight_format], local_rows(i, size, pattern), 'auto', False)
+                        for i in range(8)]
                 ops = {}
                 reference = None
                 for mode in args.modes:
@@ -244,6 +274,7 @@ def run(args):
                         label = f'{name}_{mode}' if variant == 'base' else f'w2_{variant}_{mode}'
                         ops[label] = op
                         stats = torch.zeros_like(expected)
+                        clear_routes(buffers[name], x.size(0))
                         out = op(stats)
                         align()
                         if name == 'w8':
@@ -253,7 +284,7 @@ def run(args):
                         row['precision'][label] = check(out, reference if name == 'w8' else gold,
                                                         label, args.max_error, stats, expected)
                 if args.task == 'perf':
-                    row['graph'] = benchmark(ops, x, ids, gates, args)
+                    row['graph'] = benchmark(ops, x, ids, gates, args, buffers)
                 elif args.task == 'phases':
                     row['phases'] = profile_phases(ops, args, align, check)
                 if rank == 0:
@@ -321,11 +352,11 @@ if __name__ == '__main__':
                         help='Routed weights: custom MXFP2 (+0.5, +2, -0.5, -2) or signed INT2')
     parser.add_argument('--sizes', nargs='+', type=int, default=[1, 64])
     parser.add_argument('--seeds', nargs='+', type=int, default=[127])
-    parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero'], default=['uniform'])
+    parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero', 'mixed'], default=['uniform'])
     parser.add_argument('--modes', nargs='+', choices=['serial', 'stream', 'fused'], default=['serial', 'stream', 'fused'])
     parser.add_argument('--variants', nargs='+', default=[],
                         choices=['lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales',
-                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith'],
+                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'auto'],
                         help='Also measure these W2 variants alongside the unmodified controls')
     parser.add_argument('--compare-w4', action='store_true',
                         help='Also run packed E2M1 W4A8 on the same inputs, routed values and K32 scales')
@@ -345,6 +376,8 @@ if __name__ == '__main__':
         parser.error('samples/repeats must be positive and modes must be unique')
     if len(set(args.variants)) != len(args.variants):
         parser.error('Specify each variant once')
+    if 'mixed' in args.patterns and args.task != 'precision':
+        parser.error('mixed is a precision test with unequal row counts')
     if args.task == 'phases' and 'zero' in args.patterns:
         parser.error('zero is only supported for precision and perf')
     if not math.isfinite(args.max_error) or args.max_error < 0:

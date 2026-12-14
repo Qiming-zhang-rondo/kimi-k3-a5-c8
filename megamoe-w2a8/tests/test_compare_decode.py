@@ -82,6 +82,18 @@ class TestCompare(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tool.compare(data)
 
+    def test_replay_and_timed_checks(self):
+        data = fixture()
+        result = data['records'][0]['graph']['w2_fused']
+        result['replay'] = dict(exact=True, max_row_error=0.)
+        with self.assertRaises(ValueError):
+            tool.compare(data)
+        result['timed'] = result['replay'].copy()
+        tool.compare(data)
+        result['timed']['exact'] = False
+        with self.assertRaises(ValueError):
+            tool.compare(data)
+
     def test_w2_parent_controls(self):
         parents = dict(fix='combo', dispatch='combo', reduce='combo', send='peer', early='combo', comm='peer')
         names = ['w8', 'w2', 'w2_combo', 'w2_peer'] + ['w2_' + key for key in parents]

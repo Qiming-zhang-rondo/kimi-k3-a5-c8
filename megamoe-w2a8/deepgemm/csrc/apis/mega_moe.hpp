@@ -259,7 +259,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const bool w2 = workspace.config.w2_lut != 0;
     const bool m2_w4 = m2_projected and not (workspace.config.routed_w8a8 or w2);
     DJ_HOST_ASSERT(not w2_return_burst or w2);
-    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 22 and !w2_return_burst));
+    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 26 and !w2_return_burst));
     if (w2 or m2_w4) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,
                        "M2 W2A8/W4A8 requires explicit low_latency=True on every rank and M <= 4096");
@@ -455,11 +455,13 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
                        (ids.scalar_type() == at::kInt or ids.scalar_type() == at::kLong));
         DJ_HOST_ASSERT(gates.device() == x.device() and gates.dim() == 2 and gates.size(0) == rows and
                        gates.size(1) == 13 and (gates.scalar_type() == at::kBFloat16 or gates.scalar_type() == at::kFloat));
-        if (rows * 4 <= 2 * cores and ids.stride(1) == 1 and gates.stride(1) == 1 and
+        const bool grouped = decode and cores == 32 and rows > 16 and rows <= 256;
+        if ((rows * 4 <= 2 * cores or grouped) and ids.stride(1) == 1 and gates.stride(1) == 1 and
             has_plain_storage(ids) and has_plain_storage(gates)) {
-            route_task = std::format("m2_prepare::CopyRoutes<{}, {}>, ",
+            route_task = std::format("m2_prepare::CopyRoutes<{}, {}{}>, ",
                                      ids.scalar_type() == at::kInt ? "int32_t" : "int64_t",
-                                     gates.scalar_type() == at::kFloat ? "float" : "uint16_t");
+                                     gates.scalar_type() == at::kFloat ? "float" : "uint16_t",
+                                     grouped ? ", true" : "");
             route_args = {ptr(ids), ptr(gates), ptr(dst_ids), ptr(dst_weights),
                           static_cast<uintptr_t>(ids.stride(0)), static_cast<uintptr_t>(gates.stride(0))};
         } else {

@@ -504,10 +504,10 @@ template <const auto& kWorkspace, bool kBalanceDecodeRows, uint32_t kVariant = 0
 __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens,
                                                uint32_t num_routed_m_blocks, const layout::Weights& weights,
                                                uint32_t core_idx) {
-    static_assert(kVariant <= 10);
+    static_assert(kVariant <= 11);
     constexpr bool kGrouped = kVariant >= 2 and kVariant <= 4;
     constexpr bool kLookahead = kVariant >= 3 and kGrouped;
-    constexpr bool kFIFO = kVariant >= 8;
+    constexpr bool kFIFO = kVariant >= 8 and kVariant <= 10;
     constexpr auto& cfg = kWorkspace.config;
     constexpr uint32_t kK = cfg.hidden;
     constexpr uint32_t kTiles = kK / BLOCK_K, kPackedStages = kFIFO ? 4 : 3, kNZStages = 2;
@@ -575,6 +575,8 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
                 wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
                 if constexpr (kVariant == 5 or kVariant == 6 or kVariant == 9)
                     vf_unpack_w2_unroll<BLOCK_N * BLOCK_K, cfg.w2_lut, kVariant == 5 ? 2 : 4>(packed[p].ptr(), nz[z].ptr());
+                else if constexpr (kVariant == 11 and cfg.w2_lut == layout::kMxFp2Lut)
+                    vf_unpack_mxfp2_mask<BLOCK_N * BLOCK_K>(packed[p].ptr(), nz[z].ptr());
                 else if constexpr ((kVariant == 7 or kVariant == 10) and cfg.w2_lut == layout::kMxFp2Lut)
                     vf_unpack_w2_bits<BLOCK_N * BLOCK_K>(packed[p].ptr(), nz[z].ptr());
                 else
@@ -1182,7 +1184,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
     constexpr uint32_t num_push_stages_in_ub = (ub_ready_sentinel.addr - ub_push_token.addr) / ub_push_token.size_per_stage();
     constexpr bool kDecodeLookup = kLowLatency and kConfig.m2_projected and kSiTUGLU;
-    constexpr bool kCanLookup = kSplitEpilogue and kSiTUGLU;
+    constexpr bool kCanLookup = (kSplitEpilogue or W2Policy<kW2Variant>::activation_table) and kSiTUGLU;
     // Decode reserves 69 KiB for the two tables below the ready sentinel.
     // Early reduction also needs a 36 KiB Top-12 row, leaving seven return slots.
     constexpr uint32_t kDecodePushStages = kDecodeLookup ? 16u :
@@ -1249,6 +1251,9 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     const auto num_issued_gemms_ptr = kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx);
 
     // Sparse dispatch can rotate input owners without changing return ownership.
+    // Peer metadata is concatenated by source rank with unit stride. Skip
+    // the stride fetch, modulo and wrap in this specialization only.
+    constexpr bool kLinearPull = kPeerReturn and W2Policy<kW2Variant>::flow;
     using PullRows = DispatchRows<kBalanceDecodeRows or W2Policy<kW2Variant>::sparse_dispatch, kSplitEpilogue>;
     const auto first_comm_row = [&](uint32_t block) __aicore__ {
         return DispatchRows<kBalanceDecodeRows, kSplitEpilogue>::first(core_idx, block);
@@ -1296,10 +1301,15 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                     // Invalidate only this ready prefix row.
                     for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
                         __asc_aicore::asc_dcci_single(pull.src_m_end + src_rank_idx);
-                    pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, pull.expert.local_expert_idx));
-                    pull.src_m_step = kNumAICores * pull.src_m_stride % pull.expert.num_expert_tokens;
+                    if constexpr (not kLinearPull) {
+                        pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, pull.expert.local_expert_idx));
+                        pull.src_m_step = kNumAICores * pull.src_m_stride % pull.expert.num_expert_tokens;
+                    }
                 }
-                pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + first_row) * pull.src_m_stride % pull.expert.num_expert_tokens;
+                if constexpr (kLinearPull)
+                    pull.src_m_idx = expert_m_begin + first_row;
+                else
+                    pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + first_row) * pull.src_m_stride % pull.expert.num_expert_tokens;
                 if (pull.src_rank_idx != 0 and pull.src_m_idx < pull.src_m_end[pull.src_rank_idx - 1])
                     pull.src_rank_idx = 0;
             }
@@ -1317,10 +1327,14 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
             const uint32_t src_rank_idx = pull.src_rank_idx;
             const uint32_t src_slot_idx = pull.src_m_idx - (src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1]);
 
-            pull.src_m_idx += pull.src_m_step;
-            if (pull.src_m_idx >= pull.expert.num_expert_tokens) {
-                pull.src_m_idx -= pull.expert.num_expert_tokens;
-                pull.src_rank_idx = 0;
+            if constexpr (kLinearPull) {
+                pull.src_m_idx += kNumAICores;
+            } else {
+                pull.src_m_idx += pull.src_m_step;
+                if (pull.src_m_idx >= pull.expert.num_expert_tokens) {
+                    pull.src_m_idx -= pull.expert.num_expert_tokens;
+                    pull.src_rank_idx = 0;
+                }
             }
             const auto remote_base = layout::SymBuffer::map(buffer, src_rank_idx, ub_offsets.ptr());
 
@@ -1679,13 +1693,13 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
         // A peer lane owns a contiguous source interval. A single BufferID
-        // protects both rows until their independent remote stores retire.
+        // protects the rows until their independent remote stores retire.
         constexpr bool kBatchSend = kConfig.w2_lut != 0 and kPeerReturn and W2Policy<kW2Variant>::batch_send;
-        constexpr uint32_t kRowsPerSlot = kBatchSend ? 2u : 1u;
+        constexpr uint32_t kRowsPerSlot = kBatchSend ? W2Policy<kW2Variant>::send_rows : 1u;
         static_assert(num_push_stages % kRowsPerSlot == 0);
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
-            const uint32_t rows = kBatchSend and m_idx_in_block + 1 < push.valid_m ? 2u : 1u;
+            const uint32_t rows = min(kRowsPerSlot, push.valid_m - m_idx_in_block);
             push.m_idx_in_block += kPeerReturn ? rows : kNumAICores;
             const uint32_t stage_idx = push.stage_idx;
             if (++ push.stage_idx == num_push_stages / kRowsPerSlot)
@@ -1705,13 +1719,20 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
 
             // Destination top-k slots need not be adjacent, even for one peer.
             const auto dst = destination(first);
-            const auto dst_next = rows == 2 ? destination(asc_load_dev(src_metadata_base + m_idx_in_block + 1)) : dst;
+            const auto dst_next = rows >= 2 ? destination(asc_load_dev(src_metadata_base + m_idx_in_block + 1)) : dst;
             asc_lock(PIPE_MTE3, stage_idx);
             copy_ub_to_gm(dst, staged.ptr(), 1, kConfig.hidden,
                           kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-            if (rows == 2)
+            if (rows >= 2)
                 copy_ub_to_gm(dst_next, staged.ptr() + kConfig.hidden, 1, kConfig.hidden,
                               kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            if constexpr (kRowsPerSlot > 2) {
+                for (uint32_t j = 2; j < rows; ++j) {
+                    const auto target = destination(asc_load_dev(src_metadata_base + m_idx_in_block + j));
+                    copy_ub_to_gm(target, staged.ptr() + j * kConfig.hidden, 1, kConfig.hidden,
+                                  kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                }
+            }
             asc_unlock(PIPE_MTE3, stage_idx);
         }
 
@@ -1855,7 +1876,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr bool kRoutedW2A8 = kW2Lut != 0;
     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
-    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 22));
+    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 26));
     static_assert(not kRoutedW2A8 or (kM2Projected and kLowLatency and kNumRanks == 8 and kNumExperts == 512 and
                   kNumTopk == 12 and kNumSharedExperts == 1 and kHidden == 1536 and kIntermediateHidden == 1536 and
                   not kRMSNorm and not kRoutedW8A8 and not kLinear1FP4 and not kLinear2FP4 and not kSharedW8A8));

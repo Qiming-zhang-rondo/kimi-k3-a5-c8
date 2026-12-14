@@ -30,7 +30,7 @@ def manifest(meta):
             'Expected ep8_decode.py low-latency MXFP8 perf data')
     require(meta['weight_format'] == a['weight_format'] in ('mxfp2', 'int2') and a['transport'] in ('hccl', 'ipc'),
             'Inconsistent format or transport')
-    # The replay check raises on mismatch but does not persist its error metric.
+    # Older reports raise on a replay mismatch without storing a metric.
     require(a.get('max_error', 0) == 0, 'Graph replay must have been checked with zero tolerance')
     for key in ('capacity', 'samples', 'repeats'):
         require(type(a[key]) is int and a[key] > 0, 'Invalid ' + key)
@@ -73,7 +73,8 @@ def metrics(times):
         parent = {'pair': 'lut', 'ahead': 'pair', 'stripe': 'ahead', 'overlap': 'ahead',
                   'double': 'overlap', 'compact': 'overlap', 'scales': 'overlap',
                   'combo': 'overlap', 'peer': 'combo', 'fix': 'combo', 'dispatch': 'combo',
-                  'reduce': 'combo', 'send': 'peer', 'early': 'combo', 'comm': 'peer'}.get(label.rsplit('_', 1)[0][3:])
+                  'reduce': 'combo', 'send': 'peer', 'early': 'combo', 'comm': 'peer',
+                  'pipe': 'unroll4', 'arith': 'bits', 'mask': 'bits', 'flow': 'mask', 'table': 'flow', 'wide': 'table'}.get(label.rsplit('_', 1)[0][3:])
         if parent and f'w2_{parent}_{mode}' in times:
             controls.append(f'w2_{parent}_{mode}')
         for base in controls:
@@ -105,6 +106,11 @@ def compare(data):
             check = accuracy[label]
             err = check['max_row_error']
             require(check['exact'] is True and type(err) in (float, int) and err == 0, 'Non-exact output for ' + label)
+            if 'replay' in graph[label] or 'timed' in graph[label]:
+                for name in ('replay', 'timed'):
+                    result = graph[label].get(name, {})
+                    require(result.get('exact') is True and result.get('max_row_error') == 0,
+                            'Missing or non-exact ' + name + ' output for ' + label)
             values = graph[label]['ep_max_us']
             require(isinstance(values, list) and len(values) == a['samples'] and all(map(positive, values)),
                     'Missing, unpaired or invalid samples for ' + label)

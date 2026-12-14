@@ -63,8 +63,12 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool default_peer_return = config.m2_projected and is_low_latency and config.num_ranks == 8 and
         config.num_experts == 512 and config.num_topk == 12 and config.num_shared_experts == 1 and
         args.num_tokens > 64 and args.num_tokens <= 128;
-    const bool peer_return = (args.w2_variant == 10 or args.w2_variant == 14 or args.w2_variant == 16) ?
-        mega_moe::W2Policy<10>::peer_return(args.num_tokens, default_peer_return) : default_peer_return;
+    // Derive the runtime JIT dispatch from the same policy used by the
+    // kernel. Only W2 policies extend the 65..128 baseline interval.
+    const bool peer_return = (args.w2_variant >= 24 and args.w2_variant <= 26)
+        ? mega_moe::W2Policy<24>::peer_return(args.num_tokens, default_peer_return)
+        : (args.w2_variant == 10 or args.w2_variant == 14 or args.w2_variant == 16)
+            ? mega_moe::W2Policy<10>::peer_return(args.num_tokens, default_peer_return) : default_peer_return;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
