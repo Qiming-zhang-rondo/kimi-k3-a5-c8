@@ -4,6 +4,11 @@
 
 extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t GlmRecentAbi() { return 0x474c4d01; }
 
+#ifndef GLM_FP8_LOAD_ROWS
+#define GLM_FP8_LOAD_ROWS 32
+#endif
+extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t GlmRecentFp8Rows() { return GLM_FP8_LOAD_ROWS; }
+
 // Serialize using the actual host compiler and the exact device-side POD.
 // Return the required FP32 workspace size in bytes, zero on invalid input.
 extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t GlmRecentPlan(

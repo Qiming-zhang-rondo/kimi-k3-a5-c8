@@ -42,7 +42,13 @@ endif()
 message(STATUS "Matched ASC runtime: ${ASCENDC_RUNTIME_LIBRARY}")
 add_library(glm_recent128 SHARED batched_separate_query_wrapper.asc glm_fp8.asc
     kv_split_reduce.asc kv_split_reduce_head4.asc glm_abi.cpp)
-target_compile_definitions(glm_recent128 PRIVATE QSFA_BATCHED_PREFETCH_TAGS=1 QSFA_BATCHED_REDUCE_HEAD4=1)
+set(GLM_FP8_LOAD_ROWS "32" CACHE STRING "FP8 VECIN gather rows (16 or 32)")
+if(NOT GLM_FP8_LOAD_ROWS MATCHES "^(16|32)$")
+    message(FATAL_ERROR "GLM_FP8_LOAD_ROWS must be 16 or 32")
+endif()
+target_compile_definitions(glm_recent128 PRIVATE QSFA_BATCHED_PREFETCH_TAGS=1
+    QSFA_BATCHED_REDUCE_HEAD4=1 GLM_FP8_LOAD_ROWS=${GLM_FP8_LOAD_ROWS})
+target_link_options(glm_recent128 PRIVATE "-Wl,-Bsymbolic")
 set_target_properties(glm_recent128 PROPERTIES POSITION_INDEPENDENT_CODE ON UNITY_BUILD OFF)
 target_compile_options(glm_recent128 PRIVATE
     $<$<COMPILE_LANGUAGE:ASC>:--npu-arch=dav-3510>
