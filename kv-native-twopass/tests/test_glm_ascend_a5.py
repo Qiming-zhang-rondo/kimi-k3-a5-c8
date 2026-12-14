@@ -1,6 +1,7 @@
 """Fail-closed Graph coordinator tests. No NPU or timing fallback."""
 import contextlib
 import io
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace as NS
@@ -54,6 +55,20 @@ class CoordinatorTests(unittest.TestCase):
         with self.assertRaises(run.GateError):
             run.gate(np.array([[1.e6], [1.1]]), gold, .01)
         self.assertTrue(run.gate(gold, gold, .01)["finite"])
+
+    def test_a5_system_reservation_requires_explicit_idle_process_record(self):
+        card = "| 0 Ascend950DT_9582 | OK | 60 | 39 | 0 / 0 |\n| NA | 0 | 0 / 0 | 4800 / 98304 |"
+        idle = card + "\n| No running processes found in NPU 0 |"
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(run.GateError):
+            run.idle_device(idle, 0)
+        with patch.dict(os.environ, GLM_IDLE_HBM_MB="5000"):
+            self.assertTrue(run.idle_device(idle, 0)["empty_process_notice"])
+            for info in (card, idle.replace("NPU 0", "NPU 2"), idle.replace("4800", "5100"),
+                         idle + "\n| 0  0 | 4321 | user | 10 |", idle.replace("| NA | 0 |", "| NA | 1 |")):
+                with self.assertRaises(run.GateError):
+                    run.idle_device(info, 0)
+        with patch.dict(os.environ, GLM_IDLE_HBM_MB="9999"), self.assertRaises(run.GateError):
+            run.idle_device(idle, 0)
 
     def test_model_suffix_and_process_check(self):
         card = "| 0 Ascend950DT_9582 | OK | 60 | 39 | 0 / 0 |\n| NA | 0 | 0 / 0 | 12 / 98304 |"

@@ -38,7 +38,7 @@ class RankTests(unittest.TestCase):
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True), self.assertRaises(dist.GateError):
                 dist.prepare(args())
         with patch.dict(os.environ, host(), clear=True):
-            for bad in (None, "", "1,1", "1,-1", "1,01", "0,1,2", "2", "1,"):
+            for bad in ("2,3", None, "", "1,1", "1,-1", "1,01", "0,1,2", "2", "1,"):
                 with self.subTest(bad=bad), self.assertRaises(dist.GateError):
                     dist.prepare(args(bad))
 
@@ -56,7 +56,7 @@ class Tensor:
 
 class TeamTests(unittest.TestCase):
     def setUp(self):
-        ctx = patch.dict(os.environ, host(), clear=True)
+        ctx = patch.dict(os.environ, dict(host(), ASCEND_RT_VISIBLE_DEVICES="2,3"), clear=True)
         ctx.start()
         self.addCleanup(ctx.stop)
         self.a = dist.prepare(args())

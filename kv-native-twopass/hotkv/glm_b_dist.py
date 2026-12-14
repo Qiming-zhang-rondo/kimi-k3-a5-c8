@@ -36,7 +36,9 @@ def _assignment(args):
     if len(ids) != world:
         raise GateError("Supply exactly one assigned physical ID per local rank")
     visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
-    if visible is not None and _ids(visible, "ASCEND_RT_VISIBLE_DEVICES")[:world] != ids:
+    if visible is None and ids != tuple(range(world)):
+        raise GateError("Explicit ASCEND_RT_VISIBLE_DEVICES required for remapped cards")
+    if visible is not None and _ids(visible, "ASCEND_RT_VISIBLE_DEVICES") != ids:
         raise GateError("Assigned physical IDs disagree with ASCEND_RT_VISIBLE_DEVICES")
     return rank, world, ids
 
