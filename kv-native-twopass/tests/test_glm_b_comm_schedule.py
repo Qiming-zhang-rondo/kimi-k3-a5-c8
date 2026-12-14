@@ -88,6 +88,8 @@ class BCommunicationTests(unittest.TestCase):
                 self.assertEqual(args[0], reader.hot4.data_ptr())
                 self.assertEqual(args[1], args[0] + 1024)
                 self.assertTrue(torch.equal(reader.hot4, full))
+                buffers["hot"][0, -4:].copy_(reader.hot4[:, :512])
+                buffers["hot_rope"][0, -4:].copy_(reader.hot4[:, 512:])
                 return 0
 
             def read():
@@ -107,6 +109,8 @@ class BCommunicationTests(unittest.TestCase):
             library = NS(lib=NS(GlmBStoreGathered=Mock(side_effect=store)))
             tail = torch.arange(4)
             buffers = {name: tail for name in ("hot", "hot_rope", "tags", "epoch_tags")}
+            buffers["hot"] = torch.zeros((1, 256, 512), dtype=torch.bfloat16)
+            buffers["hot_rope"] = torch.zeros((1, 256, 64), dtype=torch.bfloat16)
             variant = NS(_current=(kv, rope, tail, tail), _packer=NS(cold=pack),
                          buffers=buffers, dst=NS(copy_=commit))
             reader = overlap.BReader(t, library, variant, 2, 1., kind, team)

@@ -4,7 +4,7 @@ import ctypes as ct
 from glm_ascend_reader import Reader
 from glm_device import GateError
 
-SERIAL = ("Bstore", "Bearly")
+SERIAL = ("Bstore", "Bearly", "Bdirect")
 DUAL = ("Bdual", "Bfull")
 COMM = ("Bcomm", "Bhide", "Bone")
 
@@ -63,10 +63,14 @@ class BReader(Reader):
             self.staging.extend((self.msg, self.hot4))
             kv, rope = self.hot4[:, :512], self.hot4[:, 512:]
             if kind == "Bone":
-                self.all_kv, self.all_rope = kv, rope
+                # The fused store has already deinterleaved the gathered shard.
+                # Read its contiguous outputs without duplicating those two DMAs.
+                self.all_kv = variant.buffers["hot"][0, -4:]
+                self.all_rope = variant.buffers["hot_rope"][0, -4:]
                 rows = 4
-        self.packed = t.empty((rows, 400), dtype=t.uint8, device=device)
-        self.staging.append(self.packed)
+        if kind != "Bdirect":
+            self.packed = t.empty((rows, 400), dtype=t.uint8, device=device)
+            self.staging.append(self.packed)
         if rows != 4:
             self.cold4 = t.empty((4, 400), dtype=t.uint8, device=device)
             self.staging.append(self.cold4)
@@ -79,6 +83,9 @@ class BReader(Reader):
                             reader_mode=self.mode, side_stream=self.side is not None,
                             schedule=kind, hccl_world=team.world if team else 1,
                             gathered_output_bytes=[] if not team else [4608] if kind == "Bone" else [4608, 1600])
+
+        if kind == "Bdirect":
+            self.details["writer"] = "Ascend C BF16 hot-store, C4 packed directly to destination"
 
     def poison(self):
         for tensor in self.staging:
@@ -93,6 +100,11 @@ class BReader(Reader):
     def pipeline(self):
         if self.team is not None:
             return self._distributed()
+        if self.kind == "Bdirect":
+            # Last four page slots are contiguous. Complete the pack before reading.
+            self.pack(self.kv, self.rope, out=self.cold_dst)
+            self.store()
+            return self.read()
         # Same writer, reader and memory traffic for each serial/dual pair.
         if self.side is None:
             self.pack(self.kv, self.rope, out=self.packed)
@@ -123,7 +135,7 @@ class BReader(Reader):
             # One BF16 gather suffices if every rank repacks all four C4 rows.
             hot.wait()
             self.store()
-            self.pack(self.all_kv.contiguous(), self.all_rope.contiguous(), out=self.packed)
+            self.pack(self.all_kv, self.all_rope, out=self.packed)
             out = self.read()
             self.cold_dst.copy_(self.packed)
             return out

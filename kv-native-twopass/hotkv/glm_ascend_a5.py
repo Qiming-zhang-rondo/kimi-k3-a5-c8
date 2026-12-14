@@ -104,6 +104,9 @@ def comparisons(readers, team):
             yield name, "B_" + split, ("pipeline",)
             if mode == "Bearly":
                 yield name, "Bstore_" + split, SCOPES
+            if mode in ("Bdirect", "Bfull"):
+                other = "Bearly_" if mode == "Bdirect" else "Bdirect_"
+                yield name, other + split, ("pipeline",)
             if mode in DUAL:
                 base = "Bstore_" if mode == "Bdual" else "Bearly_"
                 yield name, base + split, ("pipeline",)

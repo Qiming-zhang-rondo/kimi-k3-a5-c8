@@ -118,7 +118,7 @@ class LocalStreams(unittest.TestCase):
                     with patch.object(torch, "npu", npu, create=True), patch.object(run.Reader, "__init__", init):
                         kernel = Mock()
                         reader = BReader(torch, NS(lib=NS(GlmBStore=kernel)), v, 4, .04, kind)
-                        self.assertEqual(reader.mode, 3 if kind in ("Bearly", "Bfull") else 1)
+                        self.assertEqual(reader.mode, 3 if kind in ("Bearly", "Bfull", "Bdirect") else 1)
                         pack = reader.pack
                         def pack_cold(kv, rope, *, out):
                             trace.append("pack")
@@ -141,7 +141,10 @@ class LocalStreams(unittest.TestCase):
                         def read():
                             trace.append("read")
                             self.assertIs(npu.current, npu.main)
-                            self.assertTrue((reader.cold_dst == 165).all())
+                            if kind == "Bdirect":
+                                self.assertTrue(torch.equal(v.records[0][0], snapshot[0]))
+                            else:
+                                self.assertTrue((reader.cold_dst == 165).all())
                             for (cache, _), saved in zip(v.records[1:], snapshot[1:]):
                                 self.assertTrue(torch.equal(cache, saved))
                             return "ok"
