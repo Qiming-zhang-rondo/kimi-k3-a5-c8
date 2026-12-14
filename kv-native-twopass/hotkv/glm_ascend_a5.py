@@ -223,7 +223,8 @@ def main(argv=None):
         lib = Library(args.lib)
         report.update(torch=str(torch.__version__), torch_npu=str(torch_npu.__version__),
                       device_name=torch.npu.get_device_name(torch.npu.current_device()),
-                      library_sha256=lib.sha256, fp8_gather_rows=lib.fp8_load_rows)
+                      library_sha256=lib.sha256, fp8_gather_rows=lib.fp8_load_rows,
+                      fp8_masked=lib.masked)
         with torch.inference_mode():
             for data in cases(args):
                 entry = {}

@@ -4,6 +4,10 @@
 
 extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t GlmRecentAbi() { return 0x474c4d01; }
 
+#ifndef GLM_FP8_MASKED
+#define GLM_FP8_MASKED 0
+#endif
+extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t GlmRecentFp8Masked() { return GLM_FP8_MASKED; }
 #ifndef GLM_FP8_LOAD_ROWS
 #define GLM_FP8_LOAD_ROWS 32
 #endif

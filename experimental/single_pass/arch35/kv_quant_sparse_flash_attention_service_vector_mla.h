@@ -912,9 +912,10 @@ static constexpr MicroAPI::CastTrait castTraitint8_1 = {MicroAPI::RegLayout::ZER
 static constexpr MicroAPI::CastTrait castTraithalf_1 = {MicroAPI::RegLayout::ZERO, MicroAPI::SatMode::UNKNOWN,
                                                         MicroAPI::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
 
-template <typename Q_T, typename KV_T, uint32_t SrcStride = 672, uint32_t NzStride = 17>
+template <typename Q_T, typename KV_T, uint32_t SrcStride = 672, uint32_t NzStride = 17,
+          bool Masked = false>
 __simd_vf__ void AntiquantVFImplFp8D448(__ubuf__ int8_t* ubSrcAddr, __ubuf__ Q_T* ubDstAddr, // output first
-    __ubuf__ float* ubScaleSrcAddr, uint32_t dealRowCount)
+    __ubuf__ float* ubScaleSrcAddr, uint32_t dealRowCount, uint32_t hotMask)
 {
     constexpr uint32_t combineDim = SrcStride;
     MicroAPI::RegTensor<KV_T> vKvData0;
@@ -951,7 +952,14 @@ __simd_vf__ void AntiquantVFImplFp8D448(__ubuf__ int8_t* ubSrcAddr, __ubuf__ Q_T
         __ubuf__ float* ubScaleSrcAddrTemp = ubScaleSrcAddr + j * scaleNumPerLoop;
         __ubuf__ Q_T* ubDstAddrTmp = ubDstAddr + j * kvNumPerLoop * blockStride;
         for (uint16_t i = 0; i < static_cast<uint16_t>(dealRowCount); i++) {
-            // load scale
+            if constexpr (Masked) {
+                // A fragmented ring can hit every other row. Issue one VF
+                // for this micro-tile. Skip cold rows before loading any bytes.
+                if (!(hotMask & (uint32_t(1) << i))) continue;
+                ubSrcTemp = ubSrcAddr + i * SrcStride + j * kvNumPerLoop;
+                ubScaleSrcAddrTemp = ubScaleSrcAddr + i * (SrcStride / 4) + j;
+                ubDstAddrTmp = ubDstAddr + i * 16 + j * kvNumPerLoop * NzStride;
+            }
             MicroAPI::LoadAlign<int8_t, MicroAPI::PostLiteral::POST_MODE_UPDATE, MicroAPI::LoadDist::DIST_UNPACK4_B8>(
                 (MicroAPI::RegTensor<int8_t>&)vKvData0, ubSrcTemp, tileSize / 2);
             MicroAPI::LoadAlign<int8_t, MicroAPI::PostLiteral::POST_MODE_UPDATE, MicroAPI::LoadDist::DIST_UNPACK4_B8>(
@@ -1116,7 +1124,7 @@ __aicore__ inline void AntiquantVFFp8D448(LocalTensor<Q_T>& outputUb,  LocalTens
     __ubuf__ Q_T* ubDstAddr = (__ubuf__ Q_T*)(outputUb.GetPhyAddr());
     __ubuf__ float* ubScaleAddr = (__ubuf__ float*)(inputUb[512 + 64 * 2].GetPhyAddr());
 
-    AntiquantVFImplFp8D448<Q_T, KV_T>(ubSrcAddr, ubDstAddr, ubScaleAddr, dealRowCount);
+    AntiquantVFImplFp8D448<Q_T, KV_T>(ubSrcAddr, ubDstAddr, ubScaleAddr, dealRowCount, 0);
 }
 
 // 空行/部分行防护: 将s2块内未拷贝的陈旧score列置为minValue, 使max/sum只由真实拷贝的KV贡献
@@ -1342,6 +1350,12 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::DequantKvRouted(
     // Mixed and all-hot tiles both need this step. DMA already put BF16
     // RoPE into NZ. The main kernel KV_T is int8_t for C4 transport only.
     // Instantiating this VF with int8_t would decode *signed integers*.
+#if GLM_FP8_MASKED
+    __ubuf__ int8_t *hotSrc = (__ubuf__ int8_t *)packed.GetPhyAddr();
+    AntiquantVFImplFp8D448<Q_T, fp8_e4m3fn_t, kGlmRowBytes, QSFA_RECENT_LOAD_NZ_ROWS, true>(
+        hotSrc, (__ubuf__ Q_T *)kvNz.GetPhyAddr(), (__ubuf__ float *)(hotSrc + 512),
+        static_cast<uint32_t>(rows), recentHotMask);
+#else
     for (int64_t row = 0; row < rows;) {
         if (!(recentHotMask & (uint32_t(1) << row))) {
             ++row;
@@ -1352,8 +1366,9 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::DequantKvRouted(
         __ubuf__ int8_t *hot = (__ubuf__ int8_t *)packed.GetPhyAddr() + first * kGlmRowBytes;
         __ubuf__ Q_T *dst = (__ubuf__ Q_T *)kvNz.GetPhyAddr() + first * 16;
         AntiquantVFImplFp8D448<Q_T, fp8_e4m3fn_t, kGlmRowBytes, QSFA_RECENT_LOAD_NZ_ROWS>(
-            hot, dst, (__ubuf__ float *)(hot + 512), static_cast<uint32_t>(row - first));
+            hot, dst, (__ubuf__ float *)(hot + 512), static_cast<uint32_t>(row - first), 0);
     }
+#endif
 #endif
     // A full 32-row tile must not evaluate the undefined uint32_t(1) << 32.
     const uint32_t validMask = rows == 32 ? uint32_t(0xffffffffu) :

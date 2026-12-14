@@ -22,6 +22,7 @@ class Library:
         self.lib.GlmRecentAbi.restype = U32
         if self.lib.GlmRecentAbi() != ABI:
             raise GateError("Not a GLM Recent-128 standalone library")
+        self.masked = bool(self.lib.GlmRecentFp8Masked())
         self.fp8_load_rows = self.lib.GlmRecentFp8Rows()
         if self.fp8_load_rows not in (16, 32):
             raise GateError("Unexpected C8 gather geometry")
