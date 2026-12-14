@@ -7,6 +7,7 @@ inputs. It does not test the native quantizer or claim serving/TPOT readiness.
 """
 import argparse
 import enum
+import hashlib
 import json
 import numbers
 from pathlib import Path
@@ -127,7 +128,8 @@ def direct_entry_evidence(metadata, *, required, tokens, heads, keys, large_t_re
                 direct_query_required_here=required_here)
 
 
-def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference=True, heads=64, topk_prefix=2048):
+def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference=True, heads=64,
+              topk_prefix=2048, full_contiguous=False):
     import numpy as np
     from host_contract import bf16_round, decode_c4_rows
     rng = np.random.default_rng(seed + 313*batch + queries)
@@ -151,7 +153,9 @@ def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference
     banks = np.roll(np.arange(batch,dtype=np.int32)[::-1],phase)
     epochs = np.arange(batch,dtype=np.int64) + 10 + phase*100
     counts = np.full(batch,queries,np.int32)
-    if queries>1:counts[-1] -= 1+phase
+    if full_contiguous and phase == 0:
+        pass  # Exercise all four valid rows and a whole-tile BF16 transfer.
+    elif queries>1:counts[-1] -= 1+phase
     elif phase:counts[-1] = 0
     cumulative = np.cumsum(counts,dtype=np.int32)
     valid = np.arange(t) < int(cumulative[-1])
@@ -185,7 +189,8 @@ def make_data(batch, queries, phase, seed=20261128, keys=4096, compute_reference
             cold_ids = rng.choice(pos-127,min(1920,pos-127),replace=False)
             hot_ids = np.arange(pos-127,pos+1)
             selected = np.concatenate((cold_ids,hot_ids)).astype(np.int32)
-            rng.shuffle(selected)
+            if not (full_contiguous and phase == 0):
+                rng.shuffle(selected)
             selected = selected[:topk_prefix]
             ids[row,0,:len(selected)] = selected
             if not compute_reference or len(selected) == 0:
@@ -263,7 +268,7 @@ def stale_epoch_control(torch, reader, buffers, data, *, call, device, dtypes):
     """Exercise and drain inference-tensor plans within their required mode."""
     import numpy as np
     with torch.inference_mode():
-        slot = int(data["positions"][0])%256
+        slot = int(data["positions"][0]) % data["epoch_tags"].shape[1]
         bank = int(data["banks"][0])
         for key,value in data.items():
             buffers[key].copy_(torch.as_tensor(value.view(np.int8) if key=="cold" else value,
@@ -287,6 +292,8 @@ def main(argv=None):
     parser.add_argument("--device",default="npu:0")
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--graph",action="store_true")
+    parser.add_argument("--full-contiguous", action="store_true",
+                        help="Phase 0 has no padding and 128 contiguous hot hits. Phase 1 scatters hits and pads.")
     parser.add_argument("--kernel",choices=("batched_v4","batched_kv_split4"),default="batched_v4")
     parser.add_argument("--heads",type=int,default=64,help="Actual rank-local reader heads, never infer from TP size")
     parser.add_argument("--keys",type=int,default=4096)
@@ -315,6 +322,7 @@ def main(argv=None):
     report = dict(status="STARTED",scope="isolated_batched_reader_not_prolog_or_service",
         native_quantizer_tested=False,prolog_validated=False,latency="NOT_MEASURED",
         graph_requested=args.graph,kernel=args.kernel,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix,
+        full_contiguous=args.full_contiguous,
         poison_invalid_topk=args.poison_invalid_topk,benchmark_requested=args.benchmark,selected_shapes=[dict(batch=b,queries=q) for b,q in cases],
         require_direct_query=args.require_direct_query,
         require_large_t_direct_query=args.require_large_t_direct_query,
@@ -332,7 +340,8 @@ def main(argv=None):
         config = SimpleNamespace(window=128,execution="serving",single_pass_kernel=args.kernel,
             source_root=str(args.source_root),library_dir=str(args.library_dir))
         for batch,queries in cases:
-            data,reference,scale = make_data(batch,queries,0,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix)
+            data,reference,scale = make_data(batch,queries,0,heads=args.heads,keys=args.keys,
+                                             topk_prefix=args.topk_prefix,full_contiguous=args.full_contiguous)
             if args.poison_invalid_topk:
                 data = poison_invalid_topk(data,keys=args.keys)
             impl = SimpleNamespace(kv_lora_rank=512,qk_rope_head_dim=64,num_kv_heads=1,
@@ -364,7 +373,9 @@ def main(argv=None):
             def host(value):return value.detach().float().cpu().numpy()
             def check(name,expected):
                 torch.npu.synchronize()
-                result = metric(host(output),expected)
+                actual = host(output)
+                result = metric(actual,expected)
+                result["output_fp32_sha256"] = hashlib.sha256(actual.tobytes()).hexdigest()
                 result["faults_zero"] = all(not bool(v.cpu().any()) for v in reader.fault_buffers())
                 result["passed"] &= result["faults_zero"]
                 # Persist the raw decision and descriptor evidence BEFORE a
@@ -392,7 +403,8 @@ def main(argv=None):
                         with torch.npu.graph(graph,stream=stream):output = call()
                     torch.npu.current_stream().wait_stream(stream)
                     for phase in (0,1):
-                        updated,expected,_ = make_data(batch,queries,phase,heads=args.heads,keys=args.keys,topk_prefix=args.topk_prefix)
+                        updated,expected,_ = make_data(batch,queries,phase,heads=args.heads,keys=args.keys,
+                                                       topk_prefix=args.topk_prefix,full_contiguous=args.full_contiguous)
                         if args.poison_invalid_topk:
                             updated = poison_invalid_topk(updated,keys=args.keys)
                         for key,value in updated.items():

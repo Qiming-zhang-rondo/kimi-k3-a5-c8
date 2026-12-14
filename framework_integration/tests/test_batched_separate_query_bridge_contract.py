@@ -33,6 +33,29 @@ class SeparateQueryBridgeContractTests(unittest.TestCase):
             result = subprocess.run([str(binary)],capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)
 
+    def test_va_reader_marker_missing_and_present(self):
+        self.compile_run(r'''
+#include "batched_separate_query_optional_capabilities.h"
+#include <cassert>
+#include <cstring>
+int main() {
+ assert(recent128_single_pass::VaBReaderVersion()==0);
+ assert(!strcmp(recent128_single_pass::SeparateQuerySplitEntry(),
+     "qsfa_recent128_batched_kv_split_attention_nopack"));
+}
+''', missing=("QsfaVaBReaderVersion",))
+        self.compile_run(r'''
+#include "batched_separate_query_optional_capabilities.h"
+#include <cassert>
+#include <cstring>
+extern "C" uint32_t QsfaVaBReaderVersion(){return 1;}
+int main() {
+ assert(recent128_single_pass::VaBReaderVersion()==1);
+ assert(!strcmp(recent128_single_pass::SeparateQuerySplitEntry(),
+     "qsfa_recent128_batched_kv_split_attention_nopack_b_reader"));
+}
+''')
+
     def test_dense_padded_transposed_spans_and_conservative_overlap(self):
         self.compile_run(r'''
 #include "batched_separate_query_host_span.h"

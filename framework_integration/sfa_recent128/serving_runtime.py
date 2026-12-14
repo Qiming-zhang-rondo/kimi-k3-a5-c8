@@ -100,8 +100,16 @@ def preflight_serving(config):
     direct_query = os.environ.get("SFA_RECENT128_DIRECT_QUERY", "0")
     if direct_query not in ("0", "1"):
         raise RuntimeError("SFA_RECENT128_DIRECT_QUERY must be 0 or 1")
+    expected = os.environ.get("SFA_RECENT128_EXPECT_B_READER")
+    if expected is not None and (expected not in ("0", "1") or direct_query != "1"):
+        raise RuntimeError("Set EXPECT_B_READER to 0/1 only with SFA_RECENT128_DIRECT_QUERY=1")
     if direct_query == "1":
-        return _preflight_serving(config.source_root, config.library_dir, config.single_pass_kernel, True)[0]
+        result = _preflight_serving(config.source_root, config.library_dir, config.single_pass_kernel, True)[0]
+        if expected is not None:
+            direct = result.get("direct_query_configuration") or {}
+            if direct.get("va_b_reader_version") != int(expected):
+                raise RuntimeError("VA reader variant differs from the selected benchmark arm. Check bridge and library.")
+        return result
     return _preflight_serving(config.source_root, config.library_dir, config.single_pass_kernel)[0]
 
 

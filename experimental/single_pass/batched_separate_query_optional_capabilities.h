@@ -11,9 +11,19 @@
 // Weak declarations must be the FIRST declarations seen by the host bridge.
 // A prior strong declaration is not weakened retroactively by Mach-O clang.
 #include "batched_separate_query_api.h"
+extern "C" QSFA_NOPACK_NATIVE_EXPORT uint32_t QsfaVaBReaderVersion();
 #undef QSFA_NOPACK_NATIVE_EXPORT
 
 namespace recent128_single_pass {
+inline uint32_t VaBReaderVersion()
+{
+    return QsfaVaBReaderVersion ? QsfaVaBReaderVersion() : 0;
+}
+inline const char *SeparateQuerySplitEntry()
+{
+    return VaBReaderVersion() == 1 ? "qsfa_recent128_batched_kv_split_attention_nopack_b_reader" :
+                                      "qsfa_recent128_batched_kv_split_attention_nopack";
+}
 inline bool SeparateQueryLargeTAvailable()
 {
     return QsfaBatchedKvSplitNoPackLargeTEnabled != nullptr &&

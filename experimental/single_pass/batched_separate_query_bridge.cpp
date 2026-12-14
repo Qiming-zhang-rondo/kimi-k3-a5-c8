@@ -57,7 +57,8 @@ pybind11::dict Configuration()
     result["abi_version"]=QsfaBatchedKvSplitNoPackAbiVersion();
     result["buffers_bytes"]=QsfaBatchedKvSplitNoPackBuffersBytes();
     result["tiling_bytes"]=QsfaBatchedKvSplitNoPackTilingBytes();
-    result["kernel_entry"]="qsfa_recent128_batched_kv_split_attention_nopack";
+    result["kernel_entry"]=recent128_single_pass::SeparateQuerySplitEntry();
+    result["va_b_reader_version"]=recent128_single_pass::VaBReaderVersion();
     result["direct_query_inputs"]=true;
     result["query_pack_kernel_launches"]=0;
     result["query_strides_unit"]="BF16_elements";
@@ -216,7 +217,7 @@ public:
     {
         pybind11::dict result;
         result["selected_path"]=splits_>1?"kv_split_nopack":"batched_v4_nopack";
-        result["kernel_entry"]=splits_>1?"qsfa_recent128_batched_kv_split_attention_nopack":
+        result["kernel_entry"]=splits_>1?recent128_single_pass::SeparateQuerySplitEntry():
             "qsfa_recent128_batched_serving_nopack";
         result["reduction_entry"]=splits_>1?ReductionEntry(head4_):"";
         result["head4_reducer_enabled"]=head4_;

@@ -33,6 +33,15 @@
 #ifndef QSFA_BATCHED_PREFETCH_TAGS
 #define QSFA_BATCHED_PREFETCH_TAGS 0
 #endif
+#ifndef QSFA_NOPACK_B_READER
+#define QSFA_NOPACK_B_READER 0
+#endif
+#if QSFA_NOPACK_B_READER
+#if !QSFA_RECENT_BATCHED || !QSFA_RECENT_KV_SPLIT || !QSFA_RECENT_SEPARATE_QUERY || \
+    !QSFA_RECENT_ROUTE_HOT || !QSFA_RECENT_ROUTE_FAST_PAIR || !QSFA_RECENT_EARLY_HOT
+#error "The B reader requires the batched NoPack BF16 split fast-pair TU"
+#endif
+#endif
 #if QSFA_BATCHED_PREFETCH_TAGS
 #if !QSFA_RECENT_BATCHED
 #error "Tag-prefetch candidate is restricted to an additive batched serving entry"
@@ -138,7 +147,7 @@ public:
         recentTagsGm.SetGlobalBuffer((__gm__ int64_t *)ringTags);
         recentPositionsGm.SetGlobalBuffer((__gm__ int64_t *)queryPositions);
         recentVToMte2 = GetTPipePtr()->AllocEventID<HardEvent::V_MTE2>();
-#if !QSFA_RECENT_EARLY_HOT
+#if !QSFA_RECENT_EARLY_HOT || QSFA_NOPACK_B_READER
         recentMte2ToMte3 = GetTPipePtr()->AllocEventID<HardEvent::MTE2_MTE3>();
 #endif
     }
@@ -157,7 +166,12 @@ public:
         recentFaultsGm.SetGlobalBuffer((__gm__ int32_t *)faults);
         recentServingPools = pools;
         recentServingQueries = queries;
+#if QSFA_NOPACK_B_READER
+        // 32B each for valid, sticky-fault scratch, position, bank and epoch.
+        tPipe->InitBuffer(recentServingMeta, 5 * 32);
+#else
         tPipe->InitBuffer(recentServingMeta, 64);
+#endif
 #if QSFA_BATCHED_PREFETCH_TAGS
         // Dedicated storage; never alias KV tiles or the scalar fault buffer.
         tPipe->InitBuffer(recentServingTagCache,
@@ -327,6 +341,39 @@ private:
         recentTagsReady = true;
     }
 #endif
+#if QSFA_NOPACK_B_READER
+    // Four independent, tiny GM reads need a single MTE2 -> S join. Give
+    // every padded copy its own 32B block. Block 1 is reserved for faults.
+    template <typename M>
+    __aicore__ inline void QueueServingWord(GlobalTensor<M> &gm, uint64_t index, uint32_t block)
+    {
+        auto local = recentServingMeta.template Get<M>();
+        DataCopyExtParams copy{};
+        copy.blockCount = 1;
+        copy.blockLen = sizeof(M);
+        DataCopyPadExtParams<M> pad{};
+        pad.isPad = false;
+        DataCopyPad(local[block * (32 / sizeof(M))], gm[index], copy, pad);
+    }
+
+    __aicore__ inline void ReadBQueryMeta(uint64_t row, uint64_t batch)
+    {
+        // The batched Split-KV scheduler already checked the TND owner and
+        // query bounds. Keep the fresh validity read on every invocation.
+        QueueServingWord(recentQueryValidGm, row, 0);
+        QueueServingWord(recentPositionsGm, row, 2);
+        QueueServingWord(recentRequestBanksGm, batch, 3);
+        QueueServingWord(recentRequestEpochsGm, batch, 4);
+        SetFlag<HardEvent::MTE2_S>(recentMetaMte2S);
+        WaitFlag<HardEvent::MTE2_S>(recentMetaMte2S);
+        recentRouteActive = recentServingMeta.template Get<uint8_t>().GetValue(0) != 0;
+        recentQueryPosition = recentServingMeta.template Get<int64_t>().GetValue(2 * 4);
+        recentServingBank = recentServingMeta.template Get<int32_t>().GetValue(3 * 8);
+        recentServingEpoch = recentServingMeta.template Get<int64_t>().GetValue(4 * 4);
+        SetFlag<HardEvent::S_MTE2>(recentMetaSMte2);
+        WaitFlag<HardEvent::S_MTE2>(recentMetaSMte2);
+    }
+#endif
     template <typename M>
     __aicore__ inline M ReadServingScalar(GlobalTensor<M> &gm, uint64_t index)
     {
@@ -370,6 +417,17 @@ private:
     int64_t recentQueryFirst = 0;
     int64_t recentTileSlots[QSFA_RECENT_LOAD_ROWS];
     uint32_t recentHotMask = 0;
+#if QSFA_NOPACK_B_READER
+    // Record rows at routing time. Keep the mask for the C4 vector decoder.
+    uint8_t recentHotRows[QSFA_RECENT_LOAD_ROWS];
+    uint32_t recentHotCount = 0;
+    __aicore__ inline void RecordBHotRow(uint32_t row, int64_t slot)
+    {
+        recentTileSlots[row] = slot;
+        recentHotRows[recentHotCount++] = static_cast<uint8_t>(row);
+        recentHotMask |= uint32_t(1) << row;
+    }
+#endif
     __aicore__ inline void PrepareRecentQuery(const RunInfo &runInfo, const ConstInfo &constInfo);
     __aicore__ inline int64_t ResolveRecentHotSlot(int64_t token);
     __aicore__ inline void ReadRecentHotRows(LocalTensor<Q_T> kvNz, int64_t rows);
@@ -586,16 +644,24 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t Recent128QSFAVectorService<T
                 const int64_t firstOffset = keyOffset0 < 0 ? keyOffset1 :
                     (swapPair ? keyOffset1 : keyOffset0);
                 if (firstSlot >= 0) {
+#if QSFA_NOPACK_B_READER
+                    RecordBHotRow(startRow, firstSlot);
+#else
                     recentTileSlots[startRow] = firstSlot;
                     recentHotMask |= uint32_t(1) << startRow;
+#endif
                 } else {
                     CopyInSingleKv(kvInUb, startRow, firstOffset, combineBytes);
                 }
                 if (count == 2) {
                     const int64_t secondSlot = swapPair ? slot0 : slot1;
                     if (secondSlot >= 0) {
+#if QSFA_NOPACK_B_READER
+                        RecordBHotRow(startRow + 1, secondSlot);
+#else
                         recentTileSlots[startRow + 1] = secondSlot;
                         recentHotMask |= uint32_t(1) << (startRow + 1);
+#endif
                     } else {
                         CopyInSingleKv(kvInUb, startRow + 1,
                             swapPair ? keyOffset0 : keyOffset1, combineBytes);
@@ -765,12 +831,18 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::PrepareRecentQuery(
             constInfo.dSizeVInput == 400 && constInfo.dSizeNope == 512 &&
             constInfo.dSizeRope == 64 && constInfo.sparseBlockSize == 1;
         if (recentRouteActive) {
+#if QSFA_NOPACK_B_READER
+            ReadBQueryMeta(globalRow, runInfo.boIdx);
+#else
             recentRouteActive = ReadServingScalar(recentQueryValidGm, globalRow) != 0;
+#endif
         }
         if (recentRouteActive) {
+#if !QSFA_NOPACK_B_READER
             recentQueryPosition = ReadServingScalar(recentPositionsGm, globalRow);
             recentServingBank = ReadServingScalar(recentRequestBanksGm, runInfo.boIdx);
             recentServingEpoch = ReadServingScalar(recentRequestEpochsGm, runInfo.boIdx);
+#endif
             if (recentQueryPosition < 0 || recentServingBank < 0 ||
                 recentServingBank >= recentServingPools || recentServingEpoch < 0) {
                 MarkServingFault();
@@ -841,10 +913,51 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::ReadRecentHotRows(LocalTensor<Q_T> kv
     pad.leftPadding = 0;
     pad.rightPadding = 0;
     pad.paddingValue = 0;
-    for (int64_t row = 0; row < rows; ++row) {
+#if QSFA_NOPACK_B_READER
+    static_assert(QSFA_RECENT_LOAD_ROWS == 32 && sizeof(Q_T) == 2, "BF16 32-row tile");
+    if (rows == 32 && recentHotMask == 0xffffffffu) {
+        // Only use column DMA when the already validated physical slots
+        // follow the original TopK order without wrapping or duplication.
+        const int64_t first = recentTileSlots[0];
+        bool contiguous = true;
+        for (int64_t row = 0; row < 32; ++row) {
+            const int64_t slot = recentTileSlots[row];
+            contiguous = contiguous && slot == first + row;
+            DataCopyPad(kvNz[row * 16], recentLatentGm[slot * 512], p, pad);
+        }
+        if (contiguous) {
+            // Four 16-BF16 NZ columns, with 33 rows allocated per column.
+            // GM skips the remaining 48 BF16 values of each RoPE row.
+            DataCopyExtParams column{};
+            column.blockCount = 32;
+            column.blockLen = 32;
+            column.srcStride = (64 - 16) * sizeof(Q_T);
+            column.dstStride = 0;
+            for (int64_t col = 0; col < 4; ++col) {
+                DataCopyPad(kvNz[(512 + col * 16) * QSFA_RECENT_LOAD_NZ_ROWS],
+                    recentRopeGm[first * 64 + col * 16], column, pad);
+            }
+        } else {
+            p.blockCount = 4;
+            for (int64_t row = 0; row < 32; ++row) {
+                DataCopyPad(kvNz[512 * QSFA_RECENT_LOAD_NZ_ROWS + row * 16],
+                    recentRopeGm[recentTileSlots[row] * 64], p, pad);
+            }
+        }
+        return;
+    }
+    for (uint32_t hit = 0; hit < recentHotCount; ++hit)
+#else
+    for (int64_t row = 0; row < rows; ++row)
+#endif
+    {
+#if QSFA_NOPACK_B_READER
+        const int64_t row = recentHotRows[hit];
+#else
         if (!(recentHotMask & (uint32_t(1) << row))) {
             continue;
         }
+#endif
         const int64_t slot = recentTileSlots[row];
         p.blockCount = 32;
         DataCopyPad(kvNz[row * 16], recentLatentGm[slot * 512], p, pad);
@@ -1452,6 +1565,9 @@ __aicore__ inline void Recent128QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseK
         int64_t dealRow = 0;
 #if QSFA_RECENT_ROUTE_HOT
         recentHotMask = 0;
+#if QSFA_NOPACK_B_READER
+        recentHotCount = 0;
+#endif
 #endif
         // 1、copy kv in, gm ->ub
         LocalTensor<KV_T> kvInUb = stage0InQue.AllocTensor<KV_T>();
@@ -1472,6 +1588,11 @@ __aicore__ inline void Recent128QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseK
             stage0InQue.FreeTensor(kvInUb);
             return;
         }
+#if QSFA_NOPACK_B_READER
+        // Signal cold MTE2 -> V before BF16 transfers. This event covers
+        // only packed C4 rows and cannot stall cold VF on the hot DMA.
+        stage0InQue.EnQue(kvInUb);
+#endif
 #if QSFA_RECENT_EARLY_HOT
         LocalTensor<Q_T> kvDequantOutUb;
         const bool hasEarlyHot = recentRouteActive && recentHotMask != 0;
@@ -1482,7 +1603,9 @@ __aicore__ inline void Recent128QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseK
             ReadRecentHotRows(kvDequantOutUb, dealRow);
         }
 #endif
+#if !QSFA_NOPACK_B_READER
         stage0InQue.EnQue(kvInUb);
+#endif
         kvInUb = stage0InQue.DeQue<KV_T>();
 
         // 2、dequant by vf
@@ -1492,9 +1615,15 @@ __aicore__ inline void Recent128QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseK
             kvDequantOutUb = stage0OutQue.AllocTensor<Q_T>();
         }
         DequantKvRouted(kvDequantOutUb, kvInUb, dealRow, constInfo);
+#if QSFA_NOPACK_B_READER
+        // VF writes only cold NZ rows. MTE3 must wait on BOTH producers:
+        // hot MTE2 via this event, cold V via the VECOUT queue below.
+        WaitRecentHotRows();
+#else
         // Both cold and hot MTE2 writes completed at input DeQue above.
         // The normal output V->MTE3 queue join below completes the transitive
         // MTE2->V->MTE3 dependency. No second MTE2->MTE3 event is needed.
+#endif
 #else
         LocalTensor<Q_T> kvDequantOutUb = stage0OutQue.AllocTensor<Q_T>();
 #if QSFA_RECENT_ROUTE_HOT

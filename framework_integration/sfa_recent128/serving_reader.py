@@ -134,6 +134,10 @@ def load_bridge(source_root, library_dir, kernel="batched_v4"):
     selected = os.environ.get("ASCEND_HOME_PATH") or recorded
     _require(selected is not None, "ASCEND_HOME_PATH or the library CMakeCache must identify its matching SDK")
     sdk = Path(selected).expanduser().resolve()
+    # Some matched CANN images expose ASCEND_HOME_PATH as the architecture
+    # subdirectory. The CMake cache uses its toolkit parent for bisheng.
+    if recorded and sdk == (recorded / "aarch64-linux").resolve():
+        sdk = recorded
     _require(not recorded or sdk == recorded, "Serving library and active SDK differ")
     acl = module._sdk_include(sdk)
     import torch
@@ -443,7 +447,8 @@ class ServingReader:
         self.last_call_metadata = dict(kernel=self.config.single_pass_kernel, tokens=t, requests=b,
             split_count=splits, aic_count=direct_configuration.get("aic_count", min(16,t*splits)),
             selected_path=("kv_split_nopack" if splits>1 else "batched_v4_nopack") if use_direct else "kv_split" if splits>1 else "batched_v4",
-            kernel_entry=(("qsfa_recent128_batched_kv_split_attention_nopack" if splits>1 else "qsfa_recent128_batched_serving_nopack") if use_direct else
+            kernel_entry=(direct_configuration.get("kernel_entry",
+                          "qsfa_recent128_batched_kv_split_attention_nopack" if splits>1 else "qsfa_recent128_batched_serving_nopack") if use_direct else
                           "qsfa_recent128_batched_kv_split_attention" if splits>1 else "qsfa_recent128_batched_serving"),
             reduction_launches=1 if splits>1 else 0,
             direct_query_requested=getattr(self,"direct_query",False), direct_query=use_direct,

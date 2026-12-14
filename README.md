@@ -1,7 +1,15 @@
-# SFA cold-state merge: reviewed source contract
+# GLM Recent-128 · vLLM-Ascend 接入和性能验证
 
-**内网代理执行入口：[START_HERE.md](START_HERE.md)。**
-按其中的完整任务自主完成依赖、实现、构建和设备验证，将结果直接提交此分支。
+**执行 [VA_TODAY.md](VA_TODAY.md)**，先看 [AGENTS.md](AGENTS.md)。本分支 `glm/recent128-va-1214` 基于 VA serving 源码 8e1534a。两版均用 MXFP4 历史和 BF16 热环，仅改变小 T 的 NoPack 读取。默认关闭，需隔离编译验证。A5 和真实服务结果待内网回传。
+
+```bash
+npu-smi info
+python framework_integration/va_today.py inspect
+```
+
+---
+
+以下保留早期实验记录，旧任务指令不适用于本轮。
 
 This branch contains an original packaged kernel snapshot, a corrected scalar
 merge contract helper, and integration notes. It is **not yet a buildable or
