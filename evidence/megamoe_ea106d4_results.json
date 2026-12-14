@@ -1,0 +1,26 @@
+{
+  "test_date": "2026-12-14",
+  "branch": "feat/megamoe-w2a8-decode",
+  "commit": "ea106d4",
+  "machine": "2004 (10.83.63.148), 8x Ascend950DT_9582, CANN 9.2.1",
+  "results": {
+    "cpu_tests": {"status": "PASS", "count": "29/29"},
+    "torch_extension_build": {"status": "PASS", "compiler": "CANN hcc g++ (aarch64-target-linux-gnu)"},
+    "smoke_ep8": {
+      "status": "PASS",
+      "records": [
+        {"size": 1, "seed": 127, "pattern": "uniform", "result": "ALL_EXACT", "max_row_error": 0.0},
+        {"size": 64, "seed": 127, "pattern": "uniform", "result": "ALL_EXACT", "max_row_error": 0.0},
+        {"size": 65, "seed": 127, "pattern": "uniform", "result": "ALL_EXACT", "max_row_error": 0.0},
+        {"size": 129, "seed": 127, "pattern": "uniform", "result": "ALL_EXACT", "max_row_error": 0.0}
+      ],
+      "modes_tested": ["w8_serial", "w2_serial", "w8_stream", "w2_stream", "w8_fused", "w2_fused"],
+      "note": "All 6 modes exact (max_row_error=0.0) across all 4 sizes"
+    }
+  },
+  "fixes_verified": {
+    "HCCL_NPU_SOCKET_PORT_RANGE=auto": "Dynamic port range resolved port 16666 conflict",
+    "CANN_gcc_toolchain": "aarch64-target-linux-gnu-g++ resolved libstdc++ symbol mismatch",
+    "EP8_channel_creation": "All 8 ranks successfully created AIV channels"
+  }
+}
