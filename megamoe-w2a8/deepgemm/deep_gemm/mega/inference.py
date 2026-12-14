@@ -460,7 +460,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     async_routes = packed_decode and caller_stream is not None
     routes = None
     fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide')
-    if fused_input_prepare and 1 <= m <= (256 if fused_routes else 8):
+    if fused_input_prepare and 1 <= m <= (1024 if fused_routes else 8):
         routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
     elif not async_routes:
         sym_buffer.topk_idx[:m].copy_(topk_ids)
@@ -498,7 +498,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         # Empty ranks still participate in dispatch and combine above.
         return torch.empty_like(x, memory_format=torch.contiguous_format)
     prefill_sum = 4096 <= m <= 32768 and low_latency is not True
-    decode_sum = (2 <= m <= 64 and low_latency is not False) or (128 < m < 1024 and low_latency is True)
+    decode_sum = (2 <= m <= 64 and low_latency is not False) or (128 < m <= (1024 if fused_routes else 1023) and low_latency is True)
     if bf16_up and (decode_sum or prefill_sum):
         output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12])
         if output is not None:

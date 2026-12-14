@@ -35,9 +35,9 @@ void asc_vf_call(cce::dim3 dim, Args... args) {
 
 template<class I, class G> void check(unsigned si, unsigned sg) {
     using deep_gemm::m2_prepare::CopyRoutes;
-    std::vector<I> ids(272 * 17);
-    std::vector<G> gates(272 * 19);
-    for (unsigned r = 0; r < 256; ++r) {
+    std::vector<I> ids(1040 * 17);
+    std::vector<G> gates(1040 * 19);
+    for (unsigned r = 0; r < 1024; ++r) {
         for (unsigned c = 0; c < 12; ++c) {
             ids[r*si+c] = c ? int((r*43+c) % 512) : -1;
             gates[r*sg+c] = std::is_same_v<G, float> ? (r*12+c+1) * .125f : 0x3800u + r*12+c;
@@ -45,7 +45,7 @@ template<class I, class G> void check(unsigned si, unsigned sg) {
         gates[r*sg+12] = std::is_same_v<G, float> ? -1.f : 0xbf80u;  // shared expert
     }
     const auto original = gates;
-    for (unsigned m = 0; m <= 256; ++m) {
+    for (unsigned m = 0; m <= 1024; ++m) {
         std::vector<int64_t> out(m*12+256, -99);
         std::vector<float> weights(m*12+256, -99);
         auto run = [&]<bool grouped>() {

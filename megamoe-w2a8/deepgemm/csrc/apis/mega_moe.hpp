@@ -356,7 +356,7 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
                                                              const torch::Tensor& shared, const torch::Tensor& gate) {
     const auto rows = routed.size(0);
     const bool prefill = rows >= 4096 and rows <= 32768;
-    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and ((rows > 0 and rows <= 64) or (rows > 128 and rows < 1024) or prefill));
+    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and ((rows > 0 and rows <= 64) or (rows > 128 and rows <= 1024) or prefill));
     DJ_HOST_ASSERT(weight.dim() == 2 and weight.size(0) == 3072 and weight.size(1) == 1536);
     DJ_HOST_ASSERT(shared.dim() == 2 and shared.size(0) == rows and shared.size(1) == 3072);
     DJ_HOST_ASSERT(gate.dim() == 1 and gate.size(0) == rows and
@@ -455,7 +455,7 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
                        (ids.scalar_type() == at::kInt or ids.scalar_type() == at::kLong));
         DJ_HOST_ASSERT(gates.device() == x.device() and gates.dim() == 2 and gates.size(0) == rows and
                        gates.size(1) == 13 and (gates.scalar_type() == at::kBFloat16 or gates.scalar_type() == at::kFloat));
-        const bool grouped = decode and cores == 32 and rows > 16 and rows <= 256;
+        const bool grouped = decode and cores == 32 and rows > 16 and rows <= 1024;
         if ((rows * 4 <= 2 * cores or grouped) and ids.stride(1) == 1 and gates.stride(1) == 1 and
             has_plain_storage(ids) and has_plain_storage(gates)) {
             route_task = std::format("m2_prepare::CopyRoutes<{}, {}{}>, ",
@@ -470,8 +470,8 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
         }
     }
     const bool prefill = rows >= 4096;
-    const bool medium = decode and rows >= 384 and rows < 1024;
-    // For 897-1023 rows, four N tiles give each of the 32 Cube cores one down-projection tile.
+    const bool medium = decode and rows >= 384 and (rows < 1024 or (rows == 1024 and not route_task.empty()));
+    // For 897-1024 rows, four N tiles give each of the 32 Cube cores one down-projection tile.
     const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
                       medium and rows >= 768 ? "128, 384, 256, 128, 128, 128" :
                       medium ? "128, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128";
