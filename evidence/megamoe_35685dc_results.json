@@ -1,0 +1,35 @@
+{
+  "test_date": "2026-12-14",
+  "branch": "feat/megamoe-w2a8-decode",
+  "commit": "35685dc",
+  "machine": "2004 (10.83.63.148), NPU:0, Ascend950DT_9582",
+  "results": {
+    "cpu_tests": {
+      "status": "PASS",
+      "details": "16/16 tests passed (test_pack, test_api, test_native, test_pack)"
+    },
+    "compile_probe": {
+      "status": "PASS",
+      "details": "12/12 offline compile, link and mixed-kernel metadata checks passed",
+      "artifacts": ".run/offline/w2-probe-_ueroibi"
+    },
+    "smoke_npu_build": {
+      "status": "FAIL",
+      "error": "fatal error: aclnnop/aclnn_gemm_syrk.h: No such file or directory",
+      "location": "deepgemm/csrc/apis/aclnn.hpp:13",
+      "root_cause": "CANN 9.2.1 does not contain aclnn_gemm_syrk.h; the code appears to require CANN 9.3"
+    }
+  },
+  "environment": {
+    "cann_version": "9.2.1 (V100R001C12SPC002B201)",
+    "cann_path": "/usr/local/Ascend/cann-9.2.1",
+    "ascend_toolkit": "also 9.2.1 (same version)",
+    "checked_paths": [
+      "/usr/local/Ascend/cann-9.2.1/aarch64-linux/include/aclnnop/",
+      "/usr/local/Ascend/ascend-toolkit/latest/aarch64-linux/asc/include/aclnnop/"
+    ],
+    "available_gemm_headers": ["aclnn_gemm.h", "aclnn_gemma_rms_norm.h"],
+    "syrk_anywhere": "not found on entire system"
+  },
+  "recommendation": "The megamoe code references <aclnnop/aclnn_gemm_syrk.h> which exists only in CANN 9.3+. Our A5 machines have CANN 9.2.1 only. Options: (1) provide a CANN 9.2.1-compatible fallback or shim, (2) implement batched_syrk using available aclnn_gemm.h, or (3) install CANN 9.3 toolkit. The Ascend C kernels (compile probe) pass fine; only the torch extension host-side build fails on this missing header."
+}
