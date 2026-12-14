@@ -37,8 +37,8 @@ def parse_hits(value):
     return choices
 
 
-def make_case(rope_dim, hits, seed):
-    """Generate the target B1/K8192/Q4/H64/D512/S2048 case.
+def make_case(rope_dim, hits, seed, *, keys=8192):
+    """Generate the target B1/K4096 or 8192/Q4/H64/D512/S2048 case.
 
     Both R64 and R0 start with the same R64 RNG stream, so the main latent,
     non-positional query and TopK agree bit for bit. Legacy preserves the old
@@ -51,7 +51,9 @@ def make_case(rope_dim, hits, seed):
             isinstance(hits, (bool, np.bool_)) or not isinstance(hits, (int, np.integer))
             or not 0 <= hits <= WINDOW):
         raise ValueError("hits must be legacy, uniform or an integer in [0,128]")
-    data = synthetic_case(queries=4, rope_dim=64, seed=seed)
+    if keys not in (4096, 8192):
+        raise ValueError("Expected 4096 or 8192 keys")
+    data = synthetic_case(queries=4, keys=keys, rope_dim=64, seed=seed)
     if rope_dim == 0:
         for key in ("q_rope", "k_rope"):
             data[key] = data[key][..., :0].copy()

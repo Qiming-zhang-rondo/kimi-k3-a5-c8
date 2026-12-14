@@ -104,6 +104,16 @@ class NativeHostAbiTests(unittest.TestCase):
                                      (2, splits, 0, out, out + stats, out + 2 * stats))
                     self.assertEqual(size, out + 2 * stats)
 
+    def test_length_and_table_size_travel_together(self):
+        plan = self.lib.GlmRecentPlanK
+        plan.argtypes = self.lib.GlmRecentPlan.argtypes + [ct.c_uint32]
+        plan.restype = ct.c_uint32
+        for keys in [4096, 8192]:
+            raw = ct.create_string_buffer(TILING_SIZE)
+            self.assertGreater(plan(raw, TILING_SIZE, 4, 1., keys), 0)
+            self.assertEqual(struct.unpack_from("=3I4xqI", raw), (1, keys, 4, 128, keys // 128))
+        self.assertEqual(plan(raw, TILING_SIZE, 4, 1., 6144), 0)
+
     def test_invalid_plan_rejected_without_writing(self):
         plan = self.lib.GlmRecentPlan
         self.assertEqual(plan(None, TILING_SIZE, 4, 1), 0)

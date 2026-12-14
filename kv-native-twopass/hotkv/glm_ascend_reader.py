@@ -31,21 +31,29 @@ class Library:
         self.lib.GlmRecentRun.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p), U32, U32, U32]
         self.lib.GlmRecentRun.restype = ct.c_int32
 
-    def plan(self, splits, scale):
+    def plan(self, splits, scale, keys=8192):
         if splits not in (2, 4) or not 0 < scale < float('inf'):
             raise GateError("Invalid split count or attention scale")
         raw = np.empty(112, np.uint8)
-        size = self.lib.GlmRecentPlan(raw.ctypes.data, raw.size, splits, scale)
+        if keys == 8192:
+            size = self.lib.GlmRecentPlan(raw.ctypes.data, raw.size, splits, scale)
+        elif keys == 4096:
+            plan = self.lib.GlmRecentPlanK
+            plan.argtypes = [ct.c_void_p, U32, U32, ct.c_float, U32]
+            plan.restype = U32
+            size = plan(raw.ctypes.data, raw.size, splits, scale, keys)
+        else:
+            raise GateError("Unexpected KV length")
         if size != 4 * splits * 64 * (512 + 2) * 4:
             raise GateError("Invalid FP32 partial workspace")
         return raw, size
 
 
-def layout(t, mode):
+def layout(t, mode, keys=8192):
     # Insertion order is the GlmRecentRun pointer ABI.
     return dict(q_nope=(t.bfloat16, (4, 64, 512)), q_rope=(t.bfloat16, (4, 64, 64)),
-                cold=(t.int8, (64, 128, 1, 400)), indices=(t.int32, (4, 1, 2048)),
-                table=(t.int32, (1, 64)), qcum=(t.int32, (1,)), kvlen=(t.int32, (1,)),
+                cold=(t.int8, (keys // 128, 128, 1, 400)), indices=(t.int32, (4, 1, 2048)),
+                table=(t.int32, (1, keys // 128)), qcum=(t.int32, (1,)), kvlen=(t.int32, (1,)),
                 hot=(t.uint8, (1, 256, 544)) if mode == "C" else (t.bfloat16, (1, 256, 512)),
                 hot_rope=(t.bfloat16, (1, 256, 64)), tags=(t.int64, (1, 256)),
                 positions=(t.int64, (4,)), banks=(t.int32, (1,)), epochs=(t.int64, (1,)),
@@ -57,10 +65,11 @@ class Reader:
     def __init__(self, t, library, variant, splits, scale):
         self.t, self.variant, self.library = t, variant, library
         self.splits, self.mode = splits, MODES[variant.name]
-        raw, size = library.plan(splits, scale)
+        keys = variant.buffers["cold"].shape[0] * 128
+        raw, size = library.plan(splits, scale, keys)
         device = t.device("npu", t.npu.current_device())
         pointers = []
-        for name, (dtype, shape) in layout(t, variant.name).items():
+        for name, (dtype, shape) in layout(t, variant.name, keys).items():
             x = variant.buffers[name]
             if (x.device != device or x.dtype != dtype or tuple(x.shape) != shape
                     or not x.is_contiguous() or x.data_ptr() % 32):

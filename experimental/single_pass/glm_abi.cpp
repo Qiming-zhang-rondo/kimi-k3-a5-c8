@@ -15,14 +15,21 @@ extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t GlmRecentFp8Rows() { return GLM_FP8_
 
 // Serialize using the actual host compiler and the exact device-side POD.
 // Return the required FP32 workspace size in bytes, zero on invalid input.
+extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t GlmRecentPlanK(
+    uint8_t *dst, uint32_t bytes, uint32_t splits, float scale, uint32_t keys)
+{
+    if (!dst || (keys != 4096 && keys != 8192) || bytes != sizeof(recent128_single_pass::SplitTiling) ||
+        (splits != 2 && splits != 4) || !(scale > 0) || !std::isfinite(scale)) return 0;
+    const auto plan = recent128_single_pass::MakeBatchedKvSplitTiling(4, 1, keys, keys / 128, splits, scale);
+    std::memcpy(dst, &plan, sizeof(plan));
+    return static_cast<uint32_t>(plan.splitParams.workspaceBytes);
+}
+
+// Keep the original K8192 interface for existing fixed-shape callers.
 extern "C" QSFA_SINGLE_PASS_EXPORT uint32_t GlmRecentPlan(
     uint8_t *dst, uint32_t bytes, uint32_t splits, float scale)
 {
-    if (!dst || bytes != sizeof(recent128_single_pass::SplitTiling) ||
-        (splits != 2 && splits != 4) || !(scale > 0) || !std::isfinite(scale)) return 0;
-    const auto plan = recent128_single_pass::MakeBatchedKvSplitTiling(4, 1, 8192, 64, splits, scale);
-    std::memcpy(dst, &plan, sizeof(plan));
-    return static_cast<uint32_t>(plan.splitParams.workspaceBytes);
+    return GlmRecentPlanK(dst, bytes, splits, scale, 8192);
 }
 
 // Fields are ordered explicitly to keep the Python side free of C++ padding.

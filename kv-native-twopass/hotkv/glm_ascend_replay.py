@@ -90,8 +90,8 @@ def l2(output, reference):
                 worst_head_l2=float(per_head.max()))
 
 
-def evaluate(data):
-    d = _checked_case(data)
+def evaluate(data, keys=8192):
+    d = _checked_case(data, keys)
     digest = identity(d)
     cold, _ = simulate_kv(d["kv"])
     tail = d["kv"][0, -CAPACITY:, 0]
@@ -127,15 +127,16 @@ def evaluate(data):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=20261120)
+    parser.add_argument("--keys", type=int, choices=(4096, 8192), default=8192)
     args = parser.parse_args(argv)
     torch.set_num_threads(1)
-    groups = [dict(hits=hits, **evaluate(make_case(rope, hits, args.seed)))
+    groups = [dict(hits=hits, **evaluate(make_case(rope, hits, args.seed, keys=args.keys), args.keys))
               for rope in (64, 0) for hits in (0, "uniform", 128)]
     cases = [entry for group in groups for entry in group["results"]]
     report = dict(
         scope="CPU_SIMULATION_ONLY", seed=args.seed,
         versions=dict(torch=torch.__version__, numpy=np.__version__),
-        shape="B1 Q4 KV8192 H64 D512 TopK2048 tile128",
+        shape=f"B1 Q4 KV{args.keys} H64 D512 TopK2048 tile128",
         formats=dict(A="MXFP4 W0", B="MXFP4 + BF16 W128", C="MXFP4 + E4M3FN W128"),
         cold="Surrogate E2M1 E8M0/32 with floor(log2(amax))-2. No alg2_max7 parity claim.",
         hot="CPU torch E4M3FN with amax/448 per 128, BF16 cast after decode",

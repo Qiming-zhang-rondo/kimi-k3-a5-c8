@@ -83,7 +83,8 @@ def validate(t, reader, inputs, hits, item, warmup):
 
 
 def run_case(t, lib, data, args, entry, save):
-    inputs = AscendInputs(data, args.device)
+    inputs = AscendInputs(data, args.device, keys=getattr(args, "keys", 8192),
+                          b_only=bool(getattr(args, "b_candidates", ())))
     info = hot_stats(data)
     entry.update(input_sha256=identity(data), source_kind=data["source_kind"],
                  selection_source=data["selection_source"], hot=info, **inputs.metadata,
@@ -161,6 +162,8 @@ def parse(argv):
     p.add_argument("--skip-installed", action="store_true", help="Explicitly omit cloud_ops_turbo baseline")
     p.add_argument("--splits", choices=("2", "4", "4,2"), default="4")
     p.add_argument("--input", type=Path, help="Single fixed capture, preserving its exact TopK")
+    p.add_argument("--keys", type=int, choices=(4096, 8192), default=8192,
+                   help="Select matching input, table, packed cache and plan length")
     p.add_argument("--rope-dim", type=int, choices=(0, 64))
     p.add_argument("--hits", type=parse_hits)
     p.add_argument("--seed", type=int)
@@ -190,7 +193,7 @@ def cases(a):
         return
     for r in (64, 0) if a.rope_dim is None else (a.rope_dim,):
         for hits in a.hits or ("uniform", 128, 0):
-            yield make_case(r, hits, 20261120 if a.seed is None else a.seed)
+            yield make_case(r, hits, 20261120 if a.seed is None else a.seed, keys=a.keys)
 
 
 def main(argv=None):
@@ -200,7 +203,7 @@ def main(argv=None):
     src = Path(__file__).resolve().parent
     report = dict(status="STARTED", version="glm-ascendc-recent128-v1", device=args.device,
                   limits=dict(decoded=MATCH, consistency=CONSISTENCY), cases=[],
-                  geometry=dict(batch=1, keys=8192, queries=4, heads=64, dim=512, topk=2048, tile=128),
+                  geometry=dict(batch=1, keys=args.keys, queries=4, heads=64, dim=512, topk=2048, tile=128),
                   timing=args.timing, installed_control=not args.skip_installed, splits=args.splits,
                   scope="fixed Q and TopK; read includes reduction; pipeline adds four KV writes including quantization",
                   source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()

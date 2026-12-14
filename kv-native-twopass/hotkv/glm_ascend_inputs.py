@@ -18,12 +18,12 @@ C4_ARGS = dict(axis=-1, round_mode="rint", block_size=32, scale_alg=2, dst_type_
 FP8_ARGS = dict(row_block_size=1, col_block_size=128)
 
 
-def _checked_case(data):
+def _checked_case(data, keys=8192):
     d = validate_case(data)
-    if (d["q_nope"].shape != (1, 4, 64, 512) or d["kv"].shape != (1, 8192, 1, 512)
+    if (keys not in (4096, 8192) or d["q_nope"].shape != (1, 4, 64, 512) or d["kv"].shape != (1, keys, 1, 512)
             or d["indices"].shape != (1, 4, 1, 2048) or d["page"] != 128
-            or d["k_lengths"].tolist() != [8192] or d["q_lengths"].tolist() != [4]):
-        raise ValueError("Ascend C test requires B1 Q4 H64 D512 K8192 S2048 page128")
+            or d["k_lengths"].tolist() != [keys] or d["q_lengths"].tolist() != [4]):
+        raise ValueError(f"Ascend C test requires B1 Q4 H64 D512 K{keys} S2048 page128")
     return d
 
 
@@ -117,8 +117,8 @@ class AscendInputs:
     def host(output):
         return output.detach().float().cpu().numpy().copy()
 
-    def __init__(self, data, device="npu:0"):
-        d = _checked_case(data)
+    def __init__(self, data, device="npu:0", *, keys=8192, b_only=False):
+        d = _checked_case(data, keys)
         import torch
         import torch_npu
 
@@ -136,12 +136,15 @@ class AscendInputs:
         decoded = dequantize_mxfp4(packed[:, :256], packed[:, 384:]).reshape(d["kv"].shape)
         # Capacity and K are multiples of 256, so slot i holds K-256+i.
         # Four overlapping W128 queries require 131 distinct recent rows.
-        fp8 = packer.hot(kv[-CAPACITY:])
-        hot_bytes = fp8.cpu().numpy()
-        hot_decoded = decoded.copy()
-        hot_decoded[0, -CAPACITY:, 0] = _decode_hot(hot_bytes)
+        hot_hash = None
+        if not b_only:
+            fp8 = packer.hot(kv[-CAPACITY:])
+            hot_bytes = fp8.cpu().numpy()
+            hot_decoded = decoded.copy()
+            hot_decoded[0, -CAPACITY:, 0] = _decode_hot(hot_bytes)
+            hot_hash = hashlib.sha256(hot_bytes.tobytes()).hexdigest()
         self.bf16_reference = attention_reference(d)
-        table = np.random.default_rng(d["seed"]).permutation(64).astype(np.int32)[None, :]
+        table = np.random.default_rng(d["seed"]).permutation(keys // 128).astype(np.int32)[None, :]
         physical = paged_array(packed[None, :, None, :], 128, table)
         positions = query_positions(d)
         cold_slots = tensor(table[0, positions // 128] * 128 + positions % 128)
@@ -157,11 +160,11 @@ class AscendInputs:
             ring_capacity=CAPACITY, rope_dim=d["q_rope"].shape[-1], physical_rope_dim=64,
             scale=self.scale, reference="FP64 attention over decoded bytes, original sparse selection",
             cold_sha256=hashlib.sha256(packed.tobytes()).hexdigest(),
-            fp8_ring_sha256=hashlib.sha256(hot_bytes.tobytes()).hexdigest(),
+            fp8_ring_sha256=hot_hash, keys=keys,
             topk_sha256=hashlib.sha256(d["indices"].tobytes()).hexdigest(),
             page_table_sha256=hashlib.sha256(table.tobytes()).hexdigest())
         self.variants = {}
-        for name in ("A", "B", "C"):
+        for name in (("A", "B") if b_only else ("A", "B", "C")):
             # Independent cold, ring and metadata storage even when using CPU test doubles.
             tags = np.arange(len(kv) - CAPACITY, len(kv), dtype=np.int64)[None, :]
             if name == "A":
