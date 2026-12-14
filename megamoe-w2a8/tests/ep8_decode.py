@@ -1,0 +1,260 @@
+"""M2 EP8 Decode. Compare signed INT2 storage against the same values expanded to E4M3."""
+import argparse
+import hashlib
+import json
+import math
+import os
+import statistics
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+import torch_npu
+import deep_gemm as dg
+
+W8 = 'fp8xfp8+fp8xfp8'
+W2 = 'fp8xint2+fp8xint2'
+
+
+def routed_weights(rank):
+    # Stage four experts at a time. CPU reference conversion is independent of
+    # the kernel unpacker. Nonuniform per-K32 exponents expose misplaced scales.
+    gen = torch.Generator().manual_seed(1729 + rank)
+    out = {}
+    for start in range(0, 64, 4):
+        raw = []
+        for n, exp in ((3072, 122), (1536, 121)):
+            q = torch.randint(-2, 2, (4, n, 1536), generator=gen, dtype=torch.int8)
+            sf = torch.randint(exp - 1, exp + 2, (4, n, 48), generator=gen, dtype=torch.uint8)
+            raw.append((q, sf.view(torch.int16)))
+        expanded = [(q.to(torch.float8_e4m3fn), sf) for q, sf in raw]
+        for name, layers in (
+            ('w8', dg.transform_weights_for_mega_moe(*expanded, mma_type=W8, activation='situglu')),
+            ('w2', dg.transform_w2a8_weights(*raw)),
+        ):
+            if start == 0:
+                out[name] = [tuple(torch.empty((64, *t.shape[1:]), dtype=t.dtype, device='npu')
+                                   for t in pair) for pair in layers]
+            for pair, targets in zip(layers, out[name]):
+                for src, dst in zip(pair, targets):
+                    dst[start:start + 4].view(torch.uint8).copy_(src.view(torch.uint8))
+    return out
+
+
+def shared_weights():
+    gen = torch.Generator(device='npu').manual_seed(2293)
+
+    def matrix(n, k):
+        return torch.randn(n, k, generator=gen, dtype=torch.bfloat16, device='npu') * 0.02
+
+    def quant(n):
+        w, sf = torch_npu.npu_dynamic_mx_quant(matrix(n, 3072), dst_type=torch.float8_e4m3fn, scale_alg=1)
+        return w, sf.reshape(n, -1).view(torch.int16)
+
+    shared = dg.transform_weights_for_mega_moe(quant(6144), quant(3072), mma_type=W8, activation='situglu')
+    return matrix(3072, 1536), matrix(3072, 1536), shared
+
+
+def inputs(rank, size, seed, pattern):
+    # Even an empty source rank may own experts receiving remote tokens.
+    m = 0 if rank == 0 and pattern == 'zero' else size
+    gen = torch.Generator().manual_seed(983 * rank + 31 * seed + m)
+    x = torch.randn(m, 3072, generator=gen, dtype=torch.bfloat16)
+    ids = torch.rand(m, 512, generator=gen).topk(12).indices
+    gates = torch.randn(m, 13, generator=gen).softmax(-1)
+    if pattern == 'hot':
+        ids[:] = torch.arange(12)  # one hot destination, seven idle destinations
+    if pattern == 'sparse':
+        ids[::3] = -1
+        ids[1::3, ::2] = -1
+    counts = torch.bincount(ids[ids >= 0], minlength=512).int().npu()
+    dist.all_reduce(counts)
+    return x.npu(), ids.npu(), gates.npu(), counts
+
+
+def align():
+    torch.npu.synchronize()
+    dist.barrier()
+    torch.npu.synchronize()
+
+
+def check(actual, ref, label, limit, stats=None, expected=None):
+    # Decide failure collectively, including ranks with zero output rows.
+    a, b = actual.float().cpu(), ref.float().cpu()
+    finite = torch.isfinite(a).all() and torch.isfinite(b).all()
+    err = (a - b).square().sum(1) / (a.square() + b.square()).sum(1).clamp_min(1e-30)
+    metrics = torch.tensor([float(not finite), float(stats is not None and not torch.equal(stats, expected)),
+                            err.max().item() if finite and len(err) else 0., float(not torch.equal(a, b))],
+                           device='npu')
+    dist.all_reduce(metrics, op=dist.ReduceOp.MAX)
+    nonfinite, wrong_counts, worst, differs = metrics.tolist()
+    if nonfinite or wrong_counts or worst > limit or (limit == 0 and differs):
+        raise AssertionError(f'{label}: {nonfinite=} {wrong_counts=} {worst=} {differs=}')
+    return dict(exact=not differs, max_row_error=worst)
+
+
+def benchmark(ops, x, ids, gates, args):
+    # Retain graph outputs and the auxiliary stream through replay. No stats,
+    # host transfers, barriers or reductions inside the timed interval.
+    graphs = {}
+    outputs = {}
+    for label, op in ops.items():
+        op()
+        align()
+        graphs[label] = torch.npu.NPUGraph()
+        with torch.npu.graph(graphs[label]):
+            outputs[label] = op()
+        align()
+    saved_gate = gates[:, 12].clone()
+    x.neg_()
+    ids.copy_(ids.flip(1))
+    gates[:, 12].fill_(0.375)
+    for label, graph in graphs.items():
+        gold = ops['w8_' + label.rsplit('_', 1)[1]]()
+        align()
+        for _ in range(4):
+            graph.replay()
+        align()
+        check(outputs[label], gold, 'replay ' + label, args.max_error)
+
+    # Restore exactly the inputs checked in eager mode before collecting times.
+    gates[:, 12].copy_(saved_gate)
+    ids.copy_(ids.flip(1))
+    x.neg_()
+    for graph in graphs.values():
+        graph.replay()
+    samples = {key: [] for key in ops}
+    labels = list(ops)
+    for i in range(args.samples):
+        for label in (labels if i % 2 == 0 else reversed(labels)):
+            align()
+            start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+            start.record()
+            for _ in range(args.repeats):
+                graphs[label].replay()
+            end.record()
+            end.synchronize()
+            us = torch.tensor(start.elapsed_time(end) * 1000 / args.repeats, device='npu')
+            dist.all_reduce(us, op=dist.ReduceOp.MAX)
+            samples[label].append(us.item())
+    align()
+    for graph in graphs.values():
+        graph.reset()
+    results = {}
+    for key, times in samples.items():
+        if not all(math.isfinite(t) and t > 0 for t in times):
+            raise ValueError(f'Invalid NPU elapsed time for {key}: {times}')
+        row = dict(ep_max_us=times, p50_us=statistics.median(times),
+                   p95_us=sorted(times)[math.ceil(0.95 * len(times)) - 1])
+        if key.startswith('w2_'):
+            mode = key.rsplit('_', 1)[1]
+            bases = ['w8_' + mode, 'w2_serial']
+            if key.startswith('w2_burst_') and mode != 'serial':
+                bases.append('w2_' + mode)
+            for base in bases:
+                if base in samples and base != key:
+                    pairs = list(zip(times, samples[base]))
+                    row['vs_' + base] = dict(wins=sum(a < b for a, b in pairs),
+                                             median_speedup=statistics.median(b / a for a, b in pairs))
+        results[key] = row
+    return results
+
+
+@torch.no_grad()
+def run(args):
+    torch.set_num_threads(1)
+    torch.npu.set_device(int(os.environ['LOCAL_RANK']))
+    dist.init_process_group('hccl')
+    if dist.get_world_size() != 8:
+        raise ValueError('Use torchrun --standalone --nproc-per-node=8')
+    if dg._C.get_dry_run():
+        raise RuntimeError('EP8 comparisons require actual NPU launches')
+    rank = dist.get_rank()
+    if dg.get_num_sms() != 32:
+        raise RuntimeError("M2 EP8 decode requires 32 AICs per device")
+    side = torch.npu.Stream() if 'stream' in args.modes else None
+    buffers = {name: dg.SymmBuffer(dist.group.WORLD, 512, args.capacity, 12, 1536, 1536,
+                                   num_shared_experts=1, mma_type=kind, activation='situglu', m2_projected=True)
+               for name, kind in (('w8', W8), ('w2', W2))}
+    routed = routed_weights(rank)
+    down, up, shared = shared_weights()
+    records = []
+    for seed in args.seeds:
+        for size in args.sizes:
+            for pattern in args.patterns:
+                if rank == 0:
+                    print(f'M2_W2A8 begin {size=} {seed=} {pattern=}', flush=True)
+                x, ids, gates, counts = inputs(rank, size, seed, pattern)
+                expected = counts.chunk(8)[rank]
+                row = dict(size=size, seed=seed, pattern=pattern, counts=counts.tolist(),
+                           max_expert_rows=counts.max().item(), idle_experts=(counts == 0).sum().item(),
+                           precision={})
+                ops = {}
+                reference = None
+                for mode in args.modes:
+                    variants = [('w8', False), ('w2', False)]
+                    if args.compare_burst:
+                        variants.append(('w2', True))
+                    for name, burst in variants:
+                        def op(stats=None, kind=name, prep=mode, extra=burst):
+                            return dg.m2_mega_moe(
+                                x, ids, gates, down, up, *routed[kind], *shared, buffers[kind],
+                                low_latency=True, fused_input_prepare=prep == 'fused',
+                                shared_input_stream=side if prep == 'stream' else None,
+                                situglu_betas=(10., 10.), cumulative_local_expert_recv_stats=stats,
+                                w2_return_burst=extra)
+
+                        label = f'w2_burst_{mode}' if burst else f'{name}_{mode}'
+                        ops[label] = op
+                        stats = torch.zeros_like(expected)
+                        out = op(stats)
+                        align()
+                        if name == 'w8':
+                            gold = out.clone()
+                            if reference is None:
+                                reference = gold
+                        row['precision'][label] = check(out, reference if name == 'w8' else gold,
+                                                        label, args.max_error, stats, expected)
+                if args.task == 'perf':
+                    row['graph'] = benchmark(ops, x, ids, gates, args)
+                if rank == 0:
+                    records.append(row)
+                    print('M2_W2A8', json.dumps({k: v for k, v in row.items() if k != 'counts'}), flush=True)
+    align()
+    for buffer in buffers.values():
+        buffer.destroy()
+    dist.destroy_process_group()
+    if rank == 0:
+        so = Path(dg._C.__file__).resolve()
+        meta = dict(args=vars(args), torch=torch.__version__, torch_npu=getattr(torch_npu, '__version__', None),
+                    extension=str(so), extension_sha256=hashlib.sha256(so.read_bytes()).hexdigest(),
+                    revision=os.environ.get('W2_REVISION'), source_id=os.environ.get('W2_SOURCE_ID'),
+                    device=torch.npu.get_device_name(0), jit_cache=os.environ.get('DG_JIT_CACHE_DIR'),
+                    low_latency=True, a8='MXFP8', ep=8, w2='int2_twos_complement_ue8m0_k32')
+        path = Path(args.output)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(meta=meta, records=records), indent=2, allow_nan=False))
+        print(f'Wrote {path.resolve()}', flush=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--task', choices=['precision', 'perf'], default='precision')
+    parser.add_argument('--sizes', nargs='+', type=int, default=[1, 64])
+    parser.add_argument('--seeds', nargs='+', type=int, default=[127])
+    parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero'], default=['uniform'])
+    parser.add_argument('--modes', nargs='+', choices=['serial', 'stream', 'fused'], default=['serial', 'stream', 'fused'])
+    parser.add_argument('--compare-burst', action='store_true', help='Add the second ready-return attempt for W2')
+    parser.add_argument('--capacity', type=int, default=4096)
+    parser.add_argument('--max-error', type=float, default=0., help='Worst normalized row error, 0 requires exact equality')
+    parser.add_argument('--samples', type=int, default=31)
+    parser.add_argument('--repeats', type=int, default=8)
+    parser.add_argument('--output', default='w2-decode.json')
+    args = parser.parse_args()
+    if not (1 <= min(args.sizes) <= max(args.sizes) <= min(4096, args.capacity)):
+        parser.error('sizes must be between 1 and min(4096, capacity)')
+    if min(args.samples, args.repeats) < 1 or len(set(args.modes)) != len(args.modes):
+        parser.error('samples/repeats must be positive and modes must be unique')
+    if not math.isfinite(args.max_error) or args.max_error < 0:
+        parser.error('--max-error must be finite and nonnegative')
+    run(args)
