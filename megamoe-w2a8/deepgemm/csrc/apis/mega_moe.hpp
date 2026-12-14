@@ -202,7 +202,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
-    const std::string& mma_type, bool shared_w8a8, float gate_beta, float up_beta, bool m2_projected, bool w2_return_burst
+    const std::string& mma_type, bool shared_w8a8, float gate_beta, float up_beta, bool m2_projected, bool w2_return_burst, uint32_t w2_variant
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -254,6 +254,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
 
     const bool w2 = workspace.config.w2_lut != 0;
     DJ_HOST_ASSERT(not w2_return_burst or w2);
+    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 4 and !w2_return_burst));
     if (w2) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,
                        "W2A8 requires explicit low_latency=True on every rank and M <= 4096");
@@ -291,6 +292,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
         .w2_return_burst = w2_return_burst,
+        .w2_variant = w2_variant,
     });
     if (m2_projected) {
         const auto shared_offset = workspace.combine_input.offset +
@@ -538,7 +540,7 @@ static void register_apis(py::module_& m) {
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("mma_type") = "fp8xfp4", py::arg("shared_w8a8") = false,
           py::arg("gate_beta") = 10.0f, py::arg("up_beta") = 10.0f, py::arg("m2_projected") = false,
-          py::arg("w2_return_burst") = false);
+          py::arg("w2_return_burst") = false, py::arg("w2_variant") = 0);
 }
 
 } // namespace deep_gemm::mega_moe

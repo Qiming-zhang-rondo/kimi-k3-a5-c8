@@ -12,8 +12,8 @@ if (( $# )); then shift; fi
 case "$task" in
   compile) exec bash tests/compile_probe.sh "$root/deepgemm" "$root/.run/offline" ;;
   cpu) export TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"; exec "$py" -m unittest discover -s tests -v "$@" ;;
-  build|hccl|smoke|precision|perf) ;;
-  *) echo 'Usage: bash run.sh [cpu|compile|build|hccl|smoke|precision|perf] [test flags]' >&2; exit 2 ;;
+  build|hccl|smoke|precision|perf|tune|phases) ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|build|hccl|smoke|precision|perf|tune|phases] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -104,6 +104,8 @@ fi
 case "$task" in
   smoke) args=(--task precision --sizes 1 64 65 129 --patterns uniform) ;;
   precision) args=(--task precision --sizes 1 2 3 4 8 32 63 64 65 128 129 256 --patterns uniform hot sparse zero --seeds 127 542) ;;
+  tune) args=(--task perf --sizes 8 32 64 65 129 256 --patterns uniform --seeds 127 542 --modes fused stream --variants lut pair ahead stripe --repeats 8 --samples 15 --share) ;;
+  phases) args=(--task phases --sizes 8 32 256 --patterns uniform --seeds 127 --modes serial stream fused --variants ahead --repeats 4 --samples 15 --share) ;;
   perf) args=(--task perf --sizes 1 8 32 64 65 128 129 256 --patterns uniform --seeds 127 542 --repeats 8 --samples 31) ;;
 esac
 out="results/$task-$(date +%Y%m%d-%H%M%S)-$$.json"

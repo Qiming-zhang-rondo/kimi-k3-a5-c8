@@ -17,19 +17,34 @@ constexpr int DSB_DDR = 0;
 void asc_sync_data_barrier(int) {}
 #define __ubuf__
 #define __simd_vf__
+using vector_int8_t = std::array<int8_t,256>;
 using vector_uint8_t = std::array<uint8_t,256>;
 using vector_uint32_t = std::array<uint32_t,64>;
 constexpr int PAT_ALL = 1;
 int asc_create_mask_b8(int m) { return m; }
+static size_t aranges, shifts;
+void asc_arange(vector_int8_t& v, int8_t start) {
+    ++aranges;
+    for (int i=0;i<256;++i) v[i]=static_cast<int8_t>(start+i);
+}
 void asc_duplicate_scalar(vector_uint32_t& d, uint32_t u) { d.fill(u); }
-void asc_loadalign_postupdate(vector_uint8_t& v, uint8_t*& p, int n) { memcpy(v.data(),p,n); p+=n; }
+namespace deep_gemm::mega_moe {
+void check_vf_read(uint8_t* p, int n);
+void check_vf_write(uint8_t* p, int n);
+}
+void asc_loadalign_postupdate(vector_uint8_t& v, uint8_t*& p, int n) {
+    deep_gemm::mega_moe::check_vf_read(p,n);
+    memcpy(v.data(),p,n); p+=n;
+}
 void asc_shiftright_scalar(vector_uint8_t& d, const vector_uint8_t& v, int n, int) {
+    ++shifts;
     for (int i=0;i<256;++i) d[i]=v[i]>>n;
 }
 void asc_gather(vector_uint8_t& d, const vector_uint8_t& t, const vector_uint8_t& v) {
     for (int i=0;i<256;++i) d[i]=t[v[i]];
 }
 void asc_storealign_postupdate(uint8_t*& p, const vector_uint8_t& v, int n, int) {
+    deep_gemm::mega_moe::check_vf_write(p,n);
     memcpy(p,v.data(),n); p+=n;
 }
 #include <deep_gemm/simd/w2_decode.hpp>
@@ -59,36 +74,72 @@ template<Pipe S,Pipe D> struct PipeEvent { int base; };
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kNZEmpty{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kNZFull{0};
 bool credits[3][3][8]{};
+size_t signals[3][3]{};
 template<Pipe S,Pipe D,int N=1> void notify(PipeEvent<S,D> e,int i=0) {
+    assert(e.base+i>=0 && e.base+i+N<=8);
+    signals[S][D]+=N;
     for(int j=0;j<N;++j){ auto& c=credits[S][D][e.base+i+j]; assert(!c); c=true; }
 }
 template<Pipe S,Pipe D,int N=1> void wait(PipeEvent<S,D> e,int i=0) {
+    assert(e.base+i>=0 && e.base+i+N<=8);
     for(int j=0;j<N;++j){ auto& c=credits[S][D][e.base+i+j]; assert(c); c=false; }
 }
 constexpr int kL1BEmpty=1, kL1BFull=2;
 std::vector<const uint8_t*> expected;
-size_t loads, stores;
+size_t loads, reads, writes, stores, transfers;
+unsigned variant, l1_state;
 constexpr uint8_t int2_bytes[] = {0,0x38,0xc0,0xb8};
 constexpr uint8_t mxfp2_bytes[] = {0x30,0x40,0xb0,0xc0};
 const uint8_t* e4m3;
 constexpr uint32_t tile_bytes=BLOCK_N*BLOCK_K/4;
-void copy_gm_to_ub(ub_ptr<uint8_t> dst, uint8_t* src, uint64_t n, asc_load_l2_cache_mode) {
-    assert(loads<expected.size() && src==expected[loads++] && n==tile_bytes);
+// The real four-argument copy uses the UB shape for length; stride is in bytes.
+void copy_gm_to_ub(ub_ptr<uint8_t> dst, uint8_t* src, uint64_t stride, asc_load_l2_cache_mode) {
+    const size_t tiles=variant<2 ? 1 : variant==4 ? 1+transfers%3 : 2;
+    const size_t n=dst.rows*dst.cols;
+    assert(dst.rows==1 && n==tiles*tile_bytes && stride==n);
+    const size_t slots=variant<2 ? 3 : 6;
+    assert(dst.addr==(loads%slots)*tile_bytes && loads+tiles<=expected.size());
+    // A slot cannot be overwritten before Vector consumes its last byte.
+    assert((loads+tiles)*tile_bytes<=reads+slots*tile_bytes);
+    if(variant==2 && loads%6==0) assert(reads==loads*tile_bytes);
+    if(variant>=3 && loads>=6) assert(reads==(loads+tiles-6)*tile_bytes);
+    for(size_t i=0;i<tiles;++i) assert(src+i*tile_bytes==expected[loads+i]);
     memcpy(dst.ptr(),src,n);
+    loads+=tiles;
+    ++transfers;
+}
+void check_vf_read(uint8_t* p, int n) {
+    const size_t slots=variant<2 ? 3 : 6;
+    assert(n==256 && p==ub+reads%(slots*tile_bytes) && reads+n<=loads*tile_bytes);
+    if(reads%tile_bytes==0) {
+        const auto k=reads/tile_bytes%slots;
+        const auto group=variant<2 ? k : variant==4 ? (k>=1)+(k>=3) : k/2;
+        assert(!credits[PIPE_MTE2][PIPE_V][group] && !credits[PIPE_V][PIPE_MTE2][group]);
+    }
+    reads+=n;
+}
+void check_vf_write(uint8_t* p, int n) {
+    const auto base=ub+(variant<2 ? 3 : 6)*tile_bytes;
+    assert(n==256 && p==base+writes%(2*65536) && writes+n<=4*reads);
+    writes+=n;
 }
 template<Pipe,int> void wait_intra_block(int e,uint32_t slot) {
-    assert(e==kL1BEmpty && slot==stores%3);
+    assert(e==kL1BEmpty && slot==stores%3 && l1_state==0);
+    l1_state=1;
 }
-void asc_copy_ub2l1(uint8_t* out, uint8_t* in, int k, int n, int, int) {
-    assert(k==8 && n==256 && out==l1+(3+stores%3)*65536);
-    assert(stores<loads);
+void asc_copy_ub2l1(uint8_t* out, uint8_t* in, int k, int n, int ds, int ss) {
+    assert(k==8 && n==256 && !ds && !ss && out==l1+(3+stores%3)*65536);
+    assert(l1_state==1 && stores<loads && reads==(stores+1)*tile_bytes && writes==4*reads);
+    assert(in==ub+(variant<2?3:6)*tile_bytes+(stores%2)*65536);
+    l1_state=2;
     // Sample every tile, with exhaustive lane checks for the first task.
     for(uint32_t i=0;i<tile_bytes;i+=(stores<6?1:257))
         for(int j=0;j<4;++j)
             assert(in[(i/256*4+j)*256+i%256]==e4m3[(expected[stores][i]>>(2*j))&3]);
 }
 template<Pipe,int> void notify_intra_block(int e,uint32_t slot) {
-    assert(e==kL1BFull && slot==stores%3);
+    assert(e==kL1BFull && slot==stores%3 && l1_state==2);
+    l1_state=0;
     ++stores;
 }
 #include "producer.inc"
@@ -98,9 +149,10 @@ constexpr layout::Workspace w2{{8,512,1,4096,12,1536,1536,false,false,false,fals
 constexpr layout::Workspace w8{{8,512,1,4096,12,1536,1536,false,false,false,true,true,0}};
 static_assert(w2<layout::kInt2Lut>.num_aligned_bytes == w8.num_aligned_bytes);
 static_assert(w2<layout::kMxFp2Lut>.num_aligned_bytes == w8.num_aligned_bytes);
-template<bool Balance, uint32_t Lut>
+template<bool Balance, uint32_t Lut, uint32_t Variant>
 void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights& weights) {
     constexpr auto& ws = w2<Lut>;
+    variant=Variant;
     e4m3 = Lut == layout::kMxFp2Lut ? mxfp2_bytes : int2_bytes;
     std::vector<uint8_t> metadata(ws.expert_src_m_end.offset + 64*ws.config.src_m_end_gm_stride*4);
     std::vector<uint32_t> owners;
@@ -127,14 +179,46 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
             const auto base=(first?weights.l1.data:weights.l2.data)+(owners.at(task/n)*n+task%n)*256*384;
             for(int k=0;k<6;++k) expected.push_back(base+k*tile_bytes);
         }
-        loads=stores=0;
-        aiv0_w2_decode_pipeline<ws,Balance>(metadata.data(),m,owners.size(),weights,core);
-        assert(loads==expected.size() && stores==loads);
+        loads=reads=writes=stores=transfers=aranges=shifts=0;
+        memset(signals,0,sizeof(signals));
+        aiv0_w2_decode_pipeline<ws,Balance,Variant>(metadata.data(),m,owners.size(),weights,core);
+        assert(loads==expected.size() && stores==loads && !l1_state);
+        assert(aranges==(Variant ? loads : 0) && shifts==loads*(Variant ? 3 : 3*64));
+        assert(transfers==(Variant<2 ? loads : loads/2));
+        assert(signals[PIPE_MTE2][PIPE_V]==transfers && signals[PIPE_V][PIPE_MTE2]==transfers+3);
+        assert(signals[PIPE_V][PIPE_MTE3]==stores && signals[PIPE_MTE3][PIPE_V]==stores+2);
         for(auto& a:credits) for(auto& b:a) for(bool full:b) assert(!full);
         count+=stores;
     }
     assert(count==owners.size()*18*6);
-    printf("lut=%08x M=%u blocks=%zu verified tiles=%zu\n",Lut,m,owners.size(),count);
+    printf("variant=%u lut=%08x M=%u blocks=%zu verified tiles=%zu\n",Variant,Lut,m,owners.size(),count);
+}
+template<uint32_t Variant>
+void run(const layout::Weights& weights) {
+    // No local input can still involve remote work, and a single active expert
+    // leaves several cores idle and others with just one six-tile task.
+    std::vector<uint32_t> one(64,0);
+    one[63]=1;
+    check<true,layout::kMxFp2Lut,Variant>(0,one,weights);
+    check<true,layout::kInt2Lut,Variant>(1,one,weights);
+    for(unsigned m:{0,1,2,3,4,8,32,63,64,65,128,129,256,4096}) {
+        std::vector<uint32_t> rows(64,1);
+        // Keep dense coverage for the original producer. Exercise sparse expert
+        // cursors, idle cores and short cross-task tails on the alternatives.
+        if(Variant && m!=8) {
+            rows.assign(64,0);
+            for(unsigned e:{0,1,13,21,54,63}) rows[e]=1;
+        }
+        if(m==1 || (Variant && m==0)) rows.assign(64,0);
+        if(m==2 || m==4096) { rows.assign(64,0); rows[3]=257; rows[41]=530; rows[63]=12; }
+        if(m<=64) {
+            check<true, layout::kMxFp2Lut,Variant>(m,rows,weights);
+            check<true, layout::kInt2Lut,Variant>(m,rows,weights);
+        } else {
+            check<false, layout::kMxFp2Lut,Variant>(m,rows,weights);
+            check<false, layout::kInt2Lut,Variant>(m,rows,weights);
+        }
+    }
 }
 } // namespace deep_gemm::mega_moe
 
@@ -143,16 +227,5 @@ int main() {
     std::vector<uint8_t> raw(64*18*256*384);
     for(size_t i=0;i<raw.size();++i) raw[i]=static_cast<uint8_t>(i*13+i/256+i/16384);
     layout::Weights weights{{raw.data(),nullptr},{raw.data()+64*12*256*384,nullptr},{},{}};
-    for(unsigned m:{0,1,2,3,4,8,64,65,128,129,256,4096}) {
-        std::vector<uint32_t> rows(64,1);
-        if(m==1) rows.assign(64,0);
-        if(m==2 || m==4096) { rows.assign(64,0); rows[3]=257; rows[41]=530; rows[63]=12; }
-        if(m<=64) {
-            check<true, layout::kMxFp2Lut>(m,rows,weights);
-            check<true, layout::kInt2Lut>(m,rows,weights);
-        } else {
-            check<false, layout::kMxFp2Lut>(m,rows,weights);
-            check<false, layout::kInt2Lut>(m,rows,weights);
-        }
-    }
+    run<0>(weights); run<1>(weights); run<2>(weights); run<3>(weights); run<4>(weights);
 }

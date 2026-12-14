@@ -31,7 +31,7 @@ if not (inc / "deep_gemm/simd/w2_decode.hpp").is_file() or not jit.is_file():
     sys.exit("Expected a W2-enabled deepgemm source tree.")
 host = jit.read_text()
 match = re.search(r'const auto code = std::format\(R"\((.*?)\)"\s*,', host, re.S)
-if not match or match.group(1).count("{}") != 24 or "config.w2_lut, args.w2_return_burst" not in host:
+if not match or match.group(1).count("{}") != 25 or "config.w2_lut, args.w2_return_burst, args.w2_variant" not in host:
     sys.exit("Unexpected MegaMoE JIT signature. Check the W2/burst source revision.")
 template = match.group(1)
 arch = os.getenv("W2_PROBE_ARCH", "dav-3510")
@@ -117,14 +117,20 @@ def verify_elf(path):
 
 failed = 0
 luts = {"mxfp2": 0xc0b04030, "int2": 0xb8c03800}
-for (fmt, lut), m, burst in itertools.product(luts.items(), (64, 65, 129), (False, True)):
-    label = "%s_m%d_%s" % (fmt, m, "burst" if burst else "base")
+variants = ("base", "lut", "pair", "ahead", "stripe")
+selected = os.getenv("W2_PROBE_VARIANTS", "base,burst,lut,pair,ahead,stripe").split(",")
+if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst"}:
+    sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")
+for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), selected):
+    burst = name == "burst"
+    variant = 0 if burst else variants.index(name)
+    label = "%s_m%d_%s" % (fmt, m, name)
     case = run / label
     case.mkdir()
     # M itself is a runtime argument. Mirror the two M-dependent JIT predicates.
     args = [8, 512, 1, capacity, 12, 1536, 1536, True, progress, "bfloat16_t",
             False, False, False, False, False, False, False, False, True, True,
-            m <= 64, 64 < m <= 128, lut, burst]
+            m <= 64, 64 < m <= 128, lut, burst, variant]
     source = template.format(*(str(v).lower() for v in args))
     (case / "kernel.asc").write_text(source)
     row = {"label": label, "template_args": args, "status": "EMITTED"}
@@ -153,10 +159,11 @@ for (fmt, lut), m, burst in itertools.product(luts.items(), (64, 65, 129), (Fals
     row["seconds"] = round(time.monotonic() - start, 3)
     save()
 print("Summary:", run / "summary.json")
+total = len(meta["cases"])
 if emit:
-    print("EMITTED 12 sources only. Compilation was skipped.")
+    print(f"EMITTED {total} sources only. Compilation was skipped.")
 elif failed:
-    sys.exit("%d/12 offline checks failed" % failed)
+    sys.exit(f"{failed}/{total} offline checks failed")
 else:
-    print("PASS 12/12 offline compile, link and mixed-kernel metadata checks.")
+    print(f"PASS {total}/{total} offline compile, link and mixed-kernel metadata checks.")
 PY

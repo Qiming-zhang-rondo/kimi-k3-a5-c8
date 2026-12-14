@@ -2,7 +2,23 @@
 
 本版优先使用项目自定义 MXFP2。两个路由专家矩阵在 HBM 保持 2 bit，AIV0 在片上直接展开为 E4M3，Cube 做 MXFP8 × MXFP8，AIV1 负责 Dispatch、激活量化和回传。共享专家用 W8A8，两个投影用 BF16。此目录是独立算子和测试工程，未修改仓库现有 K3 服务或 KV Cache 路径。
 
-已通过 29 项 CPU 检查与 dav-3510 的 12 组离线编译、链接和 AIC/AIV 元数据检查。主机扩展已在 CANN 9.2.1 和 9.3 两套环境完成构建、动态加载与 Python 绑定检查。尚未执行 NPU 跨卡精度、图重放或时延验证。实际 checkpoint 的编码和 scale 仍需核对。
+原版在 950DT EP8 的合成输入上已与预展开 W8 对照精确一致。主机扩展已在 CANN 9.2.1 和 9.3 两套环境完成构建、动态加载与 Python 绑定检查。新增优化的真机精度、图重放与性能需要单独复查。实际 checkpoint 的编码和 scale 仍需核对。
+
+## W2 提速实验
+
+在内网已分配的空闲 8 卡 950DT 上加载 CANN 后执行。若时间有限，先跑第一条。脚本自动构建并在同一进程对照 W8、原 W2 和候选，默认算子保持原路径。
+
+```bash
+bash run.sh tune
+bash run.sh phases
+```
+
+回传两份 `results/*.share.json.gz` 即可。保留专家计数、精度和逐轮计时，省去机器信息和本地路径。用 `python3 tests/compare_decode.py results/tune-<批次>.share.json.gz` 在 CPU 上复算。原始 JSON 只留在内网。
+
+- `tune` 交替正反序回放完整图，统计同一组输入、相同模式下的八卡最大耗时，计算每轮 W8/W2 与原 W2/候选的比值。大于 1 表示候选快。先筛选，再用 `bash run.sh perf --variants ahead stripe --share` 等命令做 31 轮复测。1.2～1.5 倍是相对同模式 W8 的目标。
+- `phases` 用三个独立的图记录输入准备、专家主核含通信、输出投影与加权。每轮保留总耗时最慢卡的三段时间。分图有额外开销，不能相加各阶段最大值，也不用于正式提速结论。
+- `--variants lut pair ahead stripe` 分别对照四张寄存器表、每次搬两块、跨任务提前读取、首块优先读取。每个候选都用同一份打包权重，复用 W8 的通信工作区。单独验证可执行 `bash run.sh smoke --variants lut pair ahead stripe`，或在 Python 的 `m2_mega_moe` 传入 `w2_variant='ahead'`。原实现为 `base`，Burst 作为独立对照。
+- `W2_PROBE_VARIANTS=lut,pair,ahead,stripe bash run.sh compile` 只离线编译选中版本。CPU 模拟检查压缩块、展开字节、跨任务调度和事件归还，无法验证真实异步并发。
 
 ## 离线验证和构建
 
@@ -18,7 +34,7 @@ bash run.sh build
 ```
 
 - `cpu` 只需 CPU PyTorch 和 C++20。测试实际 SIMD 解包和 AIV0 代码，用同步内存操作模拟搬运和事件，比较 32 个核的供数与计算顺序。该测试无法验证片上并发、设备编译或跨卡可见性。
-- `compile` 仅需 Python 标准库和 CANN 工具链。提取主机 JIT 的源码模板，按 M=64、65、129，MXFP2、INT2 和两种回传策略离线生成 12 个特化。检查 Bisheng 编译、链接及混合核元数据，详情见 `.run/offline/*/summary.json`。不加载内核，不初始化设备。
+- `compile` 仅需 Python 标准库和 CANN 工具链。提取主机 JIT 的源码模板，按 M=64、65、129，MXFP2、INT2 和两种回传策略离线生成各候选的特化。检查 Bisheng 编译、链接及混合核元数据，详情见 `.run/offline/*/summary.json`。不加载内核，不初始化设备。
 - `build` 构建本目录的 Python 主机扩展。结果位于 `deepgemm/build`、`deepgemm/deep_gemm/_C*.so` 和 `.run/`。运行时仍会在首次调用时 JIT。
 
 ### CANN 9.2.1 主机扩展兼容

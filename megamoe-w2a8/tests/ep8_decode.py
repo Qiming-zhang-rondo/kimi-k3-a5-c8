@@ -1,5 +1,6 @@
 """M2 EP8 Decode. Compare custom MXFP2 or signed INT2 storage with the same weights expanded to E4M3."""
 import argparse
+import gzip
 import hashlib
 import json
 import math
@@ -12,6 +13,7 @@ import torch.distributed as dist
 import torch_npu
 import deep_gemm as dg
 from ep8_comm import make_buffer, warmup
+from decode_phases import profile_phases
 
 W8 = 'fp8xfp8+fp8xfp8'
 W2 = {'mxfp2': 'fp8xmxfp2+fp8xmxfp2', 'int2': 'fp8xint2+fp8xint2'}
@@ -160,7 +162,7 @@ def benchmark(ops, x, ids, gates, args):
         if key.startswith('w2_'):
             mode = key.rsplit('_', 1)[1]
             bases = ['w8_' + mode, 'w2_serial']
-            if key.startswith('w2_burst_') and mode != 'serial':
+            if key != 'w2_' + mode and mode != 'serial':
                 bases.append('w2_' + mode)
             for base in bases:
                 if base in samples and base != key:
@@ -206,19 +208,21 @@ def run(args):
                 ops = {}
                 reference = None
                 for mode in args.modes:
-                    variants = [('w8', False), ('w2', False)]
+                    variants = [('w8', 'base'), ('w2', 'base')]
+                    variants.extend(('w2', v) for v in args.variants)
                     if args.compare_burst:
-                        variants.append(('w2', True))
-                    for name, burst in variants:
-                        def op(stats=None, kind=name, prep=mode, extra=burst):
+                        variants.append(('w2', 'burst'))
+                    for name, variant in variants:
+                        def op(stats=None, kind=name, prep=mode, candidate=variant, phase=None):
                             return dg.m2_mega_moe(
                                 x, ids, gates, down, up, *routed[kind], *shared, buffers[kind],
                                 low_latency=True, fused_input_prepare=prep == 'fused',
                                 shared_input_stream=side if prep == 'stream' else None,
                                 situglu_betas=(10., 10.), cumulative_local_expert_recv_stats=stats,
-                                w2_return_burst=extra)
+                                w2_return_burst=candidate == 'burst',
+                                w2_variant='base' if candidate == 'burst' else candidate, _phase=phase)
 
-                        label = f'w2_burst_{mode}' if burst else f'{name}_{mode}'
+                        label = f'{name}_{mode}' if variant == 'base' else f'w2_{variant}_{mode}'
                         ops[label] = op
                         stats = torch.zeros_like(expected)
                         out = op(stats)
@@ -231,9 +235,16 @@ def run(args):
                                                         label, args.max_error, stats, expected)
                 if args.task == 'perf':
                     row['graph'] = benchmark(ops, x, ids, gates, args)
+                elif args.task == 'phases':
+                    row['phases'] = profile_phases(ops, args, align, check)
                 if rank == 0:
                     records.append(row)
-                    print('M2_W2A8', json.dumps({k: v for k, v in row.items() if k != 'counts'}), flush=True)
+                    if args.task == 'phases':
+                        for label, data in row['phases']['timings'].items():
+                            print('M2_PHASE_US', label, {k: round(v['p50_us'], 2) for k, v in data['ep_max'].items()},
+                                  flush=True)
+                    else:
+                        print('M2_W2A8', json.dumps({k: v for k, v in row.items() if k != 'counts'}), flush=True)
     align()
     for buffer in reversed(buffers.values()):
         buffer.destroy()
@@ -254,17 +265,39 @@ def run(args):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(dict(meta=meta, records=records), indent=2, allow_nan=False))
         print(f'Wrote {path.resolve()}', flush=True)
+        if args.share:
+            # Keep full numeric samples but omit machine, path and JIT location.
+            public = {k: meta[k] for k in ('revision', 'source_id', 'extension_sha256', 'low_latency',
+                                           'a8', 'ep', 'weight_format', 'mma_type')}
+            public['args'] = {k: v for k, v in vars(args).items() if k != 'output'}
+            report = dict(meta=public, records=records)
+            bundle = path.with_suffix('.share.json.gz')
+            with gzip.open(bundle, 'wt', encoding='utf-8') as f:
+                json.dump(report, f, separators=(',', ':'), allow_nan=False)
+            print(f'Numeric results {bundle}', flush=True)
+            if args.task == 'perf' and args.max_error == 0:
+                from compare_decode import compare
+                result = compare(report)
+                path.with_suffix('.summary.json').write_text(json.dumps(result, indent=2, allow_nan=False))
+                for label, metrics in result['overall'].items():
+                    mode = label.rsplit('_', 1)[1]
+                    ref = metrics.get('vs_w8_' + mode)
+                    if ref is not None:
+                        print(label, 'vs W8', round(ref['median_speedup'], 3), 'x, >=1.2x cases',
+                              ref['cases_ge_1p2x'], '/', len(records), flush=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--task', choices=['precision', 'perf'], default='precision')
+    parser.add_argument('--task', choices=['precision', 'perf', 'phases'], default='precision')
     parser.add_argument('--weight-format', choices=['mxfp2', 'int2'], default='mxfp2',
                         help='Routed weights: custom MXFP2 (+0.5, +2, -0.5, -2) or signed INT2')
     parser.add_argument('--sizes', nargs='+', type=int, default=[1, 64])
     parser.add_argument('--seeds', nargs='+', type=int, default=[127])
     parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero'], default=['uniform'])
     parser.add_argument('--modes', nargs='+', choices=['serial', 'stream', 'fused'], default=['serial', 'stream', 'fused'])
+    parser.add_argument('--variants', nargs='+', choices=['lut', 'pair', 'ahead', 'stripe'], default=[],
+                        help='Also measure these AIV0 producers alongside the unmodified W2 and W8 controls')
     parser.add_argument('--compare-burst', action='store_true', help='Add the second ready-return attempt for W2')
     parser.add_argument('--transport', choices=['hccl', 'ipc'], default='hccl',
                         help='Use AIV HCCL channels or single-node ACL IPC for the workspace')
@@ -272,12 +305,17 @@ if __name__ == '__main__':
     parser.add_argument('--max-error', type=float, default=0., help='Worst normalized row error, 0 requires exact equality')
     parser.add_argument('--samples', type=int, default=31)
     parser.add_argument('--repeats', type=int, default=8)
+    parser.add_argument('--share', action='store_true', help='Also emit a path-free compressed numeric report')
     parser.add_argument('--output', default='w2-decode.json')
     args = parser.parse_args()
     if not (1 <= min(args.sizes) <= max(args.sizes) <= min(4096, args.capacity)):
         parser.error('sizes must be between 1 and min(4096, capacity)')
     if min(args.samples, args.repeats) < 1 or len(set(args.modes)) != len(args.modes):
         parser.error('samples/repeats must be positive and modes must be unique')
+    if len(set(args.variants)) != len(args.variants):
+        parser.error('Specify each variant once')
+    if args.task == 'phases' and 'zero' in args.patterns:
+        parser.error('zero is only supported for precision and perf')
     if not math.isfinite(args.max_error) or args.max_error < 0:
         parser.error('--max-error must be finite and nonnegative')
     run(args)

@@ -47,8 +47,9 @@ class TestForward(unittest.TestCase):
             self.events.append((self.current, 'quant', x.shape[1]))
 
         def launch(y, *args):
-            self.events.append((self.current, 'launch', args[-1]))
-            self.assertEqual(args[-6], self.buf.mma_type)
+            self.variant = args[-1]
+            self.events.append((self.current, 'launch', args[-2]))
+            self.assertEqual(args[-7], self.buf.mma_type)
             self.assertTrue(torch.equal(self.buf.topk_idx[:len(y)], self.ids))
             self.assertTrue(torch.equal(self.buf.topk_weights[:len(y)], self.gates[:, :12]))
             y.zero_()
@@ -183,6 +184,22 @@ class TestForward(unittest.TestCase):
         self.call(2, low_latency=True, shared_input_stream=self.side, w2_return_burst=True)
         self.assertEqual(self.events, [('side', 'wait', 'main'), ('side', 'quant', 3072),
                                        ('main', 'quant', 1536), ('main', 'wait', 'side'), ('main', 'launch', True)])
+
+    def test_variant_and_stage_boundaries(self):
+        for index, name in enumerate(('base', 'lut', 'pair', 'ahead', 'stripe')):
+            self.events.clear()
+            def phase(label, live):
+                self.assertIsInstance(live[0], torch.Tensor)
+                self.events.append(label)
+            self.call(2, low_latency=True, w2_variant=name, _phase=phase)
+            self.assertEqual(self.variant, index)
+            self.assertEqual(self.events[-3:], ['core', ('main', 'launch', False), 'output'])
+        for opts in (dict(w2_variant='typo'), dict(w2_variant='ahead', w2_return_burst=True)):
+            with self.assertRaises(ValueError):
+                self.call(2, low_latency=True, **opts)
+        self.buf.mma_type = 'fp8xfp8+fp8xfp8'
+        with self.assertRaises(ValueError):
+            self.call(2, low_latency=True, w2_variant='lut')
 
     def test_empty_source_still_participates(self):
         self.assertEqual(self.call(0, low_latency=True, shared_input_stream=self.side).shape, (0, 3072))

@@ -10,6 +10,8 @@ from .w2 import transform_w2a8_weights
 
 W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
+# Order is the JIT specialization ID. The default is the validated EP8 implementation.
+_W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe')
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 
 BLOCK_N = _C._mega_moe_block_n
@@ -291,7 +293,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
-                     situglu_betas: tuple[float, float] = (10.0, 10.0), w2_return_burst: bool = False) -> torch.Tensor | None:
+                     situglu_betas: tuple[float, float] = (10.0, 10.0), w2_return_burst: bool = False,
+                     w2_variant: str = 'base') -> torch.Tensor | None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     Activation defaults to the SymmBuffer configuration. For SiTUGLU the two betas
@@ -302,6 +305,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    if w2_variant not in _W2_VARIANTS or (w2_variant != 'base' and
+                                          (sym_buffer.mma_type not in _W2_FORMATS or w2_return_burst)):
+        raise ValueError('Choose one valid W2 decode variant, independently of burst')
     return _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
@@ -315,7 +321,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         sym_buffer.activation if activation is None else activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8, *situglu_betas, sym_buffer.m2_projected, w2_return_burst
+        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8, *situglu_betas, sym_buffer.m2_projected,
+        w2_return_burst, _W2_VARIANTS.index(w2_variant)
     )
 
 
@@ -326,7 +333,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                 fused_input_prepare: bool = False, activation: str | None = None,
                 situglu_betas: tuple[float, float] | None = None,
                 cumulative_local_expert_recv_stats: torch.Tensor | None = None,
-                w2_return_burst: bool = False) -> torch.Tensor:
+                w2_return_burst: bool = False, w2_variant: str = 'base', _phase=None) -> torch.Tensor:
     """Project BF16 tokens, run routed and shared experts together, and return BF16 [M,3072].
 
     down_projection is BF16 [3072,1536] in matmul order. Pass up_projection as
@@ -354,6 +361,10 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
 
     For W2 decode, w2_return_burst=True allows one extra nonblocking return
     attempt after dispatch when no epilogue progressed in this iteration.
+    w2_variant selects a compile-time AIV0 producer. 'base' preserves the
+    original pipeline. 'lut' moves shifts out of the hot loop, 'pair' also
+    batches reads, 'ahead' prefetches the next task, and 'stripe' additionally
+    prioritizes the first tile. The last four require w2_return_burst=False.
 
     To overlap shared input quantization with routed input preparation, pass a
     dedicated NPU stream on x.device created before graph capture. The current
@@ -376,6 +387,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         raise ValueError("expected BF16 x [M,3072]")
     m = x.size(0)
     w2 = sym_buffer.mma_type in _W2_FORMATS
+    if w2_variant not in _W2_VARIANTS or (w2_variant != 'base' and (not w2 or w2_return_burst)):
+        raise ValueError('Choose one valid W2 decode variant, independently of burst')
     if w2_return_burst and not w2:
         raise ValueError("w2_return_burst is only valid for W2A8")
     if w2 and (low_latency is not True or m > 4096):
@@ -443,10 +456,14 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                 _C._dynamic_mx_quant_into(x.contiguous(), sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], 1)
         if caller_stream is not None:
             caller_stream.wait_stream(shared_input_stream)
+    if _phase is not None:
+        _phase('core', (routed, routes))
     shared = fp8_fp4_mega_moe(routed, l1_weights, l2_weights, sym_buffer,
                               shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
                               activation=activation, low_latency=low_latency, situglu_betas=situglu_betas,
-                              w2_return_burst=w2_return_burst)
+                              w2_return_burst=w2_return_burst, w2_variant=w2_variant)
+    if _phase is not None:
+        _phase('output', (shared,))
     if m == 0:
         # Empty ranks still participate in dispatch and combine above.
         return torch.empty_like(x, memory_format=torch.contiguous_format)

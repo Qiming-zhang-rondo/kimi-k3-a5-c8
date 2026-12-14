@@ -1,0 +1,144 @@
+"""Compare one exact EP8 decode run. Match samples by case and alternating-order round.
+
+P50/P95 cover EP-max microseconds per replay, averaged over --repeats.
+Overall speeds pool paired ratios within a mode. Every case has equal weight.
+"""
+import argparse
+import gzip
+import itertools
+import json
+import math
+from pathlib import Path
+import re
+from statistics import median
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def positive(x):
+    return type(x) in (float, int) and math.isfinite(x) and x > 0
+
+
+def manifest(meta):
+    a = meta['args']
+    require(a['task'] == 'perf' and meta['ep'] == 8 and meta['low_latency'] is True and meta['a8'] == 'MXFP8',
+            'Expected ep8_decode.py low-latency MXFP8 perf data')
+    require(meta['weight_format'] == a['weight_format'] in ('mxfp2', 'int2') and a['transport'] in ('hccl', 'ipc'),
+            'Inconsistent format or transport')
+    # The replay check raises on mismatch but does not persist its error metric.
+    require(a.get('max_error', 0) == 0, 'Graph replay must have been checked with zero tolerance')
+    for key in ('capacity', 'samples', 'repeats'):
+        require(type(a[key]) is int and a[key] > 0, 'Invalid ' + key)
+    for key in ('sizes', 'seeds', 'patterns', 'modes'):
+        values = a[key]
+        require(isinstance(values, list) and values and len(set(values)) == len(values), 'Empty or duplicate ' + key)
+    require(all(type(m) is int and 1 <= m <= min(a['capacity'], 4096) for m in a['sizes']) and
+            all(type(seed) is int for seed in a['seeds']), 'Invalid sizes or seeds')
+    require(set(a['patterns']) <= {'uniform', 'hot', 'zero', 'sparse'} and
+            set(a['modes']) <= {'stream', 'serial', 'fused'}, 'Unexpected pattern or mode')
+    variants = a.get('variants', [])
+    require(isinstance(variants, list) and type(a['compare_burst']) is bool, 'Invalid variant selection')
+    variants = variants + (['burst'] if a['compare_burst'] else [])
+    require(len(variants) == len(set(variants)) and
+            all(re.fullmatch('[a-z][a-z0-9_]{0,23}', v) for v in variants), 'Invalid or duplicate variant')
+    prefixes = ['w8', 'w2'] + ['w2_' + v for v in variants]
+    labels = [p + '_' + mode for mode in a['modes'] for p in prefixes]
+    cases = set(itertools.product(a['sizes'], a['seeds'], a['patterns']))
+    return labels, cases
+
+
+def metrics(times):
+    graph = {}
+    for label, values in times.items():
+        row = dict(p50_us=median(values), p95_us=sorted(values)[math.ceil(len(values) * .95) - 1])
+        graph[label] = row
+        if label.startswith('w8_'):
+            continue
+        mode = label.rsplit('_', 1)[1]
+        for base in ('w8_' + mode, 'w2_' + mode):
+            if base == label:
+                continue
+            ratios = [b / v for b, v in zip(times[base], values)]
+            require(all(map(positive, ratios)), 'Invalid paired ratio')
+            wins = sum(x > 1 for x in ratios)
+            row['vs_' + base] = dict(pairs=len(ratios), median_speedup=median(ratios), wins=wins,
+                                     win_rate=wins / len(ratios), ge_1p2x=sum(x >= 1.2 for x in ratios),
+                                     ge_1p5x=sum(x >= 1.5 for x in ratios))
+    return graph
+
+
+def compare(data):
+    a = data['meta']['args']
+    labels, expected = manifest(data['meta'])
+    pooled = {k: [] for k in labels}
+    cases = []
+    for record in data['records']:
+        size, seed, pattern = key = record['size'], record['seed'], record['pattern']
+        require(type(size) is int and type(seed) is int and key in expected, 'Unexpected or duplicate case')
+        expected.remove(key)
+        graph, accuracy = record['graph'], record['precision']
+        require(graph.keys() == accuracy.keys() == pooled.keys(), 'Missing or mixed candidates')
+        times = {}
+        for label in labels:
+            check = accuracy[label]
+            err = check['max_row_error']
+            require(check['exact'] is True and type(err) in (float, int) and err == 0, 'Non-exact output for ' + label)
+            values = graph[label]['ep_max_us']
+            require(isinstance(values, list) and len(values) == a['samples'] and all(map(positive, values)),
+                    'Missing, unpaired or invalid samples for ' + label)
+            pooled[label].extend(values)
+            times[label] = values
+        checked = metrics(times)
+        for label in labels:
+            for field in ('p50_us', 'p95_us'):
+                if field in graph[label]:
+                    value = graph[label][field]
+                    require(positive(value) and math.isclose(value, checked[label][field]), 'Inconsistent latency summary')
+        cases.append(dict(size=size, seed=seed, pattern=pattern, graph=checked))
+    require(not expected, 'Missing declared cases')
+    overall = metrics(pooled)
+    for label, row in overall.items():
+        for ref, stats in row.items():
+            if not ref.startswith('vs_'):
+                continue
+            cells = [c['graph'][label][ref]['median_speedup'] for c in cases]
+            stats.update(cases_ge_1p2x=sum(x >= 1.2 for x in cells), cases_ge_1p5x=sum(x >= 1.5 for x in cells),
+                         regressions=[dict(size=c['size'], seed=c['seed'], pattern=c['pattern'], speedup=x)
+                                      for c, x in zip(cases, cells) if x < 1])
+    return dict(ep=8, exact=True, overall=overall, cases=cases,
+                **{k: a[k] for k in ('capacity', 'weight_format', 'transport', 'samples', 'repeats')})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('input', type=Path)
+    parser.add_argument('--output', type=Path)
+    args = parser.parse_args()
+    out = args.output or args.input.with_suffix('.summary.json')
+    try:
+        require(args.input.resolve() != out.resolve(), 'Choose an output distinct from the input')
+        reader = gzip.open if args.input.suffix == '.gz' else open
+        with reader(args.input, 'rt', encoding='utf-8') as f:
+            result = compare(json.load(f))
+        payload = json.dumps(result, indent=2, allow_nan=False)
+        out.write_text(payload + '\n')
+    except OSError:
+        parser.error('Could not read the input or write the summary')
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        parser.error(str(exc) if type(exc) is ValueError else 'Malformed or incomplete perf JSON')
+    n = len(result['cases'])
+    print(f'{n} exact cases / {result["samples"]} rounds / {result["repeats"]} replays per round')
+    for label, row in result['overall'].items():
+        for ref, stats in row.items():
+            if ref.startswith('vs_'):
+                print(f'{label} ({row["p50_us"]:.2f}/{row["p95_us"]:.2f} us P50/P95) vs {ref[3:]}: '
+                      f'{stats["median_speedup"]:.3f}x, wins {stats["win_rate"]:.1%}, '
+                      f'>=1.2x {stats["cases_ge_1p2x"]}/{n}, >=1.5x {stats["cases_ge_1p5x"]}/{n}, '
+                      f'regressions {len(stats["regressions"])}/{n}')
+
+
+if __name__ == '__main__':
+    main()

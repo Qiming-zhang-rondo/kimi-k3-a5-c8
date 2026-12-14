@@ -464,14 +464,18 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     }
 }
 
-// The two routed projections have identical K. Three compressed tiles can
-// be in flight while Vector and MTE3 alternate two expanded NZ buffers.
+// The two routed projections have identical K. Variants 0/1 stream 3x16 KiB.
+// Variants 2/3/4 stage a full 96 KiB stripe in three independently owned
+// regions. All use double-buffered 64 KiB NZ tiles and the same L1B events.
 // Only the paired AIC consumes L1B. Shared GEMMs fetch W8 directly and the
 // AIV1 epilogue advances dispatch and return traffic independently.
-template <const auto& kWorkspace, bool kBalanceDecodeRows>
+template <const auto& kWorkspace, bool kBalanceDecodeRows, uint32_t kVariant = 0>
 __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens,
                                                uint32_t num_routed_m_blocks, const layout::Weights& weights,
                                                uint32_t core_idx) {
+    static_assert(kVariant <= 4);
+    constexpr bool kGrouped = kVariant >= 2;
+    constexpr bool kLookahead = kVariant >= 3;
     constexpr auto& cfg = kWorkspace.config;
     constexpr uint32_t kK = cfg.hidden;
     constexpr uint32_t kTiles = kK / BLOCK_K, kPackedStages = 3, kNZStages = 2;
@@ -480,7 +484,7 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     static_assert(kTiles == 6 and kTiles % kPackedStages == 0 and kTiles % kNZStages == 0);
     static_assert(kTiles % kNumL1BStages == 0);
     constexpr ub_ptr<uint8_t> packed(1, kPackedBytes);
-    constexpr ub_ptr<uint8_t> nz(1, BLOCK_N * BLOCK_K, packed.offset(kPackedStages));
+    constexpr ub_ptr<uint8_t> nz(1, BLOCK_N * BLOCK_K, packed.offset(kGrouped ? kTiles : kPackedStages));
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
     static_assert(nz.offset(kNZStages) <= UBSizeBytes, "W2 decode staging exceeds UB");
 
@@ -495,12 +499,13 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     // and Linear1 lookahead as AIC/AIV1, including the M=64/65 boundary.
     sched::LinearTaskState schedule{{0, 0, ~0u, ~0u}};
     sched::ExpertCursor<kWorkspace, true, kBalanceDecodeRows> cursors[2]{};
-    while (true) {
+    asc_load_l2_cache_mode hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+    const auto next_stripe = [&]() __aicore__ -> __gm__ uint8_t* {
         sched::BlockPhase phase;
         const auto task = sched::take_linear_task<kWorkspace, true, false, kBalanceDecodeRows>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, phase);
         if (phase == sched::BlockPhase::kDone)
-            break;
+            return nullptr;
         const bool first = phase == sched::BlockPhase::kLinear1;
         const uint32_t n_blocks = first ? cfg.get_num_linear1_n_blocks() : cfg.get_num_linear2_n_blocks();
         const uint32_t block = task / n_blocks;
@@ -509,30 +514,87 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
         const uint64_t stripe = static_cast<uint64_t>(cursor.local_expert_idx) * n_blocks + task % n_blocks;
         auto src = const_cast<__gm__ uint8_t*>((first ? weights.l1.data : weights.l2.data) +
                                               stripe * kTiles * kPackedBytes);
-        const auto hint = block + 1 < cursor.pool_block_end ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM :
+        hint = block + 1 < cursor.pool_block_end ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM :
             (cursor.num_expert_m_blocks > 1 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP);
-        const auto prefetch = [&](uint32_t tile) __aicore__ {
-            const uint32_t slot = tile % kPackedStages;
-            wait<PIPE_V, PIPE_MTE2>(packed_empty, slot);
-            copy_gm_to_ub(packed[slot], src + tile * kPackedBytes, kPackedBytes, hint);
-            notify<PIPE_MTE2, PIPE_V>(packed_full, slot);
+        return src;
+    };
+
+    auto src = next_stripe();
+    if constexpr (!kGrouped) {
+        while (src != nullptr) {
+            const auto prefetch = [&](uint32_t tile) __aicore__ {
+                const uint32_t slot = tile % kPackedStages;
+                wait<PIPE_V, PIPE_MTE2>(packed_empty, slot);
+                copy_gm_to_ub(packed[slot], src + tile * kPackedBytes, kPackedBytes, hint);
+                notify<PIPE_MTE2, PIPE_V>(packed_full, slot);
+            };
+            for (uint32_t tile = 0; tile < kPackedStages; ++tile)
+                prefetch(tile);
+            for (uint32_t tile = 0; tile < kTiles; ++tile) {
+                const uint32_t p = tile % kPackedStages, z = tile % kNZStages, b = tile % kNumL1BStages;
+                wait<PIPE_MTE2, PIPE_V>(packed_full, p);
+                wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+                vf_unpack_w2_nz<BLOCK_N * BLOCK_K, cfg.w2_lut, kVariant == 1>(packed[p].ptr(), nz[z].ptr());
+                notify<PIPE_V, PIPE_MTE2>(packed_empty, p);
+                notify<PIPE_V, PIPE_MTE3>(kNZFull, z);
+                if (tile + kPackedStages < kTiles)
+                    prefetch(tile + kPackedStages);
+                wait<PIPE_V, PIPE_MTE3>(kNZFull, z);
+                wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, b);
+                asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz[z].ptr(), BLOCK_K / get_frac_k<uint8_t>(), BLOCK_N, 0, 0);
+                notify_intra_block<PIPE_MTE3, 0>(kL1BFull, b);
+                notify<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+            }
+            src = next_stripe();
+        }
+    } else {
+        // Pair: 2+2+2 tiles. Stripe: 1+2+3 tiles to expose the first tile
+        // after only 16 KiB. The four-argument copy uses dst.shape_n for
+        // the byte count, so the UB view must span the entire group.
+        const auto begin = [](uint32_t g) __aicore__ {
+            return kVariant == 4 ? (g * (g + 1) / 2) : (2 * g);
         };
-        for (uint32_t tile = 0; tile < kPackedStages; ++tile)
-            prefetch(tile);
-        for (uint32_t tile = 0; tile < kTiles; ++tile) {
-            const uint32_t p = tile % kPackedStages, z = tile % kNZStages, b = tile % kNumL1BStages;
-            wait<PIPE_MTE2, PIPE_V>(packed_full, p);
-            wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
-            vf_unpack_w2_nz<BLOCK_N * BLOCK_K, cfg.w2_lut>(packed[p].ptr(), nz[z].ptr());
-            notify<PIPE_V, PIPE_MTE2>(packed_empty, p);
-            notify<PIPE_V, PIPE_MTE3>(kNZFull, z);
-            if (tile + kPackedStages < kTiles)
-                prefetch(tile + kPackedStages);
-            wait<PIPE_V, PIPE_MTE3>(kNZFull, z);
-            wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, b);
-            asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz[z].ptr(), BLOCK_K / get_frac_k<uint8_t>(), BLOCK_N, 0, 0);
-            notify_intra_block<PIPE_MTE3, 0>(kL1BFull, b);
-            notify<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+        const auto prefetch = [&](uint32_t g) __aicore__ {
+            const uint32_t bytes = (begin(g + 1) - begin(g)) * kPackedBytes;
+            const uint32_t offset = begin(g) * kPackedBytes;
+            wait<PIPE_V, PIPE_MTE2>(packed_empty, g);
+            copy_gm_to_ub(ub_ptr<uint8_t>(1, bytes, offset), src + offset, bytes, hint);
+            notify<PIPE_MTE2, PIPE_V>(packed_full, g);
+        };
+        if (src != nullptr)
+            for (uint32_t g = 0; g < kPackedStages; ++g)
+                prefetch(g);
+        while (src != nullptr) {
+            for (uint32_t g = 0; g < kPackedStages; ++g) {
+                wait<PIPE_MTE2, PIPE_V>(packed_full, g);
+                for (uint32_t tile = begin(g); tile < begin(g + 1); ++tile) {
+                    const uint32_t z = tile % kNZStages, b = tile % kNumL1BStages;
+                    wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+                    vf_unpack_w2_nz<BLOCK_N * BLOCK_K, cfg.w2_lut, true>(packed[tile].ptr(), nz[z].ptr());
+                    notify<PIPE_V, PIPE_MTE3>(kNZFull, z);
+                    wait<PIPE_V, PIPE_MTE3>(kNZFull, z);
+                    wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, b);
+                    asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz[z].ptr(),
+                                   BLOCK_K / get_frac_k<uint8_t>(), BLOCK_N, 0, 0);
+                    notify_intra_block<PIPE_MTE3, 0>(kL1BFull, b);
+                    notify<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+                }
+                // Vector has consumed this entire region. MTE3 only touches
+                // NZ. Refill the released region while the other two drain.
+                notify<PIPE_V, PIPE_MTE2>(packed_empty, g);
+                if constexpr (kLookahead) {
+                    if (g == 0)
+                        src = next_stripe();
+                    if (src != nullptr)
+                        prefetch(g);
+                }
+            }
+            if constexpr (!kLookahead) {
+                src = next_stripe();
+                if (src != nullptr)
+                    for (uint32_t g = 0; g < kPackedStages; ++g)
+                        prefetch(g);
+            }
         }
     }
     // Final Combine aliases UB. Retire even the last asynchronous NZ reads.
@@ -1662,7 +1724,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
-          bool kBalanceDecodeRows = false, bool kPeerReturn = false, uint32_t kW2Lut = 0, bool kW2ReturnBurst = false>
+          bool kBalanceDecodeRows = false, bool kPeerReturn = false, uint32_t kW2Lut = 0, bool kW2ReturnBurst = false, uint32_t kW2Variant = 0>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
@@ -1673,6 +1735,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr bool kRoutedW2A8 = kW2Lut != 0;
     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
+    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 4));
     static_assert(not kRoutedW2A8 or (kM2Projected and kLowLatency and kNumRanks == 8 and kNumExperts == 512 and
                   kNumTopk == 12 and kNumSharedExperts == 1 and kHidden == 1536 and kIntermediateHidden == 1536 and
                   not kRMSNorm and not kRoutedW8A8 and not kLinear1FP4 and not kLinear2FP4 and not kSharedW8A8));
@@ -1748,7 +1811,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, true>(
                 buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
         if constexpr (kRoutedW2A8)
-            aiv0_w2_decode_pipeline<kWorkspace, kBalanceDecodeRows>(buffer, num_tokens, num_routed_m_blocks, weights, core_idx);
+            aiv0_w2_decode_pipeline<kWorkspace, kBalanceDecodeRows, kW2Variant>(buffer, num_tokens, num_routed_m_blocks, weights, core_idx);
         else if constexpr (not kDirectRoutedFP4 and not kRoutedW8A8)
             aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
         if constexpr (kLowLatency) {
