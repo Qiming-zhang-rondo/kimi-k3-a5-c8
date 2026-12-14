@@ -109,9 +109,9 @@ def _load_kernel():
         left_empty = (ls == 0.0) & (lm == float("-inf"))
         right_empty = (rs == 0.0) & (rm == float("-inf"))
         if HAS_LEFT_PRESENT:
-            left_empty = ~tl.load(LEFT_PRESENT + row // H)
+            left_empty = tl.load(LEFT_PRESENT + row // H) == 0
         if HAS_RIGHT_PRESENT:
-            right_empty = ~tl.load(RIGHT_PRESENT + row // H)
+            right_empty = tl.load(RIGHT_PRESENT + row // H) == 0
         both_empty = left_empty & right_empty
 
         # Presence-masked dummy rows are ignored. Every other malformed state

@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -32,8 +33,18 @@ class Bf16HotLauncherTests(unittest.TestCase):
         self.assertIn("/" + "a"*40 + "/kv-native-twopass/hotkv/", url)
         return io.BytesIO(self.payload[url.rsplit("/",1)[-1]])
 
-    def test_published_manifest_matches_runtime_files(self):
-        self.assertEqual(launcher.FILES, self.hashes)
+    def test_published_manifest_matches_pinned_runtime(self):
+        # This launcher downloads its pinned release, never the current working tree.
+        # Validate the exact sources fetched by the launcher even on a GLM branch.
+        if not (LAUNCHER_ROOT / ".git").exists():
+            self.assertEqual(launcher.FILES, self.hashes)
+            return
+        hashes = {}
+        for name in self.payload:
+            spec = f"{launcher.PAYLOAD_COMMIT}:kv-native-twopass/hotkv/{name}"
+            data = subprocess.check_output(["git", "show", spec], cwd=LAUNCHER_ROOT)
+            hashes[name] = hashlib.sha256(data).hexdigest()
+        self.assertEqual(launcher.FILES, hashes)
 
     def test_verified_download_selftest_and_isolated_output(self):
         with mock.patch.object(launcher,"PAYLOAD_COMMIT","a"*40), \

@@ -348,6 +348,13 @@ class TestActualKernelBody(unittest.TestCase):
         np.testing.assert_array_equal(output[1], left[0][1])
         self.assertTrue(np.array_equal(output[2], np.zeros_like(output[2])))
 
+    def test_byte_presence_is_a_predicate_even_when_both_present(self):
+        left, right = make_states()
+        cp = np.array([1, 0, 1], np.uint8)
+        hp = np.array([1, 1, 0], np.uint8)
+        expected = self.execute(left, right, cp.astype(bool), hp.astype(bool))
+        np.testing.assert_array_equal(self.execute(left, right, cp, hp), expected)
+
     def test_present_true_rejects_native_empty_sentinel(self):
         for side in (0, 1):
             with self.subTest(side=side):

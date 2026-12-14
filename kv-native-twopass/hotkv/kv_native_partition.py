@@ -116,7 +116,7 @@ def _load_kernel():
         position = tl.load(POSITIONS + row).to(tl.int64)
         visible = (lane < S) & (key >= 0) & (key.to(tl.int64) <= position)
         recent = visible & (key.to(tl.int64) > position - WINDOW)
-        old = visible & ~recent
+        old = visible & (recent == 0)
         if PACKED_SCAN:
             encoded = visible.to(tl.int32) + (recent.to(tl.int32) << PACKED_SHIFT)
             prefix = tl.cumsum(encoded, 0)
