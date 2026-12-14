@@ -26,12 +26,42 @@ class ScheduleTests(unittest.TestCase):
         modes = ["installed_W0"] + [m + "_S4" for m in ("A", "B", *SERIAL, *DUAL)]
         pairs = list(run.comparisons(modes, None))
         self.assertIn(("Bfull_S4", "Bearly_S4", ("pipeline",)), pairs)
+        self.assertIn(("Bfull_S4", "A_S4", ("pipeline",)), pairs)
+        self.assertIn(("Bfull_S4", "Bdirect_S4", ("pipeline",)), pairs)
         self.assertIn(("Bdual_S4", "Bstore_S4", ("pipeline",)), pairs)
         self.assertIn(("Bearly_S4", "Bstore_S4", run.SCOPES), pairs)
         for n in ("2", "4"):
             modes = [m + "_S" + n for m in ("B", *COMM)]
             self.assertEqual(list(run.comparisons(modes, object())),
                              [(name, modes[1], ("pipeline",)) for name in modes[2:]])
+
+
+    def test_report_distinguishes_paired_delta_from_ratio(self):
+        variant = NS(metadata={})
+        inputs = NS(variants=dict.fromkeys("AB", variant), scale=.01, metadata={})
+        args = NS(device="npu:0", splits=(4,), skip_installed=True, warmup=1,
+                  iterations=2, repeats=2, timing="graph")
+        entry = {}
+        def checked(t, reader, inputs, hits, item, warmup):
+            item.update(status="VALIDATED", vs_bf16=dict(relative_l2=.1), vs_decoded=dict(relative_l2=.001))
+            return dict.fromkeys(run.SCOPES, object())
+        def paired(*a, **kw):
+            return dict(rounds=[dict(baseline_us=18, candidate_us=17),
+                                dict(baseline_us=22, candidate_us=19)],
+                        median_paired_ratio=.904, wins=2, baseline_p50_us=20, candidate_p50_us=18,
+                        candidate_p95_us=19)
+        with patch.object(run, "AscendInputs", return_value=inputs), \
+                patch.object(run, "identity", return_value="digest"), \
+                patch.object(run, "hot_stats", return_value=dict(recent_selected_per_row=[1]*4, recent_selected_mean=1)), \
+                patch.object(run.Reader, "__init__", lambda self, *a: setattr(self, "variant", variant)), \
+                patch.object(run.Reader, "check_faults"), patch.object(run, "validate", side_effect=checked), \
+                patch.object(run.graphs, "paired", side_effect=paired):
+            run.run_case(None, None, dict(source_kind="synthetic", selection_source="uniform"), args, entry, lambda: None)
+        self.assertEqual(entry["paired"]["B_S4_vs_A_S4"]["pipeline"]["median_paired_saved_us"], 2)
+        entry["rope_dim"] = 64
+        summary = run.summary(dict(cases=[entry])).strip().splitlines()
+        self.assertEqual(len(set(len(row.split("\t")) for row in summary)), 1)
+        self.assertEqual(summary[-1].split("\t")[-1], "2.0")
 
 
 class Device:

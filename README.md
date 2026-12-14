@@ -1,6 +1,76 @@
 # GLM Recent-128 · Ascend 950DT 单遍读取实验
 
-## 本版能验证什么
+## B 版优化与通信重叠实验
+
+这一轮只优化 B，历史用 MXFP4，最近 128 个位置命中时读原始 BF16 KV，各查询保留原始 TopK。旧分支的 A5 记录为 B 读取 48.99 µs、含写入 60.56 µs。记录标为 K4096，而旧入口固定 K8192，必须同轮复测两个长度。两个旧 P50 相差 11.57 µs，不能直接当成可隐藏的时间。本轮只有主机验证，尚无设备加速数据。
+
+### 单卡先测
+
+以下示例假定已分配且空闲的内网卡为逻辑 0、物理 0。默认通过 NPU Graph 验证精度，指定 `--timing graph` 后才配对计时。
+
+```bash
+bash run-glm-ascendc.sh 0 0 --b-suite overlap --keys 8192 --timing graph --hits uniform,128,legacy,0
+bash run-glm-ascendc.sh 0 0 --b-suite overlap --keys 4096 --timing graph --hits uniform,128,legacy,0
+```
+
+默认 4 分片，依次跑 R64 和逻辑 R0。`uniform` 用随机可见位置，`128` 把 128 个热行打散，`legacy` 用有序的连续热行，`0` 只命中历史 KV。实采输入改用 `--input capture.npz`，长度匹配 `--keys`，不加 `--hits`。每次生成独立目录。
+
+| 版本 | 变化 | 同轮重点对照 |
+|---|---|---|
+| A、B | 原纯 C4 和原 C4 + BF16 | 记录当前机器的真实基线 |
+| Bstore | 4 行 BF16 KV、RoPE、位置和 epoch 用一次 Ascend C 调用发布，C4 用连续写回 | 与 B 比整条链路 |
+| Bearly | 在 Bstore 上合并元数据等待，提前发起热行 DMA，冷行向量反量化可与之重叠 | 与 Bstore 比 read |
+| Bdirect | 使用 Bearly 读取，单流直接打包到目标 C4 页 | 与 Bearly 比少一次缓存拷贝的影响 |
+| Bdual | 与 Bstore 同样的工作，C4 打包移到辅流 | 与 Bstore 比双流收益 |
+| Bfull | 与 Bearly 同样的工作，C4 打包移到辅流 | 与 Bearly 比重叠收益，与 Bdirect、B、A 比实用价值 |
+
+```text
+Bfull  当前 4 行 BF16 KV 已就绪
+       主流   ├─ 发布 BF16 热环 ── 单遍 Attention ── FP32 分片归并 ──┐
+       辅流   └─ MXFP4 量化 ── 打包到私有区 ────────────────────────┤
+       主流                                                        └─ 写回 4 行 C4
+```
+
+单流和双流使用相同输入、页表、量化器及缓存格式。每个查询能看到的新行都落在自己的 128 窗口内。辅流只写私有暂存区，主流等读、写两侧结束后才提交 C4。该方案只覆盖单请求、单 bank、容量 256、4 行有效连续尾部、K 为 4096 或 8192 的私有缓存。其他流或 KV connector 提前读取新 C4 行会破坏前提，接框架必须把可见性通知放在提交之后。脚本不修改框架、已安装算子或服务。
+
+[热环写入](experimental/single_pass/glm_b_store.asc) 将 4 行共 4672 字节按载荷、标签顺序发布。[读取入口](experimental/single_pass/glm_b_early.asc) 记录命中行，减少稀疏命中时的扫描。连续且全热的 32 行可把 RoPE 的 DataCopyPad 从 32 条合成 4 条，字节量不变。混合、跨环和乱序都保留逐热行搬运。数据搬运与向量计算的同步仍然分别保留。减少指令不保证加速。
+
+### 跨卡单独测
+
+旧框架 [NativeProducer](https://github.com/Qiming-zhang-rondo/kimi-k3-a5-c8/blob/91bab1db7e36aab76df7332ca34aff1392a7bee7/framework_integration/sfa_recent128/native_runtime.py#L57-L61) 的普通 TP 已有完整 KV。仅在 DSACP 且 TP 大于 1 时，[BF16 热环汇聚](https://github.com/Qiming-zhang-rondo/kimi-k3-a5-c8/blob/91bab1db7e36aab76df7332ca34aff1392a7bee7/framework_integration/sfa_recent128/native_cp.py#L213-L232) 才有额外的跨卡通信。下面是独立 HCCL 实验，按 rank 切分新增的 4 行 KV，每卡重复执行相同 Q4。不能据此推算实际 DSACP 的本地查询分配、框架调度或整模吞吐。
+
+```bash
+bash run-glm-ascendc.sh tp 0,1 --b-suite overlap --keys 8192 --timing graph --hits uniform,128
+```
+
+只对已明确分配且确认空闲的同机两卡或四卡运行。映射非默认时，现有容器的 `ASCEND_RT_VISIBLE_DEVICES` 必须与传入物理卡清单顺序完全一致。默认 HBM 占用上限 2048 MiB。若内网设备已确认有系统预留，可用 `GLM_IDLE_HBM_MB` 指定已核实的空载值，上限 8192 MiB。超过 2048 MiB 必须同时有明确的空进程提示。健康、利用率、进程和剩余 HBM 检查始终生效。
+
+| 版本 | 通信与计算顺序 |
+|---|---|
+| Bcomm | 汇聚 BF16 并等待，本地打包 C4，汇聚 C4 并等待，再写热环、读 Attention 和提交冷缓存 |
+| Bhide | 汇聚 BF16 时打包本地 C4，汇聚 C4 时写热环并读 Attention，提交前等待完成 |
+| Bone | 仅汇聚 BF16，每卡用刚写入热环的连续数据重新打包 4 行 C4，省去第二次集合通信 |
+
+前两组通信顺序、字节数、计算和数据一致，两个 AllGather 的完整输出分别为 4608 和 1600 字节。Bone 的计算量变化，单独看总时间。每个 rank 在 `results/rankN/` 输出结果，配对计时按每轮每一侧的最慢卡统计，跨卡检查在计时外。不同 rank 的输入、动态库和配置必须一致。
+
+### 判断收益与回退
+
+先查 `results.json` 的状态，再看 `summary.tsv`。B 候选与同分片原 B 的输出、Graph 与 eager 的输出，整体和最差查询的相对 L2 都须不超过 0.1%。另核对解码参考、旧 epoch 拒绝、破坏暂存与目标槽后重放、缓存逐字节恢复。任一候选失败即停止该 case，不发布其计时。双流或 HCCL 捕获不受支持时也不改用 eager 计时。
+
+- `median_saved_us` 是每轮基线减候选再取中位数，正值表示节省时间。优先读 pipeline，再对照 P95、胜场与不同热命中分布。双流若慢于 Bdirect，保留单流更合适。
+- 用实际设备时间线确认通信掩盖。对同一 rank 的单次完整回放，选定设备侧 HCCL 和计算轨道，必要时用名称过滤掉同步、等待和无关事件。以下数字仅示范参数，替换为实际导出 JSON 的值。
+- `--b-suite serial` 只测单流候选。省略 `--b-suite` 回到原 A/B/C。原始版本保留在 `glm/recent128-ascendc-1214`。本轮调度代码见 [glm_b_overlap.py](kv-native-twopass/hotkv/glm_b_overlap.py)。
+
+```bash
+python3 kv-native-twopass/hotkv/glm_b_trace.py trace.json --pid 42 \
+  --hccl-tids 5,6 --compute-tids 7,8 --start-us 1000 --end-us 1100
+```
+
+工具只读取 Chrome JSON 中的 X 事件，各类区间先去重，再算交集。`hccl_overlap_fraction` 是通信时间中与计算重叠的比例。`exposed_hccl_us` 是没有与所选计算重叠的通信时长。两者都不能替代 Graph 的端到端配对结果。不要选择 CPU 发射轨道。
+
+---
+
+## 原 A/B/C 对照
 
 在原始 TopK 上比较最近 128 个 token 的三种读取方式。三组共用输入、页表、历史 C4 字节和 softmax scale，FP8 热行直接从原始 BF16 KV 量化。每个查询按自己的绝对位置判断窗口。测量时固定输入，四个查询行全部有效。
 
@@ -9,7 +79,7 @@
 | installed_W0 | MXFP4 | MXFP4 | 已安装的 cloud_ops_turbo 单遍基线 |
 | A | MXFP4 | MXFP4 | 相同 NoPack 和 Split-KV 调度下的纯 C4 基线 |
 | B | MXFP4 | BF16 | 热环精度对照 |
-| C | MXFP4 | E4M3FN，每 128 维一个 FP32 scale | 目标方案 |
+| C | MXFP4 | E4M3FN，每 128 维一个 FP32 scale | FP8 独立对照 |
 
 设备侧统一指定 C4 E2M1、E8M0、32 维分块、rint、`scale_alg=2`、`dst_type_max=7.0`。不支持该配方时直接报告错误。B1、KV8192、Q4、64 头、D512、TopK2048、Tile128。R0 保留原始 scale，物理 RoPE 槽补零到 64 维。该结果只能说明逻辑 NoPE 行为，不能估算去掉 RoPE 存储和计算后的速度。
 
@@ -34,7 +104,7 @@ bash run-glm-ascendc.sh 0 0 --input /path/to/capture.npz --timing graph
 1. 先看每个 case 的 status。精度不通过时停止该次运行，失败 case 不发布性能数据。
 2. L2_decoded 检查内核输出与实际缓存字节解码后 FP64 参考的一致性。整体和最差查询的相对 L2 都须不超过 1%。L2_BF16 衡量与原始 BF16 输入的 FP64 参考之差，含量化损失。
 3. 对每组故意将 epoch 置为失效，逐查询核对命中告警。恢复后检查无告警。Graph 先回放四次，再破坏输出、部分和及当前写入槽，验证回放确实执行并恢复所有目标字节。回放与 eager 整体和逐查询误差门限为 0.1%。
-4. read 包括读取、Attention 和必要的分片归并。pipeline 还包含当前四个 token 的量化、打包、写缓存及热环标签。两者均不含初始缓存构建、Q 投影、TopK 选择、服务调度。外部 W0 用预先合并的 Q，A/B/C 从两份 Q 直接读，均无计时区内的 Q 拼接。写入由 torch_npu 原生量化和张量操作组成，尚未融合成单一写算子。
+4. read 包括读取、Attention 和必要的分片归并。pipeline 还包含当前四个 token 的量化、打包、写缓存及热环标签。两者均不含初始缓存构建、Q 投影、TopK 选择、服务调度。外部 W0 用预先合并的 Q，A/B/C 从两份 Q 直接读，均无计时区内的 Q 拼接。原 A/B/C 写入由 torch_npu 原生量化和张量操作组成。
 5. 每对 AB/BA 交替计时。每轮用 NPU Event 测多次 Graph 回放的平均耗时，P50/P95 为各轮均值的分位数。median_ratio 是同轮候选耗时除以基线耗时的中位数。记录输入与动态库 SHA256、命中数和热区 softmax 质量，按实验条件分别比较。
 
 ## 实现与回退
@@ -46,7 +116,7 @@ bash run-glm-ascendc.sh 0 0 --input /path/to/capture.npz --timing graph
 
 ## 本地证据及边界
 
-[CPU 回放记录](evidence/glm_ascend_cpu_replay.json) 共 36 组通过。使用近似 MXFP4、PyTorch CPU E4M3FN 和 FP32 在线 softmax。原生 CANN 的 alg2_max7 精度、Ascend C 设备编译和 A5 计时均待内网验证。以下为同一合成输入下 4 分片输出相对原始 BF16 数学参考的 L2。
+[CPU 回放记录](evidence/glm_ascend_cpu_replay.json) 共 36 组通过。使用近似 MXFP4、PyTorch CPU E4M3FN 和 FP32 在线 softmax。本轮 B 候选的 Ascend C 设备编译、精度和 A5 计时均待内网验证。以下为同一合成输入下 4 分片输出相对原始 BF16 数学参考的 L2。
 
 | 逻辑 RoPE | 每行热命中数 | A | B | C |
 |---|---|---:|---:|---:|

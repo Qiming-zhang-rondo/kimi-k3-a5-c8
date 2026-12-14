@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+from statistics import median
 import subprocess
 import sys
 import traceback
@@ -105,6 +106,7 @@ def comparisons(readers, team):
             if mode == "Bearly":
                 yield name, "Bstore_" + split, SCOPES
             if mode in ("Bdirect", "Bfull"):
+                yield name, "A_" + split, ("pipeline",)
                 other = "Bearly_" if mode == "Bdirect" else "Bdirect_"
                 yield name, other + split, ("pipeline",)
             if mode in DUAL:
@@ -169,6 +171,9 @@ def run_case(t, lib, data, args, entry, save):
                 pair[scope] = graphs.paired(t, lhs, rhs, iterations=args.iterations, repeats=args.repeats)
             else:
                 pair[scope] = team.paired(graphs, lhs, rhs, args.iterations, args.repeats)
+            # Keep paired latency deltas separate from actual overlap in a trace.
+            pair[scope]["median_paired_saved_us"] = median(
+                r["baseline_us"] - r["candidate_us"] for r in pair[scope]["rounds"])
     for reader in readers.values():
         if isinstance(reader, Reader):
             reader.check_faults()
@@ -178,7 +183,7 @@ def run_case(t, lib, data, args, entry, save):
 
 
 def summary(report):
-    lines = ["R\tmean_hits\tcase\tstatus\treader\tL2_BF16\tL2_decoded\tbaseline\tscope\tbase_P50_us\tP50_us\tP95_us\tmedian_ratio\twins"]
+    lines = ["R\tmean_hits\tcase\tstatus\treader\tL2_BF16\tL2_decoded\tbaseline\tscope\tbase_P50_us\tP50_us\tP95_us\tmedian_ratio\twins\tmedian_saved_us"]
     for i, case in enumerate(report["cases"]):
         for name, item in case.get("results", {}).items():
             prefix = [case["rope_dim"], case["hot"]["recent_selected_mean"], i,
@@ -191,8 +196,9 @@ def summary(report):
                 if name == cand:
                     for scope, data in pair.items():
                         rows.append([base, scope, data["baseline_p50_us"], data["candidate_p50_us"],
-                                     data["candidate_p95_us"], data["median_paired_ratio"], data["wins"]])
-            for row in rows or [["-"] * 7]:
+                                     data["candidate_p95_us"], data["median_paired_ratio"], data["wins"],
+                                     data.get("median_paired_saved_us", "-")])
+            for row in rows or [["-"] * 8]:
                 lines.append("\t".join(map(str, prefix + row)))
     return "\n".join(lines) + "\n"
 
