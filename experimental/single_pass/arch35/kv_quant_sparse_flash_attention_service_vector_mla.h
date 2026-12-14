@@ -75,6 +75,13 @@ using namespace matmul;
 
 namespace BaseApi {
 
+// Per-row UB destination distance. Keep packed400 unchanged in GM. In
+// the FP8 TU each hot row owns the same slot as the skipped cold row.
+// 512 E4M3FN + 4 float scales + 16 padding = 17 aligned blocks.
+static constexpr uint32_t kGlmRowBytes = GLM_FP8_RECENT ? 544 : 416;
+static constexpr uint32_t kGlmRowBlocks = kGlmRowBytes / 32;
+static_assert(kGlmRowBytes <= QSFA_RECENT_INPUT_ROW_BYTES, "short gather buffer");
+
 TEMPLATES_DEF
 class Recent128QSFAVectorService {
 public:
@@ -133,7 +140,11 @@ public:
         if (!recentEnabled) {
             return;
         }
+#if GLM_FP8_RECENT
+        recentFp8Gm.SetGlobalBuffer((__gm__ KV_T *)hotLatent);
+#else
         recentLatentGm.SetGlobalBuffer((__gm__ Q_T *)hotLatent);
+#endif
         recentRopeGm.SetGlobalBuffer((__gm__ Q_T *)hotRope);
         recentTagsGm.SetGlobalBuffer((__gm__ int64_t *)ringTags);
         recentPositionsGm.SetGlobalBuffer((__gm__ int64_t *)queryPositions);
@@ -279,7 +290,17 @@ private:
     bool recentEnabled = false;
     int64_t recentRingCapacity = 0;
     int64_t recentWindow = 0;
+#if GLM_FP8_RECENT
+    GlobalTensor<KV_T> recentFp8Gm;
+    __aicore__ inline void StageFp8(LocalTensor<KV_T> tile, int64_t row, int64_t slot)
+    {
+        // VECIN queue ownership is acquired before gathering, MTE2 -> V
+        // is provided by the same EnQue/DeQue as for cold pairs.
+        DataCopy(tile[row * kGlmRowBytes], recentFp8Gm[slot * kGlmRowBytes], kGlmRowBytes);
+    }
+#else
     GlobalTensor<Q_T> recentLatentGm;
+#endif
     GlobalTensor<Q_T> recentRopeGm;
     GlobalTensor<int64_t> recentTagsGm;
     GlobalTensor<int64_t> recentPositionsGm;
@@ -544,7 +565,7 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::CopyInSingleKv(LocalTensor<KV_T> kvIn
     padParams.leftPadding = 0;
     padParams.rightPadding = combineDimAlign - combineDim;
     padParams.paddingValue = 0;
-    DataCopyPad(kvInUb[startRow * combineDimAlign], keyGm[keyOffset], intriParams, padParams);
+    DataCopyPad(kvInUb[startRow * kGlmRowBytes], keyGm[keyOffset], intriParams, padParams);
 }
 
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t Recent128QSFAVectorService<TEMPLATE_ARGS>::CopyInKvSparse(LocalTensor<KV_T> kvInUb , int64_t startRow,
@@ -587,6 +608,9 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t Recent128QSFAVectorService<T
                     (swapPair ? keyOffset1 : keyOffset0);
                 if (firstSlot >= 0) {
                     recentTileSlots[startRow] = firstSlot;
+#if GLM_FP8_RECENT
+                    StageFp8(kvInUb, startRow, firstSlot);
+#endif
                     recentHotMask |= uint32_t(1) << startRow;
                 } else {
                     CopyInSingleKv(kvInUb, startRow, firstOffset, combineBytes);
@@ -595,6 +619,9 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t Recent128QSFAVectorService<T
                     const int64_t secondSlot = swapPair ? slot0 : slot1;
                     if (secondSlot >= 0) {
                         recentTileSlots[startRow + 1] = secondSlot;
+#if GLM_FP8_RECENT
+                        StageFp8(kvInUb, startRow + 1, secondSlot);
+#endif
                         recentHotMask |= uint32_t(1) << (startRow + 1);
                     } else {
                         CopyInSingleKv(kvInUb, startRow + 1,
@@ -676,7 +703,10 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t Recent128QSFAVectorService<T
         padParams.leftPadding = 0;
         padParams.rightPadding = combineDimAlign - combineDim;
         padParams.paddingValue = 0;
-        DataCopyPad(kvInUb[startRow *  combineDimAlign], keyGm[keyOffset], intriParams, padParams);
+        // For GM -> UB the destination gap is measured in 32B blocks
+        // after implicit rounding of the packed 400B row to 416B.
+        intriParams.dstStride = kGlmRowBlocks - 13;
+        DataCopyPad(kvInUb[startRow * kGlmRowBytes], keyGm[keyOffset], intriParams, padParams);
     }
     return (keyOffset0 > -1) + (keyOffset1 > -1);
 }
@@ -846,8 +876,10 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::ReadRecentHotRows(LocalTensor<Q_T> kv
             continue;
         }
         const int64_t slot = recentTileSlots[row];
+#if !GLM_FP8_RECENT
         p.blockCount = 32;
         DataCopyPad(kvNz[row * 16], recentLatentGm[slot * 512], p, pad);
+#endif
         p.blockCount = 4;
         DataCopyPad(kvNz[512 * QSFA_RECENT_LOAD_NZ_ROWS + row * 16], recentRopeGm[slot * 64], p, pad);
     }
@@ -880,11 +912,11 @@ static constexpr MicroAPI::CastTrait castTraitint8_1 = {MicroAPI::RegLayout::ZER
 static constexpr MicroAPI::CastTrait castTraithalf_1 = {MicroAPI::RegLayout::ZERO, MicroAPI::SatMode::UNKNOWN,
                                                         MicroAPI::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
 
-template <typename Q_T, typename KV_T>
+template <typename Q_T, typename KV_T, uint32_t SrcStride = 672, uint32_t NzStride = 17>
 __simd_vf__ void AntiquantVFImplFp8D448(__ubuf__ int8_t* ubSrcAddr, __ubuf__ Q_T* ubDstAddr, // output first
     __ubuf__ float* ubScaleSrcAddr, uint32_t dealRowCount)
 {
-    uint32_t combineDim = 672; // 128对齐 640->672
+    constexpr uint32_t combineDim = SrcStride;
     MicroAPI::RegTensor<KV_T> vKvData0;
     MicroAPI::RegTensor<KV_T> vKvData1;
     MicroAPI::RegTensor<half> vKvDataHalf0;
@@ -906,7 +938,7 @@ __simd_vf__ void AntiquantVFImplFp8D448(__ubuf__ int8_t* ubSrcAddr, __ubuf__ Q_T
     MicroAPI::MaskReg kvRopeTypeMaskAll = MicroAPI::CreateMask<Q_T, MicroAPI::MaskPattern::ALL>();
     MicroAPI::MaskReg int8MaskAll = MicroAPI::CreateMask<half, MicroAPI::MaskPattern::ALL>();
     MicroAPI::MaskReg fp32MaskAll = MicroAPI::CreateMask<float, MicroAPI::MaskPattern::ALL>();
-    uint32_t blockStride = 17; // +1 to solve bank conflict
+    constexpr uint32_t blockStride = NzStride;
     uint32_t repeatStride = 1;
     const uint32_t nopeDim = 512;  // 448->512 64
     const uint32_t kvNumPerLoop = 128;
@@ -995,7 +1027,7 @@ template <typename Q_T>
 __simd_vf__ void AntiquantVFImplBIMxfp4(__ubuf__ uint8_t *ubSrcAddr, __ubuf__ Q_T *ubDstAddr,
                                         uint32_t dealRowCount)
 {
-    constexpr uint32_t rowStrideBytes = 416;
+    constexpr uint32_t rowStrideBytes = kGlmRowBytes;
     constexpr uint32_t scaleOffsetBytes = 384;
     constexpr uint32_t dTile = 128;
     constexpr uint32_t packedTileBytes = dTile / 2;
@@ -1035,7 +1067,7 @@ template <typename Q_T>
 __simd_vf__ void AntiquantVFImplBIMxfp4Routed(__ubuf__ uint8_t *ubSrcAddr, __ubuf__ Q_T *ubDstAddr,
                                         uint32_t dealRowCount, uint32_t hotRows)
 {
-    constexpr uint32_t rowStrideBytes = 416;
+    constexpr uint32_t rowStrideBytes = kGlmRowBytes;
     constexpr uint32_t scaleOffsetBytes = 384;
     constexpr uint32_t dTile = 128;
     constexpr uint32_t packedTileBytes = dTile / 2;
@@ -1277,7 +1309,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void Recent128QSFAVectorService<TEMPL
                  QSFA_RECENT_LOAD_NZ_ROWS,
                  1,
                  1,
-                 13
+                 kGlmRowBlocks
              });
         return;
     }
@@ -1306,11 +1338,28 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::DequantKvRouted(
         DequantKv(kvNz, packed, rows, constInfo);
         return;
     }
+#if GLM_FP8_RECENT
+    // Mixed and all-hot tiles both need this step. DMA already put BF16
+    // RoPE into NZ. The main kernel KV_T is int8_t for C4 transport only.
+    // Instantiating this VF with int8_t would decode *signed integers*.
+    for (int64_t row = 0; row < rows;) {
+        if (!(recentHotMask & (uint32_t(1) << row))) {
+            ++row;
+            continue;
+        }
+        const int64_t first = row;
+        do { ++row; } while (row < rows && (recentHotMask & (uint32_t(1) << row)));
+        __ubuf__ int8_t *hot = (__ubuf__ int8_t *)packed.GetPhyAddr() + first * kGlmRowBytes;
+        __ubuf__ Q_T *dst = (__ubuf__ Q_T *)kvNz.GetPhyAddr() + first * 16;
+        AntiquantVFImplFp8D448<Q_T, fp8_e4m3fn_t, kGlmRowBytes, QSFA_RECENT_LOAD_NZ_ROWS>(
+            hot, dst, (__ubuf__ float *)(hot + 512), static_cast<uint32_t>(row - first));
+    }
+#endif
     // A full 32-row tile must not evaluate the undefined uint32_t(1) << 32.
     const uint32_t validMask = rows == 32 ? uint32_t(0xffffffffu) :
         (uint32_t(1) << static_cast<uint32_t>(rows)) - 1;
     if ((recentHotMask & validMask) == validMask) {
-        return; // All hot: neither latent nor RoPE reads the packed buffer.
+        return; // All hot: nothing to decode from C4.
     }
     __ubuf__ uint8_t *src = (__ubuf__ uint8_t *)(packed.GetPhyAddr());
     __ubuf__ Q_T *dst = (__ubuf__ Q_T *)(kvNz.GetPhyAddr());
@@ -1329,8 +1378,8 @@ Recent128QSFAVectorService<TEMPLATE_ARGS>::DequantKvRouted(
         while (row < rows && !(recentHotMask & (uint32_t(1) << row))) {
             ++row;
         }
-        Copy(ropeDst[first * 16], ropeSrc[first * 208], constInfo.dSizeRope,
-            static_cast<uint8_t>(row - first), {QSFA_RECENT_LOAD_NZ_ROWS, 1, 1, 13});
+        Copy(ropeDst[first * 16], ropeSrc[first * (kGlmRowBytes / sizeof(Q_T))], constInfo.dSizeRope,
+            static_cast<uint8_t>(row - first), {QSFA_RECENT_LOAD_NZ_ROWS, 1, 1, kGlmRowBlocks});
     }
 }
 #endif
