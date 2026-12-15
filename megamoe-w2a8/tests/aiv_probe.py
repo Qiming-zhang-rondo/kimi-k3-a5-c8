@@ -1,4 +1,4 @@
-"""Single-device AIV0 microbenchmark. See README for timing and scope."""
+"""Single-device weight pipeline microbenchmark. See README for timing and scope."""
 import argparse
 import json
 import math
@@ -9,7 +9,7 @@ from pathlib import Path
 # The order matches the w2_aiv_probe_impl template specializations.
 DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut', 'hybrid', 'hybrid8', 'mul4', 'twice4')
 STAGES = ('read', 'decode', 'write', 'read_decode', 'decode_write', 'pipe', 'credits', 'credits1', 'credits3',
-          'credits_resident', 'l0', 'l0_resident')
+          'credits_resident', 'l0', 'l0_resident', 'dual_credits', 'dual_l0', 'dual_small', 'half72', 'half80', 'half88', 'half88_credits')
 CORES, TILE = 32, 65536
 
 
@@ -32,6 +32,8 @@ def parse_args(argv=None):
         p.error('choose 1..8 banks and positive repeats and samples')
     if 'credits3' in args.stages and 'w4' in args.decoders:
         p.error('W4 needs 128 KiB of packed slots. Three decoded slots exceed UB capacity.')
+    if set(args.stages).intersection(('half72', 'half80', 'half88', 'half88_credits')) and set(args.decoders).intersection(('w4', 'mul4', 'twice4')):
+        p.error('K128 split requires striped W2 weights')
     if args.profile and (len(args.decoders) != 1 or len(args.stages) != 1):
         p.error('--profile requires one decoder and one stage')
     return args
@@ -42,6 +44,10 @@ def reference(src, d, stage):
     import torch
     size = TILE // (2 if d == 'w4' else 4)
     stripes = src.view(-1, CORES, 6, size)
+    if stage.startswith('dual_'):
+        # The producers each export the last NZ tile they decoded.
+        return torch.stack([reference(stripes[-1:, :, j:j+1].expand(-1, -1, 6, -1).contiguous(), d, 'decode')
+                            for j in (4, 5)], dim=1).reshape(2 * CORES, TILE)
     if stage == 'write':
         return stripes[0].reshape(CORES, -1)[:, :TILE]
     x = stripes[0, :, 0] if stage in ('decode', 'decode_write') else stripes[-1, :, -1]
@@ -87,7 +93,7 @@ def main():
     if dg.get_num_sms() != CORES:
         raise RuntimeError('expected 32 AIC blocks')
     gen = torch.Generator().manual_seed(5120)
-    out = torch.empty((CORES, TILE), dtype=torch.uint8, device='npu')
+    storage = torch.empty((2 * CORES, TILE), dtype=torch.uint8, device='npu')
     banks = 1 if args.profile else args.banks
     width = TILE // (2 if 'w4' in args.decoders else 4)
     # All decoders of the same width share the exact same allocation.
@@ -102,6 +108,7 @@ def main():
     for d in dict.fromkeys(args.decoders):
         size = TILE // (2 if d == 'w4' else 4)
         for stage in dict.fromkeys(args.stages):
+            out = storage if stage.startswith('dual_') else storage[:CORES]
             for count in ([args.long] if args.profile else [args.short, args.long]):
                 key = (d, stage, count)
                 n = CORES * count * size

@@ -83,7 +83,13 @@ if [[ "$task" == aivprof ]]; then
     mkdir "$out"
     msprof op --aic-metrics=PipeUtilization,MemoryUB,Memory,ResourceConflictRatio,L2Cache \
         --output="$out" --launch-count=1 "$py" tests/aiv_probe.py --profile "$@"
-    "$py" tests/aiv_counters.py "$out" --output "$out/summary.json"
+    counter_args=()
+    for arg in "$@"; do
+        case "${arg#--stages=}" in
+            dual_credits|dual_l0|dual_small|half72|half80|half88|half88_credits) counter_args=(--dual) ;;
+        esac
+    done
+    "$py" tests/aiv_counters.py "$out" --output "$out/summary.json" "${counter_args[@]}"
     echo "Local profiles in $out. Share only the reviewed summary.json."
     exit 0
 fi

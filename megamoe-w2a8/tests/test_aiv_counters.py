@@ -48,6 +48,13 @@ class TestAivCounters(unittest.TestCase):
         with (self.export / name).open('w', encoding='utf-8-sig', newline='') as out:
             csv.writer(out).writerows([*row, ''] for row in rows)
 
+    def test_count_both_producers(self):
+        report = counters.summarize(self.export, dual=True)
+        self.assertEqual(report['active_aivs'], 64)
+        self.assertEqual(report['aiv_time_us']['min'], .25)
+        self.assertEqual(report['gm_read_total_kib'], 110600)
+        self.assertEqual(report['mte3_instructions']['median'], 109.5)
+
     def test_numeric_summary_and_cli(self):
         report = counters.summarize(self.export)
         self.assertEqual(report['active_aivs'], 32)

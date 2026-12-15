@@ -244,3 +244,30 @@ front2 对 W4 和 paired 各 12/12 个种子 P50 更低，逐种子降幅中位�
 | twice4 | 256.23 | 395.32 | 395.29 |
 
 在早期 5 个种子上，twice4 相对原 auto 在 M=16、32 的整层 P50 配对降幅中位数分别为 1.08%、0.81%，各胜 5/5。M=2 增加 0.45%，保持显式选择。单卡 msprof op 测试每核 90 块，W4 和 MXFP2 的 GM 读计数约 90 和 45 MiB。hybrid8、twice4、W4 的活跃 AIV 时长中位数依次为 39.22、37.40、37.27 µs，MTE3 占比都在 95% 左右。搬运、向量和等待重叠，不能相加。
+
+## 双 AIV 供给带宽对照
+
+在宿主机使用同一把锁。以下脚本尝试锁住 `/tmp/npu241.lock`，两次检查 8 张卡都空闲，然后执行前台命令。竞争锁或卡忙时返回 75。启动测试的其他终端也要遵守这个约定。若使用容器，将 `docker exec` 和完整的前台命令作为脚本参数，不要在容器内部各自锁住私有的 /tmp。可通过 `NPU_EP8_LOCK` 指定同一个共享路径。
+
+```bash
+bash tests/with_idle_ep8.sh bash run.sh aiv --decoders paired --short 36 --long 90 --samples 41 \
+  --stages l0 dual_credits dual_l0 dual_small half72 half80 half88 half88_credits
+bash tests/with_idle_ep8.sh bash run.sh aivprof --decoders paired --stages half88 --short 36 --long 90
+```
+
+每次测量每个 AIC 接收的总块数相同。以一个完整的 256×256 权重块为单位，含搬运、解码和 L1B 三槽握手。除两个 credits 对照外，AIC 执行 64 KiB L1B 到 L0B 拷贝。各模式都不执行 MMAD、FIX、专家通信或门控。逐字节校验的是两路最后的 UB 采样，完整 GEMM 结果仍需整层验证。
+
+| 阶段 | AIV0 / AIV1 的分工 | MXFP2 的 AIV1 额外 UB | AIC |
+| --- | --- | ---: | --- |
+| l0 | 仅 AIV0 供给 | 0 | 搬入 L0B |
+| dual_credits | 分别处理偶数和奇数 K 块 | 176 KiB | 立即还槽 |
+| dual_l0 | 同上，每侧 3 个压缩槽、2 个输出槽 | 176 KiB | 搬入 L0B |
+| dual_small | AIV1 改为 1 个压缩槽、1 个输出槽 | 80 KiB | 搬入 L0B |
+| half72 | 每块各处理 K128，AIV1 有 1 个压缩槽和 2 个输出槽 | 72 KiB | 搬入 L0B |
+| half80 | 同上，AIV1 有 2 个压缩槽 | 80 KiB | 搬入 L0B |
+| half88 | 同上，AIV1 有 3 个压缩槽 | 88 KiB | 搬入 L0B |
+| half88_credits | 同 half88 | 88 KiB | 立即还槽 |
+
+交替整块时槽号为 `i % 3`，生产者为 `i % 2`。AIC 用完第 i 块，必须把槽还给第 i+3 块的生产者。每块各写一半时，AIC 需要两份就绪通知并分别归还。半块实验仅允许原始 striped W2。双路的计数器汇总包含 64 个 AIV，不能只取每核最忙的一路。
+
+真实 SiTUGLU 小批量路径还要为 AIV1 留出通信、FIX 和归约空间。当前 paired 的 16 个回传槽之后约余 74 KiB。将回传减到 8 槽、关闭激活查表，按 256 B 对齐从 162304 开始放 3×8 KiB 压缩块和 2×32 KiB 展开块，结束地址 252416，低于 262112 的哨兵位置。这是下一步的空间预算。实际接入需独立验证减少回传槽的代价，避免 AIV1 等待由自己负责推进的 GEMM 或通信。

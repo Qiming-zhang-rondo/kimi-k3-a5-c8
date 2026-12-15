@@ -38,6 +38,36 @@ class TestAivProbe(unittest.TestCase):
                 expected = expected.repeat(1, copies, 1).reshape(TILE)
                 self.assertTrue(torch.equal(reference(src, d, stage), expected.expand(CORES, -1)), (d, stage))
 
+    def test_dual_owners_and_last_ub_samples(self):
+        for n in (6, 12, 90):
+            credits = {(b % 2, b) for b in range(3)}
+            for i in range(n):
+                credits.remove((i % 2, i % 3))
+                credits.add(((i + 3) % 2, i % 3))
+            self.assertEqual(credits, {(0, 0), (1, 1), (0, 2)})
+        for d in ('paired', 'twice4', 'w4'):
+            width = TILE // (2 if d == 'w4' else 4)
+            x = torch.arange(2 * CORES * 6, dtype=torch.int32).to(torch.uint8)
+            x = x.view(2, CORES, 6, 1).expand(-1, -1, -1, width)
+            for stage in ('dual_l0', 'dual_credits', 'dual_small'):
+                y = reference(x, d, stage).view(CORES, 2, TILE)
+                for sub in range(2):
+                    expected = reference(x[-1:].roll(1 - sub, dims=2), d, 'l0')
+                    self.assertTrue(torch.equal(y[:, sub], expected))
+
+    def test_half_tile_order_and_capacity(self):
+        for decoder in ('w4', 'mul4', 'twice4'):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                parse_args(['--decoders', decoder, '--stages', 'half72'])
+        args = parse_args(['--decoders', 'paired', '--stages', 'half72', 'half80', 'half88', 'half88_credits'])
+        x = torch.zeros((2, CORES, 6, TILE // 4), dtype=torch.uint8)
+        x[-1, :, -1, :TILE // 8].fill_(0x55)
+        x[-1, :, -1, TILE // 8:].fill_(0xaa)
+        for stage in args.stages:
+            y = reference(x, 'paired', stage)
+            self.assertTrue((y[:, :TILE // 2] == 0x40).all())
+            self.assertTrue((y[:, TILE // 2:] == 0xb0).all())
+
     def test_credits(self):
         self.assertEqual(parse_args([]).stages[-1], 'credits')
         with self.assertRaises(SystemExit), redirect_stderr(StringIO()):

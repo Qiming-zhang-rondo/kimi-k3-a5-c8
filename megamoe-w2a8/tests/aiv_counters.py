@@ -1,4 +1,4 @@
-"""Summarize one CANN 9.2.1 msprof op export for the 32-block AIV0 probe.
+"""Summarize one CANN 9.2.1 msprof op export for the 32-block weight probe.
 
 Only numeric aggregates leave the parser. Ratios are fractions and may overlap.
 The Memory.csv KB counter measures 1024-byte units and includes argument reads.
@@ -49,7 +49,7 @@ def _number(value, field):
     return n
 
 
-def _active(folder, name, fields):
+def _active(folder, name, fields, dual=False):
     pairs = {block: {} for block in range(BLOCKS)}
     for row in _rows(folder, name, {'block_id', 'sub_block_id', 'aiv_time(us)', *fields}):
         if row['aiv_time(us)'] == 'NA':  # Cube row
@@ -64,6 +64,10 @@ def _active(folder, name, fields):
     for block, pair in pairs.items():
         if len(pair) != 2:
             raise ValueError(f'Expected two AIVs per block in {name}')
+        if dual:
+            for sub, (_, row) in pair.items():
+                active[block, sub] = row
+            continue
         a, b = pair
         if pair[a][0] == pair[b][0]:
             raise ValueError(f'Ambiguous active AIV in {name}')
@@ -92,7 +96,7 @@ def _consumer(folder):
     return result
 
 
-def summarize(path):
+def summarize(path, dual=False):
     """Read one OPPROF directory, or its parent if there is exactly one export."""
     folder = Path(path)
     if not (folder / 'OpBasicInfo.csv').is_file():
@@ -108,7 +112,7 @@ def summarize(path):
     duration = _number(info[0]['Task Duration(us)'], 'Task Duration(us)')
     if duration == 0:
         raise ValueError('Expected a positive task duration')
-    result = dict(active_aivs=BLOCKS, task_duration_us=duration)
+    result = dict(active_aivs=BLOCKS * (2 if dual else 1), task_duration_us=duration)
     keys = None
     tables = dict(TABLES)
     if (folder / 'L2Cache.csv').is_file():
@@ -117,7 +121,7 @@ def summarize(path):
         tables['ResourceConflictRatio.csv'] = {'vec_store_conflict_ratio': 'aiv_vec_stu_cflt_ratio',
                                                 'vec_load_conflict_ratio': 'aiv_vec_ldu_cflt_ratio'}
     for name, columns in tables.items():
-        active = _active(folder, name, columns.values())
+        active = _active(folder, name, columns.values(), dual)
         if keys is not None and active.keys() != keys:
             raise ValueError('Active AIV keys disagree across profiler tables')
         keys = set(active)
@@ -138,9 +142,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', type=Path)
     parser.add_argument('--output', type=Path, help='Write numeric aggregates as JSON')
+    parser.add_argument('--dual', action='store_true', help='Include both AIVs for the dual-producer stages')
     args = parser.parse_args(argv)
     try:
-        data = summarize(args.profile)
+        data = summarize(args.profile, args.dual)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(data, indent=2, allow_nan=False) + '\n', encoding='utf-8')

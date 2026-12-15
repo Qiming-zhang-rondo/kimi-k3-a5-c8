@@ -544,14 +544,15 @@ static void __instantiate() {{
 static void w2_aiv_probe(const torch::Tensor& input, const torch::Tensor& output,
                          uint32_t decoder, uint32_t stage) {
     constexpr uint32_t cores = 32, tile = 65536;
-    DJ_HOST_ASSERT(decoder <= 9 and stage <= 11 and !(stage == 8 and decoder == 0));
+    DJ_HOST_ASSERT(decoder <= 9 and stage <= 18 and !(stage == 8 and decoder == 0));
+    DJ_HOST_ASSERT(stage < 15 or (decoder > 0 and decoder < 8));
     const uint32_t packed = decoder == 0 ? tile / 2 : tile / 4;
     DJ_HOST_ASSERT(input.device().type() == c10::DeviceType::PrivateUse1 and input.device() == output.device());
     DJ_HOST_ASSERT(input.scalar_type() == torch::kUInt8 and output.scalar_type() == torch::kUInt8 and
                    input.is_contiguous() and output.is_contiguous() and not input.is_alias_of(output));
     DJ_HOST_ASSERT(input.dim() == 3 and input.size(0) == cores and input.size(2) == packed and
                    input.size(1) >= 6 and input.size(1) <= 1024 and input.size(1) % 6 == 0);
-    DJ_HOST_ASSERT(output.dim() == 2 and output.size(0) == cores and output.size(1) == tile);
+    DJ_HOST_ASSERT(output.dim() == 2 and output.size(0) == cores * (stage >= 12 and stage <= 14 ? 2 : 1) and output.size(1) == tile);
     DJ_HOST_ASSERT((reinterpret_cast<uintptr_t>(input.data_ptr()) | reinterpret_cast<uintptr_t>(output.data_ptr())) % 32 == 0);
     const c10::DeviceGuard guard(input.device());
     DJ_HOST_ASSERT(runtime->get_num_sms() == cores);
