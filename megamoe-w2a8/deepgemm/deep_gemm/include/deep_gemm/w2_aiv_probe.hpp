@@ -23,7 +23,7 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
     static_assert(6 % nz_slots == 0);
     constexpr uint32_t elems = BLOCK_N * BLOCK_K, bytes = elems / (fp4 ? 2 : 4);
     constexpr uint32_t slots = fp4 ? kNumFP4Stages : 3;
-    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 7 and Stage <= 11);
+    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 9 and Stage <= 11);
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
     asc_init();
     if ASCEND_IS_AIC {
@@ -122,6 +122,8 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
                     wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
                 if constexpr (fp4)
                     vf_cast_fp4_to_fp8_scaled<elems>(packed[p].ptr(), nz[z].ptr());
+                else if constexpr (Decoder == 8 || Decoder == 9)
+                    vf_unpack_mxfp2_mul<elems, Decoder == 9, 4>(packed[p].ptr(), nz[z].ptr());
                 else if constexpr (Decoder == 7)
                     vf_unpack_mxfp2_hybrid<elems, 8>(packed[p].ptr(), nz[z].ptr());
                 else if constexpr (Decoder == 6)

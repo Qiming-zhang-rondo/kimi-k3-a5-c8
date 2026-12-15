@@ -11,8 +11,11 @@ from .w2 import transform_w2a8_weights
 W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
+_FRONT_VARIANTS = ('front2', 'front3')
+_MUL_VARIANTS = ('mul4', 'twice4', 'mul4_balance', 'twice4_balance')
 _W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
-                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance')
+                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance',
+                *_MUL_VARIANTS, *_FRONT_VARIANTS)
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 _W4_FORMATS = ('fp8xfp4', 'fp8xfp4+fp8xfp4')
 
@@ -22,6 +25,18 @@ BLOCK_N = _C._mega_moe_block_n
 def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     # A local choice only. The collective template, route metadata and final
     # retirement handshake are identical across all automatic choices.
+    if variant in _FRONT_VARIANTS and (mma_type != MXFP2_W2A8 or model_hidden != 5120 or
+                                       not 0 <= rows <= 2 or burst):
+        raise ValueError('front2 and front3 require MXFP2, H=5120, M=0..2 and no burst')
+    if variant in _MUL_VARIANTS:
+        if mma_type != MXFP2_W2A8 or burst or model_hidden != 5120 or not 0 <= rows <= 64:
+            raise ValueError('mul decoding requires MXFP2, H=5120, M=0..64 and no burst')
+        # The projected and low-level entry points both resolve this ID.
+        if 5 <= rows <= 8:
+            return variant.removesuffix('_balance') + '_balance'
+        if variant.endswith('_balance'):
+            raise ValueError('balanced mul decoding requires M=5..8')
+        return variant
     if variant in ('hybrid', 'mask3', 'hybrid8', 'balance') and mma_type != MXFP2_W2A8:
         raise ValueError('hybrid, hybrid8, mask3 and balance require MXFP2 weights')
     if variant == 'balance' and (model_hidden != 5120 or rows > 8):
@@ -34,9 +49,22 @@ def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     if rows == 0:
         return 'wide'
     # The shared second GEMM has ten tasks per locality domain at H=5120.
-    if model_hidden == 5120 and 2 <= rows <= 8:
+    if model_hidden == 5120 and rows == 2:
+        return 'front2'
+    if model_hidden == 5120 and 3 <= rows <= 8:
         return 'balance' if rows >= 5 else 'paired'
     return 'mask' if rows <= 64 else ('table' if rows < 512 else 'wide')
+
+
+def _check_w2_layout(variant, l1, l2):
+    # Both layouts use the same byte count and scales. Check rank before
+    # enqueueing any projections. The native boundary checks exact sizes.
+    mul = variant in _MUL_VARIANTS
+    for pair in (l1, l2):
+        if mul and (not pair or pair[0].ndim != 5):
+            raise ValueError("mul4 and twice4 require both weights packed with layout='mul'")
+        if not mul and pair and pair[0].ndim == 5:
+            raise ValueError("layout='mul' requires explicit mul4 or twice4 decoding")
 
 
 def _mma_formats(mma_type: str) -> tuple[bool, bool]:
@@ -337,6 +365,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     if w2_variant not in _W2_VARIANTS or (w2_variant != 'base' and
                                           (sym_buffer.mma_type not in _W2_FORMATS or w2_return_burst)):
         raise ValueError('Choose one valid W2 decode variant, independently of burst')
+    if sym_buffer.mma_type in _W2_FORMATS:
+        _check_w2_layout(w2_variant, l1_weights, l2_weights)
     return _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
@@ -392,8 +422,10 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
 
     For W2 decode, w2_return_burst=True allows one extra nonblocking return
     attempt after dispatch when no epilogue progressed in this iteration.
-    For MXFP2 at H=5120, 'auto' selects 'paired' at M=2..4 and 'balance'
-    at M=5..8. The remaining nonempty MXFP2 cases use
+    For MXFP2 at H=5120, 'auto' selects 'front2' at M=2, 'paired' at M=3..4
+    and 'balance' at M=5..8. 'front2' and 'front3' give the first two or
+    three routed waves to cores with one shared first-layer task each,
+    keeping the paired decoder. The remaining nonempty MXFP2 cases use
     'mask' at M=1..64, 'table' at 65..511 and 'wide' at 512..1024.
     An empty source also runs 'wide' to return other ranks' rows.
     Larger batches keep the original path. 'mask' folds the bit shifts
@@ -401,6 +433,9 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     two MXFP2 codes per nibble pair before expanding to four FP8 vectors.
     'balance' keeps paired decoding but places the ten shared second-layer
     tasks on cores 6..15 of each domain at H=5120 and M=1..8.
+    'mul4' and 'twice4' require explicit layout='mul' on both routed weights.
+    They scan the same packed tile once or twice in UB and use the balanced
+    shared schedule for M=5..8. Both support H=5120 and M=0..64 only.
     'hybrid' uses one vector lookup for odd codes and arithmetic for even
     codes in the same packed bytes. 'hybrid8' groups eight independent
     vectors for each operation. 'mask3' adds a third decoded tile
@@ -444,6 +479,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     w2_variant = _select_w2_variant(sym_buffer.mma_type, m, w2_variant, w2_return_burst, model_hidden)
     if w2_variant not in _W2_VARIANTS or (w2_variant != 'base' and (not w2 or w2_return_burst)):
         raise ValueError('Choose one valid W2 decode variant, independently of burst')
+    if w2:
+        _check_w2_layout(w2_variant, l1_weights, l2_weights)
     if w2_return_burst and not w2:
         raise ValueError("w2_return_burst is only valid for W2A8")
     if packed_decode and (low_latency is not True or m > 4096):
@@ -485,7 +522,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     # MegaMoE entry, after both branches have finished writing their views.
     async_routes = packed_decode and caller_stream is not None
     routes = None
-    fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance')
+    fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance', *_MUL_VARIANTS, *_FRONT_VARIANTS)
     if fused_input_prepare and 1 <= m <= (1024 if fused_routes else 8):
         routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
     elif not async_routes:

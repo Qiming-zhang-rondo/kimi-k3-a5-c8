@@ -20,14 +20,15 @@ __simd_vf__ inline void vf_weight_projection_strip(__ubuf__ bfloat16_t* routed, 
     }
 }
 
-template <typename gate_t, uint32_t kOutput = 3072>
+template <typename gate_t, uint32_t kOutput = 3072, bool kTwoRows = false>
 __global__ __mix__(1, 2) void m2_project_output(__gm__ bfloat16_t* routed, __gm__ bfloat16_t* weight,
                                               __gm__ bfloat16_t* shared, __gm__ gate_t* gates,
                                               __gm__ bfloat16_t* output, uint64_t gate_stride, uint32_t rows) {
     asc_init();
-    constexpr uint32_t kMaxRows = 64, kCols = kOutput / kNumAICores, kHidden = 1536;
+    static_assert(!kTwoRows || kOutput == 5120);
+    constexpr uint32_t kMaxRows = kTwoRows ? 16 : 64, kCols = kOutput / kNumAICores, kHidden = 1536;
     // Two L0B stages of 160 x 128 BF16 would exceed 64 KiB.
-    constexpr uint32_t kBlockK = 512, kMadK = kOutput == 5120 ? 64 : 128, kStages = 2;
+    constexpr uint32_t kBlockK = kTwoRows ? 256 : 512, kMadK = kOutput == 5120 ? 64 : 128, kStages = 2;
     static_assert(kNumAICores * kCols == kOutput);
 
     const uint32_t col = block_idx * kCols;
@@ -44,13 +45,25 @@ __global__ __mix__(1, 2) void m2_project_output(__gm__ bfloat16_t* routed, __gm_
         const gm_ptr<bfloat16_t> b(kHidden, reinterpret_cast<uintptr_t>(weight));
         const auto accum = l0c.as_mad_aligned(rows, kCols);
 
-        for (uint32_t block = 0; block < kHidden / kBlockK; ++block) {
+        static_assert(kHidden % kBlockK == 0 && kBlockK % kMadK == 0);
+        const auto preload = [&](uint32_t block) __aicore__ {
             const auto l1_stage = static_cast<event_t>(block % kStages);
             if (block >= kStages)
                 asc_sync_wait(PIPE_MTE1, PIPE_MTE2, l1_stage);
             copy_gm_to_l1(l1a[l1_stage], a.index(0, block * kBlockK), rows, kBlockK, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             copy_gm_to_l1(l1b[l1_stage], b.index(col, block * kBlockK), kCols, kBlockK, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             asc_sync_notify(PIPE_MTE2, PIPE_MTE1, l1_stage);
+        };
+        // With just two rows, start the next 160 x 256 weight transfer
+        // before consuming this one. MTE1 releases each L1 slot below.
+        if constexpr (kTwoRows) preload(0);
+        for (uint32_t block = 0; block < kHidden / kBlockK; ++block) {
+            const auto l1_stage = static_cast<event_t>(block % kStages);
+            if constexpr (kTwoRows) {
+                if (block + 1 < kHidden / kBlockK) preload(block + 1);
+            } else {
+                preload(block);
+            }
             asc_sync_wait(PIPE_MTE2, PIPE_MTE1, l1_stage);
 
             for (uint32_t k = 0; k < kBlockK; k += kMadK) {

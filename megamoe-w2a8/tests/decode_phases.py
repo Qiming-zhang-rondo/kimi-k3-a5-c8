@@ -50,28 +50,29 @@ def _summarize(ranks):
     return dict(per_rank=per_rank, ep_max=ep_max, slowest_total_rank_us=slowest)
 
 
-def _measure_core(captures, references, args, start, end, align, check):
+def _measure_stage(captures, references, args, start, end, align, check, stage):
+    # Refill the workspace for every sample. Only the selected graph repeats.
+    # Replaying prepare overwrites the BF16 scratch that also holds combine,
+    # so rerun core once before projecting and checking its output.
+    index = ('prepare', 'operator', 'output').index(stage)
     samples = {label: [] for label in captures}
     timed = {}
     for i in range(args.samples):
         for label in (captures if i % 2 == 0 else reversed(captures)):
-            (prepare, core, project), _, output = captures[label]
-            # Each label refills the shared workspace once. Replays read the
-            # same quantized inputs and retire their own dispatch state.
-            prepare.replay()
+            graphs, _, output = captures[label]
+            for graph in graphs[:index]:
+                graph.replay()
             align()
             start.record()
             for _ in range(args.repeats):
-                core.replay()
+                graphs[index].replay()
             end.record()
             end.synchronize()
             samples[label].append(start.elapsed_time(end) * 1000 / args.repeats)
-
-            # Project and check the last replay before any other label can
-            # overwrite the shared result. Require exactness in every round.
-            project.replay()
+            for graph in graphs[index + 1:]:
+                graph.replay()
             mode = label.rsplit('_', 1)[1]
-            timed[label] = check(output, references[mode], 'operator ' + label, 0.)
+            timed[label] = check(output, references[mode], stage + ' ' + label, 0.)
     return samples, timed
 
 
@@ -87,7 +88,10 @@ def profile_phases(ops, args, align, check):
     if 'zero' in args.patterns:
         raise ValueError('An empty source may have empty prepare/output graphs. Use precision or perf for zero.')
     stream = torch.npu.Stream()
-    measure_core = getattr(args, 'measure_core', False)
+    stages = ['operator'] if getattr(args, 'measure_core', False) else []
+    if getattr(args, 'measure_edges', False):
+        stages.extend(('prepare', 'output'))
+    isolated = {}
     captures, checks, references = {}, {}, {}
     samples = {label: [] for label in ops}
     align()
@@ -100,7 +104,7 @@ def profile_phases(ops, args, align, check):
             align()
             mode = label.rsplit('_', 1)[1]
             gold = ops['w8_' + mode]()
-            if measure_core and mode not in references:
+            if stages and mode not in references:
                 # Inputs stay fixed across rounds. Retain eager output outside
                 # the workspace shared by all captured variants of this mode.
                 references[mode] = gold.clone()
@@ -130,8 +134,8 @@ def profile_phases(ops, args, align, check):
                 samples[label].append([events[a].elapsed_time(events[b]) * 1000
                                        for a, b in ((0, 1), (1, 2), (2, 3), (0, 3))])
         align()
-        if measure_core:
-            core_samples, timed = _measure_core(captures, references, args, events[0], events[-1], align, check)
+        for stage in stages:
+            isolated[stage] = _measure_stage(captures, references, args, events[0], events[-1], align, check, stage)
             align()
         for graphs, _, _out in captures.values():
             for graph in reversed(graphs):
@@ -147,11 +151,11 @@ def profile_phases(ops, args, align, check):
     result = dict(method='instrumented_three_graph_replay', timed_replays_per_sample=1,
                   untimed_replays_per_sample=args.repeats - 1, precision=checks,
                   timings={label: _summarize([rows[i] for rows in data]) for i, label in enumerate(ops)})
-    if measure_core:
-        result['operator'] = {}
-        for label, ranks in zip(ops, zip(*gather(core_samples))):
+    for stage, (stage_samples, timed) in isolated.items():
+        result[stage] = {}
+        for label, ranks in zip(ops, zip(*gather(stage_samples))):
             if any(not isfinite(t) or t <= 0 for row in ranks for t in row):
-                raise ValueError('Invalid core event durations for ' + label)
+                raise ValueError(f'Invalid {stage} event durations for {label}')
             times = [max(values) for values in zip(*ranks)]
-            result['operator'][label] = dict(ep_max_us=times, **_percentiles(times), timed=timed[label])
+            result[stage][label] = dict(ep_max_us=times, **_percentiles(times), timed=timed[label])
     return result

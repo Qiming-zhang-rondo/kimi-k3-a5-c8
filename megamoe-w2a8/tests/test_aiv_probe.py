@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from aiv_probe import CORES, TILE, parse_args, reference, summary
+from aiv_probe import CORES, DECODERS, TILE, parse_args, reference, summary
 
 
 class TestAivProbe(unittest.TestCase):
@@ -15,6 +15,28 @@ class TestAivProbe(unittest.TestCase):
         self.assertEqual(reference(x, 'mask', 'credits')[3, :1024:256].tolist(), [192, 176, 64, 48])
         self.assertTrue(torch.equal(reference(x, 'mask', 'read'), x[-1, :, -1]))
         self.assertTrue(torch.equal(reference(x, 'mask', 'write'), x[0, :, :4].reshape(CORES, -1)))
+
+    def test_mul_decoder_bytes(self):
+        names = ('mul4', 'twice4')
+        self.assertEqual(DECODERS[8:10], names)
+        self.assertEqual(parse_args(['--decoders', *names]).decoders, list(names))
+        # Check the independent reference against both hardware products for
+        # all 256 possible input bytes, including the split between halves.
+        x = torch.arange(256, dtype=torch.int32)
+        halves = []
+        for factor in (0x0c04, 0x0901):
+            pair = ((x * 257 * factor) & 0x9090) + 0x3030
+            halves.append(torch.stack((pair & 255, pair >> 8), dim=1).to(torch.uint8))
+        gold = torch.stack(halves)
+        copies = TILE // 4 // 256
+        src = x.to(torch.uint8).repeat(copies).expand(2, CORES, 6, -1).clone()
+        src[0, :, 2] = src[0, :, 0].roll(1, -1)
+        src[-1, :, -1] = src[0, :, 0].flip(-1)
+        for d in names:
+            for stage, expected in [('decode', gold), ('credits_resident', gold.roll(1, 1)),
+                                    ('l0', gold.flip(1))]:
+                expected = expected.repeat(1, copies, 1).reshape(TILE)
+                self.assertTrue(torch.equal(reference(src, d, stage), expected.expand(CORES, -1)), (d, stage))
 
     def test_credits(self):
         self.assertEqual(parse_args([]).stages[-1], 'credits')

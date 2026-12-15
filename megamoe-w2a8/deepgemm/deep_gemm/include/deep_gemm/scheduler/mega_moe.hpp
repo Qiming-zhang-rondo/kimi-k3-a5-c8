@@ -61,7 +61,7 @@ struct ExpertCursor {
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
 template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false, bool kBalanceDecodeRows = false,
-          bool kTailBalance = false>
+          bool kTailBalance = false, uint32_t kFrontWaves = 0>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true) {
@@ -72,8 +72,21 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains,
         kConfig.get_num_shared_linear2_n_blocks() / kNumLocalityDomains};
     const uint32_t num_shared_m_blocks = kConfig.num_shared_experts > 0 ? ceil_div(num_shared_tokens, layout::BLOCK_M) : 0;
+    constexpr bool kM2DecodeEP8 = kLowLatency and kConfig.m2_projected and kConfig.num_ranks == 8 and
+        kConfig.num_experts == 512 and kConfig.num_topk == 12 and kConfig.num_shared_experts == 1;
+    // At H=5120, cores 0..3 own a second shared Linear1 task. The other
+    // twelve can cover exactly two routed M-blocks per early Linear1 wave.
+    // Count all 16 slots for phase rotation, even when four are skipped.
+    constexpr bool kFront = kFrontWaves != 0 and kM2DecodeEP8 and kBalanceDecodeRows and
+        kConfig.model_hidden == 5120 and kConfig.w2_lut == layout::kMxFp2Lut;
+    constexpr uint32_t kSkippedPerWave = 4;
+    static_assert(kFrontWaves == 0 or kFrontWaves == 2 or kFrontWaves == 3);
+    static_assert(!kFront or (kNumAICoresPerDomain == 16 and num_local_n_blocks[0] == 6 and
+                  num_local_n_blocks[1] == 3 and num_local_n_blocks[2] == 20));
+    const uint32_t front_padding = kFront and num_shared_tokens == 2 and num_routed_m_blocks >= 2 * kFrontWaves
+        ? kSkippedPerWave * kFrontWaves : 0;
     const uint32_t num_tasks[]{
-        num_routed_m_blocks * num_local_n_blocks[0],
+        num_routed_m_blocks * num_local_n_blocks[0] + front_padding,
         num_routed_m_blocks * num_local_n_blocks[1],
         num_shared_m_blocks * num_local_n_blocks[2],
         num_shared_m_blocks * num_local_n_blocks[3]};
@@ -109,11 +122,13 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                 if constexpr (kBalanceDecodeRows) {
                     if (num_shared_tokens >= 8 or (num_shared_tokens >= 4 and num_routed_m_blocks >= 24))
                         lookahead = 6 * num_local_n_blocks[0];
-                    else if (num_shared_tokens == 2 or num_shared_tokens == 3)
+                    else if (num_shared_tokens == 2 or num_shared_tokens == 3) {
+                        // For M=2 at most 12 of the 24 lookahead slots are
+                        // padding. The required Linear1 prefix is always real.
+                        static_assert(!kFront or kSkippedPerWave * kFrontWaves <= 4 * num_local_n_blocks[0]);
                         lookahead = 4 * num_local_n_blocks[0];
+                    }
                 }
-                constexpr bool kM2DecodeEP8 = kLowLatency and kConfig.m2_projected and kConfig.num_ranks == 8 and
-                    kConfig.num_experts == 512 and kConfig.num_topk == 12 and kConfig.num_shared_experts == 1;
                 if constexpr (kM2DecodeEP8) {
                     // Keep activation and quantization ahead of the last Linear2 waves
                     // while the peer cores return results from earlier experts.
@@ -133,16 +148,27 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         // Partition N-blocks across locality domains; distribute each domain's tasks cyclically.
         // H=5120 has 20 shared L1 and 10 shared L2 tasks per 16-core
         // domain. Cores 0..3 already get two 20-tile L1 tasks each.
-        // Keep routed ownership unchanged and place L2 on cores 6..15.
+        // Tail balance places shared Linear2 on cores 6..15.
         const uint32_t tail = kTailBalance and num_shared_tokens > 0 and num_shared_tokens <= 8
             ? kNumAICoresPerDomain - num_local_n_blocks[3]
             : num_shared_l1_tasks + num_l1_tasks + num_l2_tasks;
         const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, tail};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
-        const uint32_t local_task_idx = state.task_base[phase_idx] +
+        const uint32_t wave_base = state.task_base[phase_idx];
+        uint32_t local_task_idx = wave_base +
             (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;
         state.task_base[phase_idx] += kNumAICoresPerDomain;
         if (local_task_idx < num_tasks[phase_idx]) {
+            if constexpr (kFront) {
+                if (phase == BlockPhase::kLinear1 and front_padding) {
+                    // Advance even the skipped cores. Check the padded end
+                    // above, then recover the contiguous expert/task index.
+                    const uint32_t skipped = min(wave_base / kNumAICoresPerDomain * kSkippedPerWave, front_padding);
+                    if (skipped < front_padding and local_core_idx < kSkippedPerWave)
+                        continue;
+                    local_task_idx -= skipped;
+                }
+            }
             block_phase = phase;
             const uint32_t local_n = num_local_n_blocks[phase_idx];
             const uint32_t pool_block_idx = local_task_idx / local_n;

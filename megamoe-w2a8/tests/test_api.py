@@ -68,12 +68,12 @@ class TestForward(unittest.TestCase):
                                    buffer=object(), num_experts=512, hidden=1536, intermediate_hidden=1536,
                                    num_shared_experts=1, shared_w8a8=False, num_max_tokens_per_rank=8192, num_topk=12)
 
-    def call(self, m, **kwargs):
+    def call(self, m, weights=((), ()), **kwargs):
         self.ids = torch.arange(m * 12).reshape(m, 12) % 512
         self.gates = torch.arange(m * 13).float().reshape(m, 13)
         projection = torch.zeros(self.buf.model_hidden, 1536, dtype=torch.bfloat16)
         return self.dg.m2_mega_moe(torch.zeros(m, self.buf.model_hidden, dtype=torch.bfloat16), self.ids, self.gates,
-                                   projection, projection, (), (), (), (), self.buf, **kwargs)
+                                   projection, projection, *weights, (), (), self.buf, **kwargs)
 
     def test_5120_input_and_shared_output(self):
         self.buf.model_hidden = 5120
@@ -83,7 +83,7 @@ class TestForward(unittest.TestCase):
             self.events.clear()
             y = self.call(m, low_latency=True, shared_input_stream=self.side)
             self.assertEqual(tuple(y.shape), (m, 5120))
-            self.assertEqual(self.variant, (26, 23, 27)[m])
+            self.assertEqual(self.variant, (26, 23, 36)[m])
             if m:
                 self.assertIn(('side', 'quant', 5120), self.events)
                 self.assertIn(('main', 'quant', 1536), self.events)
@@ -262,9 +262,44 @@ class TestForward(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call(2, low_latency=True, w2_variant='lut')
 
+    def test_mul_layout_guard_and_scheduling(self):
+        self.buf.model_hidden = 5120
+        self.buf.shared_l1_acts = torch.empty(2, 5120)
+        self.buf.shared_l1_acts_sf = torch.empty(2, 80)
+        striped = (torch.empty(1, 1, 256, 64), torch.empty(0))
+        mul = (striped[0].view(1, 1, 1, 64, 256), striped[1])
+        select = self.dg._select_w2_variant
+        mx = self.dg.MXFP2_W2A8
+        for i, name in enumerate(('mul4', 'twice4')):
+            for m in range(65):
+                variant = select(mx, m, name, False, 5120)
+                self.assertEqual(select(mx, m, variant, False, 5120), variant)
+                self.assertEqual(self.dg._W2_VARIANTS.index(variant), (34 if 5 <= m <= 8 else 32) + i)
+            for fmt, m, burst, h in ((mx, 0, False, 3072), (mx, 65, False, 5120),
+                                     (mx, 1, True, 5120), (self.dg.W2A8, 2, False, 5120)):
+                with self.assertRaises(ValueError):
+                    select(fmt, m, name, burst, h)
+            self.call(2, (mul, mul), low_latency=True, w2_variant=name)
+            self.assertEqual(self.variant, 32 + i)
+        self.events.clear()
+        for name, weights in [('auto', (mul, mul)), ('paired', (striped, mul)),
+                              ('mul4', (striped, mul)), ('twice4', (mul, striped))]:
+            with self.assertRaisesRegex(ValueError, 'layout'):
+                self.call(2, weights, low_latency=True, w2_variant=name)
+            with self.assertRaisesRegex(ValueError, 'layout'):
+                self.dg.fp8_fp4_mega_moe(torch.empty(2, 1536), *weights, self.buf, w2_variant=name)
+        self.assertFalse(self.events)
+
     def test_auto_specialization(self):
         select = self.dg._select_w2_variant
         self.assertEqual(self.dg._W2_VARIANTS.index('balance'), 31)
+        for i, name in enumerate(('front2', 'front3'), start=36):
+            self.assertEqual(self.dg._W2_VARIANTS.index(name), i)
+            self.assertEqual(select(self.dg.MXFP2_W2A8, 2, name, False, 5120), name)
+            for fmt, m, burst, h in ((self.dg.MXFP2_W2A8, 2, False, 3072), (self.dg.MXFP2_W2A8, 3, False, 5120),
+                                     (self.dg.MXFP2_W2A8, 2, True, 5120), (self.dg.W2A8, 2, False, 5120)):
+                with self.assertRaisesRegex(ValueError, 'MXFP2'):
+                    select(fmt, m, name, burst, h)
         for m in (0, 1, 2, 8):
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'balance', False, 5120), 'balance')
         for m, h in ((2, 3072), (9, 5120)):
@@ -274,7 +309,7 @@ class TestForward(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'MXFP2'):
                 select(self.dg.W2A8, 8, candidate, False)
         for m in range(1, 65):
-            choice = 'balance' if 5 <= m <= 8 else 'paired' if 2 <= m <= 4 else 'mask'
+            choice = 'balance' if 5 <= m <= 8 else 'paired' if 3 <= m <= 4 else 'front2' if m == 2 else 'mask'
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False, 5120), choice)
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'mask', False, 5120), 'mask')
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False, 3072), 'mask')

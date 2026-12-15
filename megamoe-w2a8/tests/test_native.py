@@ -40,7 +40,8 @@ class TestNative(unittest.TestCase):
         self.assertEqual(args.count('{}'), len(params.split(',')))
         self.assertIn('config.w2_lut, args.w2_return_burst, args.w2_variant, config.model_hidden);', host)
         self.assertIn('vf_unpack_w2_nz<BLOCK_N * BLOCK_K, cfg.w2_lut, true>', kernel)
-        self.assertIn('aiv0_w2_decode_pipeline<kWorkspace, kBalanceDecodeRows, W2Policy<kW2Variant>::producer>', kernel)
+        self.assertIn('aiv0_w2_decode_pipeline<kWorkspace,kBalanceDecodeRows,W2Policy<kW2Variant>::producer,'
+                      'W2Policy<kW2Variant>::front_waves>', ''.join(kernel.split()))
         self.assertIn('aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows, kW2Variant>', kernel)
 
 

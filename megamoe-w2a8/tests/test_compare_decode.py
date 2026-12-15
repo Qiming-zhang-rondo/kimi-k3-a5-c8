@@ -35,6 +35,54 @@ def fixture(compare_w4=False):
 
 
 class TestCompare(unittest.TestCase):
+    def test_decode_controls_same_mode(self):
+        data = fixture(True)
+        args = data['meta']['args']
+        args.update(hidden_size=5120, patterns=['zero'])
+        data['meta']['dimensions'] = tool.decode_dimensions(5120)
+        timings = {'auto': [12, 18, 24], 'mul4': [6, 9, 12], 'twice4': [8, 12, 16]}
+        args['variants'].extend(timings)
+        for row in data['records']:
+            row['pattern'] = 'zero'
+            for mode in args['modes']:
+                for variant, samples in timings.items():
+                    label = f'w2_{variant}_{mode}'
+                    row['graph'][label] = dict(ep_max_us=samples)
+                    row['precision'][label] = dict(exact=True, max_row_error=0.)
+        result = tool.compare(data)
+        for graph in (result['overall'], result['cases'][0]['graph']):
+            mul = graph['w2_mul4_fused']
+            twice = graph['w2_twice4_fused']
+            self.assertEqual(mul['vs_w2_auto_fused']['median_speedup'], 2.)
+            self.assertEqual(twice['vs_w2_auto_fused']['p50_speedup'], 1.5)
+            self.assertEqual(twice['vs_w2_mul4_fused']['median_speedup'], .75)
+            self.assertIn('vs_w4_fused', twice)
+            self.assertNotIn('vs_w2_auto_serial', mul)
+        # A standalone trial is valid even when neither other control ran.
+        trial = tool.metrics({'w8_serial': [4], 'w2_serial': [3], 'w2_twice4_serial': [2]})
+        self.assertNotIn('vs_w2_auto_serial', trial['w2_twice4_serial'])
+
+    def test_front_vs_original_paired(self):
+        t = tool.metrics({'w8_fused': [10], 'w2_fused': [12], 'w2_auto_fused': [8],
+                          'w2_paired_fused': [9], 'w2_front3_fused': [8.5]})
+        self.assertEqual(t['w2_auto_fused']['vs_w2_paired_fused']['p50_speedup'], 9 / 8)
+        self.assertEqual(t['w2_front3_fused']['vs_w2_auto_fused']['p50_speedup'], 8 / 8.5)
+        for variant in ('front2', 'front3'):
+            tool.validate_decode_variants([variant], 'mxfp2', 5120, [2])
+            for fmt, h, sizes in [('int2', 5120, [2]), ('mxfp2', 5120, [2, 3]), ('mxfp2', 3072, [2])]:
+                with self.assertRaisesRegex(ValueError, 'front2'):
+                    tool.validate_decode_variants([variant], fmt, h, sizes)
+
+    def test_reject_bad_mul_configuration(self):
+        for variant in ('mul4', 'twice4'):
+            for fmt, hidden, sizes in (('int2', 5120, [1]), ('mxfp2', 3072, [1]), ('mxfp2', 5120, [1, 65])):
+                with self.subTest(variant=variant, fmt=fmt, hidden=hidden, sizes=sizes):
+                    meta = fixture()['meta']
+                    meta['weight_format'] = fmt
+                    meta['args'].update(variants=[variant], weight_format=fmt, hidden_size=hidden, sizes=sizes)
+                    with self.assertRaisesRegex(ValueError, 'mul4'):
+                        tool.manifest(meta)
+
     def test_distinct_model_and_routed_widths(self):
         data = fixture(True)
         data['meta']['args']['hidden_size'] = 5120

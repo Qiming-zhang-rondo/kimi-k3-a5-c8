@@ -14,7 +14,8 @@ import torch_npu
 import deep_gemm as dg
 from ep8_comm import make_buffer, warmup
 from decode_phases import profile_phases
-from compare_decode import decode_dimensions
+from route_controls import ROUTE_CONTROLS, controlled_routes
+from compare_decode import FRONT_VARIANTS, MUL_VARIANTS, decode_dimensions, decode_controls, validate_decode_variants
 
 W8 = 'fp8xfp8+fp8xfp8'
 W4 = 'fp8xfp4+fp8xfp4'
@@ -33,7 +34,7 @@ def pack_w4(codes, weight_format):
     return pairs.flatten()[indices.int()].view(torch.int8)
 
 
-def routed_weights(rank, weight_format, compare_w4=False):
+def routed_weights(rank, weight_format, compare_w4=False, include_mul=False):
     # Stage four experts at a time. CPU reference conversion is independent of
     # the kernel unpacker. Nonuniform per-K32 exponents expose misplaced scales.
     gen = torch.Generator().manual_seed(1729 + rank)
@@ -59,6 +60,10 @@ def routed_weights(rank, weight_format, compare_w4=False):
                 fp4.append((pack_w4(codes, weight_format), sf))
         weights = dict(w8=dg.transform_weights_for_mega_moe(*expanded, mma_type=W8, activation='situglu'),
                        w2=dg.transform_w2a8_weights(*raw, weight_format=weight_format))
+        if include_mul:
+            # Same source codes and K32 scales, one shared five-dimensional
+            # layout for both mul variants, prepared before graph capture.
+            weights['mul'] = dg.transform_w2a8_weights(*raw, weight_format=weight_format, layout='mul')
         if compare_w4:
             weights['w4'] = dg.transform_weights_for_mega_moe(*fp4, mma_type=W4, activation='situglu')
         for name, layers in weights.items():
@@ -100,6 +105,10 @@ def inputs(rank, size, seed, pattern, hidden_size=3072):
     x = torch.randn(m, hidden_size, generator=gen, dtype=torch.bfloat16)
     ids = torch.rand(m, 512, generator=gen).topk(12).indices
     gates = torch.randn(m, 13, generator=gen).softmax(-1)
+    if pattern in ROUTE_CONTROLS:
+        if m != 2:
+            raise ValueError('Placement controls require M=2')
+        ids = torch.tensor(controlled_routes(rank, seed, pattern), dtype=ids.dtype)
     if pattern in ('hot', 'zero_hot'):
         ids[:] = torch.arange(12)  # one hot destination, seven idle destinations
     if pattern == 'sparse':
@@ -229,6 +238,7 @@ def benchmark(ops, x, ids, gates, args, buffers):
             bases = ['w8_' + mode, 'w4_' + mode, 'w2_serial']
             if key != 'w2_' + mode and mode != 'serial':
                 bases.append('w2_' + mode)
+            bases.extend(decode_controls(key, mode))
             for base in bases:
                 if base in samples and base != key:
                     pairs = list(zip(times, samples[base]))
@@ -261,7 +271,8 @@ def run(args):
     if args.compare_w4:
         buffers['w4'] = make_buffer(dg, dist.group.WORLD, args.capacity, W4, base=w8, **options)
     buffers['w2'] = make_buffer(dg, dist.group.WORLD, args.capacity, W2[args.weight_format], base=w8, **options)
-    routed = routed_weights(rank, args.weight_format, args.compare_w4)
+    routed = routed_weights(rank, args.weight_format, args.compare_w4,
+                            include_mul=any(v in MUL_VARIANTS for v in args.variants))
     down, up, shared = shared_weights(args.hidden_size)
     records = []
     for seed in args.seeds:
@@ -296,8 +307,9 @@ def run(args):
                             plan = variant.removeprefix('empty_') if not x.size(0) else 'auto'
 
                         def op(stats=None, kind=name, prep=mode, candidate=plan, phase=None):
+                            weights = routed['mul'] if candidate in MUL_VARIANTS else routed[kind]
                             return dg.m2_mega_moe(
-                                x, ids, gates, down, up, *routed[kind], *shared, buffers[kind],
+                                x, ids, gates, down, up, *weights, *shared, buffers[kind],
                                 low_latency=True, fused_input_prepare=prep == 'fused',
                                 shared_input_stream=side if prep == 'stream' else None,
                                 situglu_betas=(10., 10.), cumulative_local_expert_recv_stats=stats,
@@ -387,6 +399,8 @@ def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=['precision', 'perf', 'phases'], default='precision')
+    parser.add_argument('--measure-edges', action='store_true',
+                        help='Separately replay input preparation and output projection, excluding other stages')
     parser.add_argument('--measure-core', action='store_true',
                         help='Additionally time repeated MegaMoE-only graph replay in a phases run')
     parser.add_argument('--hidden-size', type=int, choices=(3072, 5120), default=3072,
@@ -395,11 +409,11 @@ if __name__ == '__main__':
                         help='Routed weights: custom MXFP2 (+0.5, +2, -0.5, -2) or signed INT2')
     parser.add_argument('--sizes', nargs='+', type=int, default=[1, 64])
     parser.add_argument('--seeds', nargs='+', type=int, default=[127])
-    parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero', 'mixed', 'zero_hot'], default=['uniform'])
+    parser.add_argument('--patterns', nargs='+', choices=['uniform', 'hot', 'sparse', 'zero', 'mixed', 'zero_hot', *ROUTE_CONTROLS], default=['uniform'])
     parser.add_argument('--modes', nargs='+', choices=['serial', 'stream', 'fused'], default=['serial', 'stream', 'fused'])
     parser.add_argument('--variants', nargs='+', default=[],
                         choices=['lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales',
-                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance', 'auto', 'empty_mask', 'empty_table'],
+                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance', 'auto', *MUL_VARIANTS, *FRONT_VARIANTS, 'empty_mask', 'empty_table'],
                         help='Also measure these W2 variants alongside the unmodified controls')
     parser.add_argument('--compare-w4', action='store_true',
                         help='Also run packed E2M1 W4A8 on the same inputs, routed values and K32 scales')
@@ -413,11 +427,17 @@ if __name__ == '__main__':
     parser.add_argument('--share', action='store_true', help='Also emit a path-free compressed numeric report')
     parser.add_argument('--output', default='w2-decode.json')
     args = parser.parse_args()
+    if set(args.patterns).intersection(ROUTE_CONTROLS) and args.sizes != [2]:
+        parser.error('Placement controls require --sizes 2')
+    try:
+        validate_decode_variants(args.variants, args.weight_format, args.hidden_size, args.sizes)
+    except ValueError as exc:
+        parser.error(str(exc))
     if 'balance' in args.variants and (
             args.weight_format != 'mxfp2' or args.hidden_size != 5120 or max(args.sizes) > 8):
         parser.error('balance requires MXFP2, H=5120 and M<=8')
-    if args.measure_core and args.task != 'phases':
-        parser.error('--measure-core needs --task phases')
+    if (args.measure_core or args.measure_edges) and args.task != 'phases':
+        parser.error('--measure-core and --measure-edges need --task phases')
     if not (1 <= min(args.sizes) <= max(args.sizes) <= min(4096, args.capacity)):
         parser.error('sizes must be between 1 and min(4096, capacity)')
     if min(args.samples, args.repeats) < 1 or len(set(args.modes)) != len(args.modes):

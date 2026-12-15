@@ -14,6 +14,11 @@ from pathlib import Path
 import re
 from statistics import median
 
+FRONT_VARIANTS = ('front2', 'front3')
+MUL_VARIANTS = ('mul4', 'twice4')
+# The redacted-result CLI runs standalone with python -I -S.
+ROUTE_CONTROLS = tuple(f'{p}{n}' for n in (24, 12) for p in ('local', 'spread', 'ring'))
+
 
 def require(ok, message):
     if not ok:
@@ -29,6 +34,29 @@ def decode_dimensions(hidden_size):
     return dict(model_hidden=hidden_size, shared_hidden=hidden_size, shared_intermediate_hidden=hidden_size,
                 routed_hidden=1536, routed_intermediate_hidden=1536, num_experts=512, num_shared_experts=1,
                 num_topk=12)
+
+
+def validate_decode_variants(variants, weight_format, hidden_size, sizes):
+    if set(variants).intersection(FRONT_VARIANTS):
+        require(weight_format == 'mxfp2' and hidden_size == 5120 and sizes == [2],
+                'front2 and front3 require MXFP2, H=5120 and --sizes 2')
+    # Sizes are the requested nonempty batch sizes. An individual rank can
+    # still be empty in a zero, zero_hot or mixed routing case.
+    if any(v in MUL_VARIANTS for v in variants):
+        require(weight_format == 'mxfp2' and hidden_size == 5120 and 1 <= min(sizes) <= max(sizes) <= 64,
+                'mul4 and twice4 require MXFP2, H=5120 and sizes 1..64')
+
+
+def decode_controls(label, mode):
+    if label in (f'w2_front2_{mode}', f'w2_front3_{mode}'):
+        return [f'w2_auto_{mode}', f'w2_paired_{mode}']
+    if label == f'w2_auto_{mode}':
+        return [f'w2_paired_{mode}']
+    if label == f'w2_twice4_{mode}':
+        return [f'w2_auto_{mode}', f'w2_mul4_{mode}']
+    if label == f'w2_mul4_{mode}':
+        return [f'w2_auto_{mode}']
+    return []
 
 
 def manifest(meta):
@@ -49,13 +77,16 @@ def manifest(meta):
         require(isinstance(values, list) and values and len(set(values)) == len(values), 'Empty or duplicate ' + key)
     require(all(type(m) is int and 1 <= m <= min(a['capacity'], 4096) for m in a['sizes']) and
             all(type(seed) is int for seed in a['seeds']), 'Invalid sizes or seeds')
-    require(set(a['patterns']) <= {'uniform', 'hot', 'zero', 'sparse'} and
+    require(not set(a['patterns']).intersection(ROUTE_CONTROLS) or a['sizes'] == [2],
+            'Placement controls require M=2')
+    require(set(a['patterns']) <= {'uniform', 'hot', 'zero', 'sparse', *ROUTE_CONTROLS} and
             set(a['modes']) <= {'stream', 'serial', 'fused'}, 'Unexpected pattern or mode')
     variants = a.get('variants', [])
     require(isinstance(variants, list) and type(a['compare_burst']) is bool, 'Invalid variant selection')
     variants = variants + (['burst'] if a['compare_burst'] else [])
     require(len(variants) == len(set(variants)) and
             all(re.fullmatch('[a-z][a-z0-9_]{0,23}', v) for v in variants), 'Invalid or duplicate variant')
+    validate_decode_variants(variants, a['weight_format'], dimensions['model_hidden'], a['sizes'])
     compare_w4 = a.get('compare_w4', False)
     require(type(compare_w4) is bool, 'Invalid W4 selection')
     if compare_w4:
@@ -87,6 +118,7 @@ def metrics(times):
                   'pipe': 'unroll4', 'arith': 'bits', 'mask': 'bits', 'flow': 'mask', 'table': 'flow', 'wide': 'table', 'paired': 'mask', 'hybrid': 'paired', 'mask3': 'mask', 'hybrid8': 'hybrid', 'balance': 'paired'}.get(label.rsplit('_', 1)[0][3:])
         if parent and f'w2_{parent}_{mode}' in times:
             controls.append(f'w2_{parent}_{mode}')
+        controls.extend(base for base in decode_controls(label, mode) if base in times)
         for base in controls:
             if base == label:
                 continue

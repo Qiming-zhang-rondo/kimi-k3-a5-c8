@@ -7,7 +7,7 @@ import statistics
 from pathlib import Path
 
 # The order matches the w2_aiv_probe_impl template specializations.
-DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut', 'hybrid', 'hybrid8')
+DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut', 'hybrid', 'hybrid8', 'mul4', 'twice4')
 STAGES = ('read', 'decode', 'write', 'read_decode', 'decode_write', 'pipe', 'credits', 'credits1', 'credits3',
           'credits_resident', 'l0', 'l0_resident')
 CORES, TILE = 32, 65536
@@ -54,6 +54,16 @@ def reference(src, d, stage):
         values = torch.stack([x & 15, x >> 4], dim=-1)
         return (((values & 7) << 2) | ((values & 8) << 4)).reshape(CORES, TILE)
     lut = torch.tensor([0x30, 0x40, 0xb0, 0xc0], dtype=torch.uint8)
+    if d in ('mul4', 'twice4'):
+        # Each byte contributes one adjacent pair per half-tile. Recover the
+        # logical sign and magnitude fields independently of the VF products.
+        a = ((x >> 2) & 1) | ((x >> 4) & 2)
+        b = (x & 1) | ((x >> 2) & 2)
+        c = ((x >> 4) & 1) | ((x >> 6) & 2)
+        y = x * 5
+        e = ((y >> 3) & 1) | ((y >> 5) & 2)
+        pairs = torch.stack((torch.stack((a, b), -1), torch.stack((c, e), -1)), dim=1)
+        return lut[pairs.long()].reshape(CORES, TILE)
     codes = torch.stack([(x.reshape(CORES, -1, 256) >> shift) & 3 for shift in (0, 2, 4, 6)], dim=2)
     return lut[codes.long()].reshape(CORES, TILE)
 

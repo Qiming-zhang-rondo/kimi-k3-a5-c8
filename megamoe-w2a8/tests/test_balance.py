@@ -1,4 +1,4 @@
-"""Host-only replay of the H5120 shared Linear2 assignment in the real scheduler.
+"""Host-only replay of the H5120 shared and routed assignments in the real scheduler.
 
 The comparison covers metadata timing, task ownership and the order of the
 AIC/AIV hand-offs. Device visibility, timing and progress still need EP8 tests.
@@ -46,10 +46,23 @@ constexpr layout::Workspace ws{{8,512,1,4096,12,1536,1536,false,false,false,fals
 static_assert(deep_gemm::kNumAICores == 32 && deep_gemm::kNumAICoresPerDomain == 16);
 static_assert(!ws.config.combine_shared && !ws.config.shared_l2_needs_dequant());
 static_assert(ws.config.get_num_ring_blocks() == 48);
+constexpr layout::Workspace narrow{{8,512,1,4096,12,1536,1536,false,false,false,false,true,layout::kMxFp2Lut,3072}};
+constexpr layout::Workspace int2{{8,512,1,4096,12,1536,1536,false,false,false,false,true,layout::kInt2Lut,5120}};
+
+template<unsigned V> constexpr bool check_policy() {
+    using P = W2Policy<V>;
+    static_assert(P::front_waves == (V == 36 ? 2 : V == 37 ? 3 : 0));
+    static_assert(P::balance_tail == (V == 31 || V == 34 || V == 35));
+    if constexpr (V >= 32 && V <= 35) static_assert(P::producer == 16 + V%2);
+    if constexpr (V >= 36) static_assert(P::producer == Control::producer);
+    if constexpr (V > 0) return check_policy<V-1>();
+    return true;
+}
+static_assert(check_policy<37>());
 
 // AIC fetches routed counts after draining its shared Linear1 work. AIV1 can
 // see that metadata earlier. AIV0 starts with both shared phases skipped.
-template<bool DecodeRows, bool Tail, bool Producer=false>
+template<bool DecodeRows, bool Tail, bool Producer=false, unsigned Front=0, const auto& Workspace=ws>
 Trace replay(unsigned m, unsigned blocks, unsigned core, unsigned ready_after) {
     sched::LinearTaskState state{};
     if constexpr (Producer) state.task_base[2] = state.task_base[3] = ~0u;
@@ -61,10 +74,13 @@ Trace replay(unsigned m, unsigned blocks, unsigned core, unsigned ready_after) {
         Phase phase;
         unsigned task;
         if constexpr (Tail)
-            task = sched::take_linear_task<ws,true,false,DecodeRows,Candidate::balance_tail>(
+            task = sched::take_linear_task<Workspace,true,false,DecodeRows,Candidate::balance_tail>(
+                m,available,state,core,phase,ready);
+        else if constexpr (Front)
+            task = sched::take_linear_task<Workspace,true,false,DecodeRows,false,Front>(
                 m,available,state,core,phase,ready);
         else  // Exercise the unchanged four-argument default template too.
-            task = sched::take_linear_task<ws,true,false,DecodeRows>(
+            task = sched::take_linear_task<Workspace,true,false,DecodeRows>(
                 m,available,state,core,phase,ready);
         if (phase == Phase::kNone) {
             assert(!ready && task == ~0u);
@@ -76,6 +92,13 @@ Trace replay(unsigned m, unsigned blocks, unsigned core, unsigned ready_after) {
             return trace;
         }
         assert(ready || phase == Phase::kSharedLinear1);
+        if (phase == Phase::kLinear2) {
+            // Strip the skipped slots from the scheduled prefix before
+            // checking the last required expert for this Linear2 task.
+            const bool active = DecodeRows && m==2 && blocks>=2*Front &&
+                Workspace.config.model_hidden==5120 && Workspace.config.w2_lut==layout::kMxFp2Lut;
+            assert(state.task_base[0] >= (task/6+1)*6 + (active ? 4*Front : 0));
+        }
         trace.emplace_back(phase,task);
     }
     assert(false && "scheduler did not drain");
@@ -158,6 +181,52 @@ void check(unsigned m, unsigned blocks) {
     }
 }
 
+template<unsigned V> void check_front(unsigned m, unsigned blocks) {
+    constexpr unsigned waves = W2Policy<V>::front_waves;
+    const bool active = m == 2 && blocks >= 2*waves;
+    const unsigned padding = active ? 4*waves : 0;
+    const unsigned shared = m ? 20 : 0;
+    const unsigned sizes[]{12*blocks,6*blocks,2*shared,shared};
+    const unsigned local_n[]{6,3,20,10};
+    const unsigned offset[]{shared,shared+6*blocks+padding,0,shared+9*blocks+padding};
+    std::array<std::vector<bool>,4> seen;
+    for (unsigned p=0;p<4;++p) seen[p].resize(sizes[p]);
+    for (unsigned core=0;core<32;++core) {
+        const auto aic = replay<true,false,false,waves>(m,blocks,core,3);
+        for (unsigned delay : {0,1,2})
+            assert((aic == replay<true,false,false,waves>(m,blocks,core,delay)));
+        if (!active) assert((aic == replay<true,false>(m,blocks,core,3)));
+        if (m == 2) {
+            // The front assignment must not leak to other widths or formats.
+            assert((replay<true,false,false,waves,narrow>(m,blocks,core,3) ==
+                    replay<true,false,false,0,narrow>(m,blocks,core,3)));
+            assert((replay<true,false,false,waves,int2>(m,blocks,core,3) ==
+                    replay<true,false,false,0,int2>(m,blocks,core,3)));
+            assert((replay<false,false,false,waves>(m,blocks,core,3) ==
+                    replay<false,false>(m,blocks,core,3)));
+        }
+        Trace routed;
+        for (auto [phase,id] : aic) {
+            const unsigned p=unsigned(phase)-1;
+            assert(p<4 && id<sizes[p] && !seen[p][id]);
+            seen[p][id]=true;
+            const unsigned n=local_n[p];
+            assert((id/n)%2 == core/16);
+            const unsigned local=id/(2*n)*n + id%n;
+            // Independent inverse: two complete routed blocks per 12-core
+            // wave, then the original cyclic order with a shifted origin.
+            if (active && p==0 && local<12*waves)
+                assert(core%16 == 4 + local%12);
+            else
+                assert(core%16 == (offset[p]+local+(p==0 ? padding : 0))%16);
+            if (p<2) routed.emplace_back(phase,id);
+        }
+        assert((routed == replay<true,false,true,waves>(m,blocks,core,0)));
+    }
+    for (const auto& phase : seen)
+        assert(std::all_of(phase.begin(),phase.end(),[](bool b){return b;}));
+}
+
 int main() {
     // Any combination of these rank-local schedules can occur in mixed EP8.
     // E=0 covers idle destinations. At M=0 even E=64 is a valid receiver.
@@ -165,6 +234,10 @@ int main() {
         for (unsigned m=0; m<=9; ++m) check<true>(m,blocks);
         for (unsigned m : {16,32,64}) check<true>(m,blocks);
         check<false>(0,blocks); // auto selects wide on an empty source.
+        for (unsigned m : {0,1,2,3,5,8,64}) {
+            check_front<36>(m,blocks);
+            check_front<37>(m,blocks);
+        }
     }
 }
 '''
@@ -180,7 +253,7 @@ class TestBalance(unittest.TestCase):
                 args = body.split('sched::take_linear_task<', 1)[1].split('>(', 1)[0]
                 self.assertEqual(''.join(args.split()),
                                  'kWorkspace,kLowLatency,kOverlapSharedDispatch,kBalanceDecodeRows,'
-                                 'W2Policy<kW2Variant>::balance_tail')
+                                 'W2Policy<kW2Variant>::balance_tail,W2Policy<kW2Variant>::front_waves')
 
     def test_shared_tail(self):
         with tempfile.TemporaryDirectory() as work:

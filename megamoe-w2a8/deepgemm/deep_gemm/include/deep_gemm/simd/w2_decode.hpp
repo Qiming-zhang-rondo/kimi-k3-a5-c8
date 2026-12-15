@@ -335,4 +335,61 @@ __simd_vf__ inline void vf_unpack_mxfp2_hybrid(__ubuf__ uint8_t* src, __ubuf__ u
     }
 }
 
+// Different physical W2 encoding. One byte x supplies the adjacent E4M3
+// pair at 2*i and its partner at kElements/2 + 2*i. Both versions use
+// the same inverse table at model load. Never pass regular striped W2.
+// Upsampling x duplicates it to 0x0101*x. Modulo 2^16 the two products
+// are 0x1004*x and 0x0a01*x. Their selected eight bits are bijective.
+template <uint32_t kElements, bool kTwice, uint32_t kUnroll>
+__simd_vf__ inline void vf_unpack_mxfp2_mul(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t n = sizeof(vector_int8_t) / 2;
+    static_assert(n == 128 and kElements % (4 * n * kUnroll) == 0);
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t fields;
+    asc_duplicate_scalar(fields, uint16_t{0x9090});
+    auto lo = reinterpret_cast<__ubuf__ uint16_t*>(dst);
+    auto hi = reinterpret_cast<__ubuf__ uint16_t*>(dst + kElements / 2);
+    if constexpr (kTwice) {
+        // Two complete scans prevent the loads of x from being merged.
+        // As in W4, one 128 B upsampled load feeds three ALU ops and one
+        // sequential 256 B store. Only the 16 KiB packed tile is in GM.
+        #pragma unroll
+        for (uint32_t pass = 0; pass < 2; ++pass) {
+            auto sp = reinterpret_cast<__ubuf__ int8_t*>(src);
+            const uint16_t multiplier = pass == 0 ? uint16_t{0x0c04} : uint16_t{0x0901};
+            for (uint32_t i = 0; i < kElements / (4 * n); i += kUnroll) {
+                #pragma unroll
+                for (uint32_t j = 0; j < kUnroll; ++j) {
+                    vector_int8_t x;
+                    vector_uint16_t v;
+                    asc_loadalign_upsample_postupdate(x, sp, n);
+                    asc_mul_scalar(v, reinterpret_cast<vector_uint16_t&>(x), multiplier, mask);
+                    asc_and(v, v, fields, mask);
+                    asc_add_scalar(v, v, uint16_t{0x3030}, mask);
+                    asc_storealign_postupdate(lo, v, n, mask);
+                }
+            }
+        }
+    } else {
+        // One scan reuses each upsampled register for the far output pair.
+        auto sp = reinterpret_cast<__ubuf__ int8_t*>(src);
+        for (uint32_t i = 0; i < kElements / (4 * n); i += kUnroll) {
+            #pragma unroll
+            for (uint32_t j = 0; j < kUnroll; ++j) {
+                vector_int8_t x;
+                vector_uint16_t a, b;
+                asc_loadalign_upsample_postupdate(x, sp, n);
+                asc_mul_scalar(a, reinterpret_cast<vector_uint16_t&>(x), uint16_t{0x0c04}, mask);
+                asc_mul_scalar(b, reinterpret_cast<vector_uint16_t&>(x), uint16_t{0x0901}, mask);
+                asc_and(a, a, fields, mask);
+                asc_add_scalar(a, a, uint16_t{0x3030}, mask);
+                asc_storealign_postupdate(lo, a, n, mask);
+                asc_and(b, b, fields, mask);
+                asc_add_scalar(b, b, uint16_t{0x3030}, mask);
+                asc_storealign_postupdate(hi, b, n, mask);
+            }
+        }
+    }
+}
+
 } // namespace deep_gemm::mega_moe

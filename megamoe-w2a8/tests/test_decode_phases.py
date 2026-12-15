@@ -112,6 +112,25 @@ class TestDecodePhases(unittest.TestCase):
         self.assertEqual(result['timed_replays_per_sample'], 1)
         self.assertNotIn('operator', result)
 
+    def test_edges_refill_and_check_each_output(self):
+        args = NS(samples=2, repeats=3)
+        trace = []
+        graphs = [NS(replay=lambda i=i: trace.append(i)) for i in range(3)]
+        start = NS(record=lambda: trace.append('start'), elapsed_time=lambda end: 0.015)
+        end = NS(record=lambda: trace.append('end'), synchronize=lambda: trace.append('sync'))
+        for stage, order in [('prepare', ['align', 'start', 0, 0, 0, 'end', 'sync', 1, 2]),
+                             ('output', [0, 1, 'align', 'start', 2, 2, 2, 'end', 'sync'])]:
+            trace.clear()
+            def check(actual, reference, label, limit):
+                self.assertEqual((actual, reference, label, limit), ('y', 'gold', stage + ' w2_auto_fused', 0.))
+                trace.append('check')
+                return {'exact': True}
+            samples, timed = phases._measure_stage({'w2_auto_fused': (graphs, [], 'y')}, {'fused': 'gold'},
+                                                    args, start, end, lambda: trace.append('align'), check, stage)
+            self.assertEqual(trace, (order + ['check']) * 2)
+            self.assertEqual(samples['w2_auto_fused'], [5., 5.])
+            self.assertTrue(timed['w2_auto_fused']['exact'])
+
     def test_isolated_core_timing_and_fresh_output(self):
         trace = []
         clock = NS(us=0)

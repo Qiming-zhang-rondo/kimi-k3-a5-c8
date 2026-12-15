@@ -66,7 +66,8 @@ W2 以 `uint8` 保存四个相邻的 2 位码。相同的字节可用两种规�
 | 本卡 M | 模板 | 主要变化 |
 | --- | --- | --- |
 | 0 | `wide` | 本卡无输入，仍计算其余卡分来的专家任务，使用按目的卡分组回传 |
-| 2～4 且 H=5120 | `paired` | AIV0 将两个 2 bit 码一起处理，复用一组偏置计算，输出次序保持不变 |
+| 2 且 H=5120 | `front2` | 沿用 paired 解码。共享第一层有额外任务的 0～3 号核先跳过两轮路由任务，其余 12 核先跑，随后恢复 16 核。每域独立分配，少于 4 个路由块时沿用原排程 |
+| 3～4 且 H=5120 | `paired` | AIV0 将两个 2 bit 码一起处理，复用一组偏置计算，输出次序保持不变 |
 | 5～8 且 H=5120 | `balance` | 保留 `paired` 解码。共享专家第二层移到每域的 6～15 号核，避开第一层已分配双份任务的核 |
 | 1～64 的其余情况 | `mask` | AIV0 用位掩码和整数乘加直接生成 E4M3 字节，保留小批量行均衡 |
 | 65～511 | `table` | 叠加稀疏拉取、FIX 槽轮换和按目的卡分组。利用连续来源索引，合读至多 4 行，按 Top-12 槽位逐行写回 |
@@ -82,6 +83,30 @@ bash run.sh speed --seeds 127 542 983
 ```
 
 `speed` 记录 W8、W4、原 W2 和自动选择的 W2，分别测试融合入口和双流。标签 `w2_auto_*` 表示优化版，`w2_*` 中没有候选名的为原版。每次 eager 和改输入后的首次图回放前清空目标路由，计时后再对照同模式的 W8。图回放校验结果记录在 `replay` 和 `timed`。`mixed` 仅用于精度，八卡各取 M 和 [0, 1, 64, 65, 128, 512, 1024, M] 对应值的较小者。
+
+### H=5120 小批量复测
+
+M=2 时 BF16 升维每次取 K=256，先预取下一块再消费当前块。W2、W4 和 W8 共享相同的升维，结果仍先舍入到 BF16 再与共享专家加权求和。用 `paired` 对照 `auto` 可单独测前两轮分核的影响。显式 `front3` 测前三轮。在同一台机器上，单卡和八卡的性能任务都应从宿主机对同一文件执行 `flock`，锁覆盖空闲检查、编译后启动和整个计时过程。容器内私有的 /tmp 无法协调其他容器。
+
+```bash
+opts=(--hidden-size 5120 --sizes 2 --modes fused --weight-format mxfp2 --capacity 4096
+      --transport hccl --share --compare-w4 --max-error 0 --samples 41 --repeats 10
+      --seeds 1069 1801 3781 5827 9013 1321 2477 4019 6571 10061 11113 17011)
+bash run.sh perf "${opts[@]}" --variants paired auto front3 --output results/m2-a.json
+bash run.sh perf "${opts[@]}" --variants front3 auto paired --output results/m2-b.json
+bash run.sh phases "${opts[@]}" --measure-core --measure-edges --variants paired auto --output results/m2-phases.json
+bash run.sh perf "${opts[@]}" --patterns local24 spread24 ring24 local12 spread12 ring12 --variants paired auto --output results/peer.json
+```
+
+`--measure-edges` 分别回放输入准备和输出投影。独立回放会改变缓存和图间开销，不能将三段相加推算整层。整层结论以 `perf` 为准。路由对照中每卡固定 24 条路由，后缀为每卡活跃专家数。同后缀同种子的 512 个专家接收计数逐项相同。`local` 全本地，`spread` 每个目的卡分到 3 条，`ring` 全部发到下一张卡。三组均保留通信协议和完成握手。
+
+### 可选 MXFP2 乘法解码
+
+在加载时对两层路由权重调用 `dg.transform_w2a8_weights(l1, l2, weight_format="mxfp2", layout="mul")`，推理时显式选择 `w2_variant="mul4"` 或 `"twice4"`。两者分别在 UB 扫描一次和两次，仍只从全局内存读取一次。仅支持 H=5120、本卡 M=0～64。两者共用连续的五维权重 [E,N/256,K/256,64,256]，原始 checkpoint 与 K32 scale 不变。默认 `layout="striped"` 和 `auto` 继续使用四维权重。两种预排布字节数相同，不能通过 reshape 互换。
+
+```bash
+bash run.sh perf --hidden-size 5120 --weight-format mxfp2 --sizes 2 16 32 64 --variants auto mul4 twice4 --modes fused --compare-w4 --share
+```
 
 ## W4A8 整层对照与通信实验
 

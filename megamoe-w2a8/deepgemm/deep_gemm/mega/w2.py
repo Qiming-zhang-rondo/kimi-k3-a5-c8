@@ -150,10 +150,28 @@ def _blocks(x, gate_up):
     return x.reshape(-1, n // 256, 256, k)
 
 
-def _transform(pair, shape, gate_up):
+def _mul_encoding(device):
+    # The first three codes select x bits (2,5), (0,3), (4,7). The last
+    # selects bits (3,6) of 5*x = x + (x << 2), determining x1 then x6.
+    # Invert this bijection once for both layers, outside the device VF.
+    table = [-1] * 256
+    for x in range(256):
+        a = ((x >> 2) & 1) | ((x >> 4) & 2)
+        b = (x & 1) | ((x >> 2) & 2)
+        c = ((x >> 4) & 1) | ((x >> 6) & 2)
+        d = (((5 * x) >> 3) & 1) | (((5 * x) >> 5) & 2)
+        table[_pack_codes(a, b, c, d)] = x
+    if -1 in table:
+        raise RuntimeError("incomplete MXFP2 mul encoding")
+    return torch.tensor(table, dtype=torch.uint8, device=device)
+
+
+def _transform(pair, shape, gate_up, mul_encoding=None):
     q, sf = pair
     e, n, k = shape
-    weights = torch.empty((e, n // 256, 256, k // 4), dtype=torch.uint8, device=q.device)
+    output_shape = ((e, n // 256, 256, k // 4) if mul_encoding is None
+                    else (e, n // 256, k // 256, 64, 256))
+    weights = torch.empty(output_shape, dtype=torch.uint8, device=q.device)
     scales = torch.empty((e, n // 256, k // 64, 256), dtype=torch.int16, device=q.device)
     # Bound temporary expansion to ~8 Mi elements or one expert, whichever is larger.
     chunk = max(1, (8 << 20) // (n * k))
@@ -167,11 +185,18 @@ def _transform(pair, shape, gate_up):
         else:
             codes = _unpack_codes(raw)
 
-        # Match the W8 K32 NZ order. Each packed vector feeds four consecutive
-        # 256-byte NZ vectors, so the AIV only needs lane-wise decoding.
+        # Both formats decode to the same K32 NZ order as W8.
         nz = _blocks(codes, gate_up).unflatten(-1, (k // 32, 32)).transpose(-3, -2)
-        planes = nz.reshape(-1, 4, 256).unbind(1)
-        weights[batch].copy_(_pack_codes(*planes).reshape_as(weights[batch]))
+        if mul_encoding is None:
+            # Each packed vector feeds four consecutive 256-byte NZ vectors.
+            packed = _pack_codes(*nz.reshape(-1, 4, 256).unbind(1))
+        else:
+            # Within one 64 KiB tile, byte j encodes the adjacent pair at
+            # 2*j and its partner at 32768 + 2*j. No striped intermediate.
+            lo, hi = nz.reshape(-1, 2, 16384, 2).unbind(1)
+            keys = _pack_codes(lo[..., 0], lo[..., 1], hi[..., 0], hi[..., 1])
+            packed = mul_encoding[keys.long()]
+        weights[batch].copy_(packed.reshape_as(weights[batch]))
         scales[batch].copy_(_blocks(sf[batch], gate_up).transpose(-1, -2))
     if invalid and torch.stack(invalid).any().item():
         raise ValueError("INT2 values must be in [-2, 1]")
@@ -180,7 +205,7 @@ def _transform(pair, shape, gate_up):
     return weights, scales
 
 
-def transform_w2a8_weights(l1_weights, l2_weights, *, weight_format="int2"):
+def transform_w2a8_weights(l1_weights, l2_weights, *, weight_format="int2", layout="striped"):
     """Prepare both routed layers once at load time, outside NPU graph capture.
 
     Linear1 is [E,2I,H] (gate followed by up), Linear2 is [E,H,I]. Pass signed
@@ -188,12 +213,21 @@ def transform_w2a8_weights(l1_weights, l2_weights, *, weight_format="int2"):
     For "mxfp2" pass uint8 tensors from pack_mxfp2 or quantize_mxfp2. Each layer
     takes an int16 scale tensor with two adjacent UE8M0 group-32 exponents per
     word. The kernel expands codes to exact E4M3 values with no scale bias.
+
+    For a logical [E,N,K] weight, "striped" returns [E,N/256,256,K/4].
+    MXFP2-only "mul" returns [E,N/256,K/256,64,256] for the mul decoder.
+    Both preserve the [E,N/256,K/64,256] scale layout.
     """
     l1, l2 = _shape(l1_weights), _shape(l2_weights)
     if weight_format not in ("int2", "mxfp2"):
         raise ValueError("expected weight_format='int2' or 'mxfp2'")
+    if layout not in ("striped", "mul"):
+        raise ValueError("expected layout='striped' or 'mul'")
+    if layout == "mul" and weight_format != "mxfp2":
+        raise ValueError("layout='mul' requires weight_format='mxfp2'")
     if weight_format == "mxfp2" and any(pair[0].dtype != torch.uint8 for pair in (l1_weights, l2_weights)):
         raise ValueError("MXFP2 requires packed uint8 weights for both layers")
     if l1 != (l2[0], 2 * l2[2], l2[1]) or l1_weights[0].device != l2_weights[0].device:
         raise ValueError("expected Linear1 [E,2I,H] and Linear2 [E,H,I] on one device")
-    return _transform(l1_weights, l1, True), _transform(l2_weights, l2, False)
+    encoding = _mul_encoding(l1_weights[0].device) if layout == "mul" else None
+    return _transform(l1_weights, l1, True, encoding), _transform(l2_weights, l2, False, encoding)

@@ -22,6 +22,16 @@ def layer(e, n, k, seed):
     return q, sf.view(torch.int16)
 
 
+def decode_mul(data):
+    """Simulate the two unsigned b16 products on duplicated input bytes."""
+    word = data.reshape(-1, 16384).int() * 257
+    halves = []
+    for multiplier in (0x0c04, 0x0901):
+        value = ((word * multiplier) & 0x9090) + 0x3030
+        halves.append(torch.stack((value & 255, value >> 8), -1).byte())
+    return torch.stack(halves, 1).view(-1, 65536)
+
+
 def ref_group(group):
     """Scalar nearest-neighbour oracle. Zero signs have equal error."""
     peak = max(map(abs, group))
@@ -161,6 +171,68 @@ class TestW2(unittest.TestCase):
                 w2.transform_w2a8_weights(a, b, weight_format="mxfp2")
         with self.assertRaisesRegex(ValueError, "weight_format"):
             w2.transform_w2a8_weights(*inputs, weight_format="fp2")
+
+    def test_mul_all_four_code_tuples(self):
+        # Lay out all 256 tuples in one Linear2 tile. Independently undo
+        # K32 NZ before passing the checkpoint to the public transform.
+        keys = torch.arange(256, dtype=torch.uint8).repeat(64)
+        pairs = torch.stack([(keys >> s) & 3 for s in (0, 2, 4, 6)], -1)
+        nz = pairs.view(16384, 2, 2).transpose(0, 1).contiguous()
+        q = nz.view(8, 256, 32).transpose(0, 1).reshape(1, 256, 256)
+        sf = torch.full((1, 256, 4), 0x7f7f, dtype=torch.int16)
+        p = w2.pack_mxfp2(q)
+        _, (data, _) = w2.transform_w2a8_weights(
+            (p.repeat(1, 2, 1), sf.repeat(1, 2, 1)), (p, sf), weight_format="mxfp2", layout="mul")
+        self.assertEqual(data.unique().numel(), 256)
+        lut = torch.tensor([0x30, 0x40, 0xb0, 0xc0], dtype=torch.uint8)
+        self.assertTrue(torch.equal(decode_mul(data), lut[nz.long()].view(1, -1)))
+
+    def test_mul_full_layers(self):
+        # Multiple experts, N and K tiles, and a chunk boundary at Linear1.
+        raw = [layer(2, 3072, 1536, 47), layer(2, 1536, 1536, 53)]
+        inputs = [(w2.pack_mxfp2(q.view(torch.uint8) & 3), sf) for q, sf in raw]
+        default = w2.transform_w2a8_weights(*inputs, weight_format="mxfp2")
+        mul = w2.transform_w2a8_weights(*inputs, weight_format="mxfp2", layout="mul")
+        lut = torch.tensor([0x30, 0x40, 0xb0, 0xc0], dtype=torch.uint8)
+        for idx, ((q, sf), (old, old_sf), (data, scales)) in enumerate(zip(raw, default, mul)):
+            e, n, k = q.shape
+            self.assertEqual(old.shape, (e, n // 256, 256, k // 4))
+            self.assertEqual(data.shape, (e, n // 256, k // 256, 64, 256))
+            self.assertEqual((data.dtype, scales.dtype), (torch.uint8, torch.int16))
+            self.assertTrue(data.is_contiguous() and scales.is_contiguous())
+            self.assertEqual(data.numel(), old.numel())
+            self.assertTrue(torch.equal(scales, old_sf))
+            nz = decode_mul(data).view(e, n // 256, k // 32, 256, 32)
+            logical = nz.transpose(2, 3).reshape(e, n, k)
+            logical_sf = scales.transpose(2, 3).reshape(e, n, k // 64)
+            if idx == 0:
+                # Undo each block's 128 gate + 128 up interleave.
+                logical = logical.view(e, -1, 2, 128, k).transpose(1, 2).reshape_as(q)
+                logical_sf = logical_sf.view(e, -1, 2, 128, k // 64).transpose(1, 2).reshape_as(sf)
+            self.assertTrue(torch.equal(logical, lut[(q.view(torch.uint8) & 3).long()]))
+            self.assertTrue(torch.equal(logical_sf, sf))
+
+    def test_mul_layout_validation(self):
+        raw = [layer(1, 512, 256, 59), layer(1, 256, 256, 61)]
+        packed = [(w2.pack_int2(q), sf) for q, sf in raw]
+        for inputs in (raw, packed):
+            with self.assertRaisesRegex(ValueError, "mxfp2"):
+                w2.transform_w2a8_weights(*inputs, layout="mul")
+        for layer_idx in range(2):
+            signed = packed.copy()
+            signed[layer_idx] = raw[layer_idx]
+            with self.assertRaisesRegex(ValueError, "uint8"):
+                w2.transform_w2a8_weights(*signed, weight_format="mxfp2", layout="mul")
+        for fmt in ("int2", "mxfp2"):
+            with self.assertRaisesRegex(ValueError, "layout"):
+                w2.transform_w2a8_weights(*packed, weight_format=fmt, layout="unknown")
+            default = w2.transform_w2a8_weights(*packed, weight_format=fmt)
+            explicit = w2.transform_w2a8_weights(*packed, weight_format=fmt, layout="striped")
+            for a, b in zip(default, explicit):
+                self.assertTrue(all(torch.equal(x, y) for x, y in zip(a, b)))
+        packed[0][1].view(torch.uint8)[0, 0, 0] = 255
+        with self.assertRaisesRegex(ValueError, "255"):
+            w2.transform_w2a8_weights(*packed, weight_format="mxfp2", layout="mul")
 
     def test_mxfp2_invalid(self):
         for x in (torch.zeros(64), torch.zeros(2, 32), torch.zeros(0, 64), torch.zeros(1, 64).long(),

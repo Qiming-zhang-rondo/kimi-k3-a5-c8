@@ -500,11 +500,11 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
 // regions. All use double-buffered 64 KiB NZ tiles and the same L1B events.
 // Only the paired AIC consumes L1B. Shared GEMMs fetch W8 directly and the
 // AIV1 epilogue advances dispatch and return traffic independently.
-template <const auto& kWorkspace, bool kBalanceDecodeRows, uint32_t kVariant = 0>
+template <const auto& kWorkspace, bool kBalanceDecodeRows, uint32_t kVariant = 0, uint32_t kFrontWaves = 0>
 __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens,
                                                uint32_t num_routed_m_blocks, const layout::Weights& weights,
                                                uint32_t core_idx) {
-    static_assert(kVariant <= 15);
+    static_assert(kVariant <= 17);
     constexpr bool kGrouped = kVariant >= 2 and kVariant <= 4;
     constexpr bool kLookahead = kVariant >= 3 and kGrouped;
     constexpr bool kFIFO = kVariant >= 8 and kVariant <= 10;
@@ -537,7 +537,7 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     asc_load_l2_cache_mode hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
     const auto next_stripe = [&]() __aicore__ -> __gm__ uint8_t* {
         sched::BlockPhase phase;
-        const auto task = sched::take_linear_task<kWorkspace, true, false, kBalanceDecodeRows>(
+        const auto task = sched::take_linear_task<kWorkspace, true, false, kBalanceDecodeRows, false, kFrontWaves>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, phase);
         if (phase == sched::BlockPhase::kDone)
             return nullptr;
@@ -576,7 +576,10 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
                 const uint32_t z = tile % kNZStages, b = tile % kNumL1BStages;
                 wait<PIPE_MTE2, PIPE_V>(packed_full, p);
                 wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
-                if constexpr (kVariant == 5 or kVariant == 6 or kVariant == 9)
+                if constexpr (kVariant >= 16) {
+                    static_assert(cfg.w2_lut == layout::kMxFp2Lut);
+                    vf_unpack_mxfp2_mul<BLOCK_N * BLOCK_K, kVariant == 17, 4>(packed[p].ptr(), nz[z].ptr());
+                } else if constexpr (kVariant == 5 or kVariant == 6 or kVariant == 9)
                     vf_unpack_w2_unroll<BLOCK_N * BLOCK_K, cfg.w2_lut, kVariant == 5 ? 2 : 4>(packed[p].ptr(), nz[z].ptr());
                 else if constexpr ((kVariant == 13 or kVariant == 15) and cfg.w2_lut == layout::kMxFp2Lut)
                     vf_unpack_mxfp2_hybrid<BLOCK_N * BLOCK_K, kVariant == 15 ? 8 : 1>(packed[p].ptr(), nz[z].ptr());
@@ -853,7 +856,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     while (true) {
         sched::BlockPhase block_phase;
         const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows,
-                                                  W2Policy<kW2Variant>::balance_tail>(
+                                                  W2Policy<kW2Variant>::balance_tail, W2Policy<kW2Variant>::front_waves>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, metadata_ready);
         if (block_phase == sched::BlockPhase::kDone)
             break;
@@ -1428,7 +1431,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
         if (epi.phase == sched::BlockPhase::kNone)
             epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows,
-                                                  W2Policy<kW2Variant>::balance_tail>(
+                                                  W2Policy<kW2Variant>::balance_tail, W2Policy<kW2Variant>::front_waves>(
                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, metadata_ready);
 
         // Start pulling inputs as soon as metadata is complete when overlapping shared Linear1.
@@ -1889,7 +1892,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr bool kRoutedW2A8 = kW2Lut != 0;
     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
-    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 31));
+    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 37));
     static_assert(not kRoutedW2A8 or (kM2Projected and kLowLatency and kNumRanks == 8 and kNumExperts == 512 and
                   kNumTopk == 12 and kNumSharedExperts == 1 and kHidden == 1536 and kIntermediateHidden == 1536 and
                   not kRMSNorm and not kRoutedW8A8 and not kLinear1FP4 and not kLinear2FP4 and not kSharedW8A8));
@@ -1965,7 +1968,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, true>(
                 buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
         if constexpr (kRoutedW2A8)
-            aiv0_w2_decode_pipeline<kWorkspace, kBalanceDecodeRows, W2Policy<kW2Variant>::producer>(buffer, num_tokens, num_routed_m_blocks, weights, core_idx);
+            aiv0_w2_decode_pipeline<kWorkspace, kBalanceDecodeRows, W2Policy<kW2Variant>::producer,
+                                    W2Policy<kW2Variant>::front_waves>(buffer, num_tokens, num_routed_m_blocks, weights, core_idx);
         else if constexpr (not kDirectRoutedFP4 and not kRoutedW8A8)
             aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
         if constexpr (kLowLatency) {

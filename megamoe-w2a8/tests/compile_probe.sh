@@ -120,20 +120,27 @@ def verify_elf(path):
 
 failed = 0
 luts = {"mxfp2": 0xc0b04030, "int2": 0xb8c03800}
+# IDs 31..37 share the M<=64 JIT predicates. Use an admissible runtime
+# size for each label, including M=5..8 for the two balanced mul variants.
+small_5120 = {"balance": 8, "mul4": 64, "twice4": 64, "mul4_balance": 8, "twice4_balance": 8,
+              "front2": 2, "front3": 2}
 variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "compact", "scales", "combo", "peer",
-            "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith", "mask", "flow", "table", "wide", "paired", "hybrid", "mask3", "hybrid8", "balance")
+            "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith",
+            "mask", "flow", "table", "wide", "paired", "hybrid", "mask3", "hybrid8", *small_5120)
 selected = os.getenv("W2_PROBE_VARIANTS", ",".join((*variants, "burst", "w4", "w8"))).split(",")
 if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst", "w4", "w8"}:
     sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")
-if model_hidden != 5120 and "balance" in os.getenv("W2_PROBE_VARIANTS", "").split(","):
-    sys.exit("balance requires W2_PROBE_MODEL_HIDDEN=5120")
+if model_hidden != 5120 and "W2_PROBE_VARIANTS" in os.environ:
+    for name in selected:
+        if name in small_5120:
+            sys.exit(f"{name} requires W2_PROBE_MODEL_HIDDEN=5120")
 for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), selected):
     if name in ("hybrid", "mask3", "hybrid8") and fmt != "mxfp2":
         continue
-    if name == "balance":
+    if name in small_5120:
         if fmt != "mxfp2" or model_hidden != 5120 or m != 64:
             continue
-        m = 8  # Same small-row template as M=64, limited to M<=8 by the host API.
+        m = small_5120[name]
     burst = name == "burst"
     # W4 uses E2M1 weights with both activations kept at MXFP8.
     if name in ("w4", "w8"):
