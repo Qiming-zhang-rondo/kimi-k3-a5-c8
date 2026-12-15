@@ -110,6 +110,86 @@ class TestDecodePhases(unittest.TestCase):
         self.assertEqual(launches, [0, 1, 2, 3, 4, 5, 3, 4, 5, 0, 1, 2])
         self.assertEqual(result['timings']['w2_stripe_fused']['ep_max']['total']['us'], [7, 7])
         self.assertEqual(result['timed_replays_per_sample'], 1)
+        self.assertNotIn('operator', result)
+
+    def test_isolated_core_timing_and_fresh_output(self):
+        trace = []
+        clock = NS(us=0)
+        # Eager W8 and both captured outputs share storage in this mock.
+        workspace = NS(value=None)
+        workspace.clone = lambda: NS(value=workspace.value)
+
+        def eager_w8():
+            workspace.value = 'gold'
+            return workspace
+
+        ops = {'w8_fused': eager_w8, 'w2_table_fused': lambda: None}
+
+        def capture(op, stream, npu):
+            name = 'w8' if op is eager_w8 else 'w2'
+
+            def graph(stage, cost):
+                def replay():
+                    trace.append((name, stage))
+                    clock.us += cost
+                    workspace.value = stage
+                return NS(replay=replay, reset=lambda: None)
+
+            return (graph('prepare', 8), graph('core', 5 if name == 'w8' else 3),
+                    graph('output', 6)), [], workspace
+
+        def check(actual, reference, label, limit):
+            if label.startswith('operator '):
+                self.assertIsNot(actual, reference)
+                self.assertEqual((actual.value, reference.value, limit), ('output', 'gold', 0.))
+                trace.append(label)
+            return dict(exact=True, max_row_error=0.)
+
+        names = iter(('start', 'second', 'third', 'end'))
+
+        class Event:
+            def __init__(self, enable_timing):
+                self.name = next(names)
+
+            def record(self):
+                trace.append(self.name)
+                self.when = clock.us
+
+            def synchronize(self):
+                trace.append('sync')
+
+            def elapsed_time(self, end):
+                return (end.when - self.when) / 1000
+
+        def gather(peers, local):
+            for rank, peer in enumerate(peers):
+                data = local
+                if not isinstance(local[0][0], list):
+                    self.assertEqual(local, [[5, 5], [3, 3]])
+                    # Rank 7 is slowest in round 1 and rank 0 in round 2.
+                    data = [[a + rank, b + 2 * (7 - rank)] for a, b in local]
+                peer.cpu = lambda data=data: NS(tolist=lambda: data)
+
+        dist = NS(all_gather=gather, get_world_size=lambda: 8)
+        npu = NS(Stream=object, stream=nullcontext, Event=Event)
+        torch = NS(distributed=dist, npu=npu, tensor=lambda x, **kw: x, empty_like=lambda x: NS(), float32=object())
+        args = NS(samples=2, repeats=3, max_error=.1, patterns=['uniform'], measure_core=True)
+        with patch.dict(sys.modules, {'torch': torch, 'torch.distributed': dist}), patch.object(phases, '_capture', capture):
+            result = phases.profile_phases(ops, args, lambda: trace.append('align'), check)
+
+        expected = []
+        for label in (*ops, *reversed(ops)):
+            name = label.split('_')[0]
+            expected.extend([(name, 'prepare'), 'align', 'start', *[(name, 'core')] * args.repeats,
+                             'end', 'sync', (name, 'output'), 'operator ' + label])
+        expected.append('align')
+        self.assertEqual(trace[-len(expected):], expected)
+        timed = dict(exact=True, max_row_error=0.)
+        self.assertEqual(result['operator'], {
+            'w8_fused': dict(ep_max_us=[12, 19], p50_us=15.5, p95_us=19, timed=timed),
+            'w2_table_fused': dict(ep_max_us=[10, 17], p50_us=13.5, p95_us=17, timed=timed),
+        })
+        self.assertEqual(result['timings']['w2_table_fused']['ep_max']['total']['us'], [17, 17])
 
 
 if __name__ == '__main__':

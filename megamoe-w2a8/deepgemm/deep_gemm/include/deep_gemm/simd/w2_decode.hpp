@@ -120,6 +120,39 @@ __simd_vf__ inline void vf_unpack_w2_bits(__ubuf__ uint8_t* src, __ubuf__ uint8_
     }
 }
 
+// Two's-complement INT2: codes 0,1,2,3 map to E4M3 bytes 00,38,c0,b8.
+// Each byte contributes [0,48,48,32] + [0,8,144,152]. The products
+// (at most 216) and sums (at most 192) cannot carry into the next byte.
+template <uint32_t kElements>
+__simd_vf__ inline void vf_unpack_int2_bits(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t lanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    static_assert(lanes == 128 and kElements % (8 * lanes) == 0);
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t codes, first, second;
+    asc_duplicate_scalar(codes, uint16_t{0x0303});
+    asc_duplicate_scalar(first, uint16_t{0x3030});
+    asc_duplicate_scalar(second, uint16_t{0x9898});
+    auto sp = reinterpret_cast<__ubuf__ uint16_t*>(src);
+    auto dp = reinterpret_cast<__ubuf__ uint16_t*>(dst);
+    for (uint32_t i = 0; i < kElements / (8 * lanes); ++i) {
+        vector_uint16_t packed;
+        asc_loadalign_postupdate(packed, sp, lanes);
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+            vector_uint16_t code = packed, a, b;
+            if (j != 0)
+                asc_shiftright_scalar(code, packed, 2 * j, mask);
+            asc_and(code, code, codes, mask);
+            asc_mul_scalar(a, code, uint16_t{56}, mask);
+            asc_mul_scalar(b, code, uint16_t{72}, mask);
+            asc_and(a, a, first, mask);
+            asc_and(b, b, second, mask);
+            asc_add(a, a, b, mask);
+            asc_storealign_postupdate(dp, a, lanes, mask);
+        }
+    }
+}
+
 // Same bytes as vf_unpack_w2_bits. A packed pair at bit offsets 0,2,4
 // can stay in place: 80,20,5 absorb the right shift. Only the fourth
 // pair needs a shift. Keep the four independent chains together.

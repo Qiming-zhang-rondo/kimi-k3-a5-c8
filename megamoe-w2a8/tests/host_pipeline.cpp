@@ -25,7 +25,7 @@ using vector_uint32_t = std::array<uint32_t,64>;
 constexpr int PAT_ALL = 1;
 int asc_create_mask_b8(int m) { return m; }
 int asc_create_mask_b16(int m) { assert(m==PAT_ALL); return 16; }
-static size_t aranges, shifts, word_loads;
+static size_t aranges, shifts, word_loads, word_ands, word_muls, word_adds, gathers;
 void asc_arange(vector_int8_t& v, int8_t start) {
     ++aranges;
     for (int i=0;i<256;++i) v[i]=static_cast<int8_t>(start+i);
@@ -44,6 +44,7 @@ void asc_shiftright_scalar(vector_uint8_t& d, const vector_uint8_t& v, int n, in
     for (int i=0;i<256;++i) d[i]=v[i]>>n;
 }
 void asc_gather(vector_uint8_t& d, const vector_uint8_t& t, const vector_uint8_t& v) {
+    ++gathers;
     for (int i=0;i<256;++i) d[i]=t[v[i]];
 }
 void asc_storealign_postupdate(uint8_t*& p, const vector_uint8_t& v, int n, int) {
@@ -64,11 +65,18 @@ void asc_shiftright_scalar(vector_uint16_t& d, const vector_uint16_t& v, int n, 
 }
 void asc_and(vector_uint16_t& d, const vector_uint16_t& v, const vector_uint16_t& w, int m) {
     assert(m==16);
+    ++word_ands;
     for (int i=0;i<128;++i) d[i]=v[i]&w[i];
 }
 void asc_mul_scalar(vector_uint16_t& d, const vector_uint16_t& v, uint16_t c, int m) {
     assert(m==16);
+    ++word_muls;
     for (int i=0;i<128;++i) d[i]=unsigned(v[i])*c;
+}
+void asc_add(vector_uint16_t& d, const vector_uint16_t& a, const vector_uint16_t& b, int m) {
+    assert(m==16);
+    ++word_adds;
+    for (int i=0;i<128;++i) d[i]=a[i]+b[i];
 }
 void asc_add_scalar(vector_uint16_t& d, const vector_uint16_t& v, uint16_t c, int m) {
     assert(m==16);
@@ -216,6 +224,7 @@ void check_decode_vfs() {
         verify(vf_unpack_w2_unroll<elements,layout::kInt2Lut,2>,int2_bytes);
         verify(vf_unpack_w2_unroll<elements,layout::kInt2Lut,4>,int2_bytes);
         verify(vf_unpack_w2_bits<elements>,mxfp2_bytes);
+        verify(vf_unpack_int2_bits<elements>,int2_bytes);
         verify(vf_unpack_mxfp2_mask<elements>,mxfp2_bytes);
     }
 }
@@ -303,14 +312,20 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
             for(int k=0;k<6;++k) expected.push_back(base+k*tile_bytes);
         }
         loads=reads=writes=stores=transfers=aranges=shifts=word_loads=max_read_ahead=0;
+        word_ands=word_muls=word_adds=gathers=0;
         memset(signals,0,sizeof(signals));
         aiv0_w2_decode_pipeline<ws,Balance,Variant>(metadata.data(),m,owners.size(),weights,core);
         assert(loads==expected.size() && stores==loads && !l1_state);
         constexpr bool tables=(Variant>=1 && Variant<=6) || Variant==9;
-        constexpr bool bits=(Variant==7 || Variant==10 || Variant==11) && Lut==layout::kMxFp2Lut;
+        constexpr bool int2_bits=Variant==7 && Lut==layout::kInt2Lut;
+        constexpr bool bits=int2_bits || ((Variant==7 || Variant==10 || Variant==11) && Lut==layout::kMxFp2Lut);
         constexpr unsigned unroll=Variant==5 ? 2 : (Variant==6 || Variant==9) ? 4 : 1;
         assert(aranges==(tables ? loads : 0) && shifts==loads*(tables ? 3 : (Variant==11 && bits ? 64 : 3*64)));
-        assert(word_loads==(bits ? loads*64 : 0));  // INT2 must fall back to byte decoding
+        assert(word_loads==(bits ? loads*64 : 0));
+        assert(gathers==(bits ? 0 : loads*(256+(tables ? 3 : 0))));
+        assert(word_ands==word_loads*(int2_bits ? 12 : 8));
+        assert(word_muls==word_loads*(int2_bits ? 8 : 4));
+        assert(word_adds==(int2_bits ? word_loads*4 : 0));
         assert(max_read_ahead==(loads ? unroll*256 : 0));
         assert(transfers==(grouped() ? loads/2 : loads));
         assert(signals[PIPE_MTE2][PIPE_V]==transfers && signals[PIPE_V][PIPE_MTE2]==transfers+(fifo()?4:3));

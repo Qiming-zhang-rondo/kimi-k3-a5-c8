@@ -579,6 +579,8 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
                     vf_unpack_mxfp2_mask<BLOCK_N * BLOCK_K>(packed[p].ptr(), nz[z].ptr());
                 else if constexpr ((kVariant == 7 or kVariant == 10) and cfg.w2_lut == layout::kMxFp2Lut)
                     vf_unpack_w2_bits<BLOCK_N * BLOCK_K>(packed[p].ptr(), nz[z].ptr());
+                else if constexpr (kVariant == 7 and cfg.w2_lut == layout::kInt2Lut)
+                    vf_unpack_int2_bits<BLOCK_N * BLOCK_K>(packed[p].ptr(), nz[z].ptr());
                 else
                     vf_unpack_w2_nz<BLOCK_N * BLOCK_K, cfg.w2_lut, kVariant == 1>(packed[p].ptr(), nz[z].ptr());
                 notify<PIPE_V, PIPE_MTE2>(packed_empty, p);

@@ -325,6 +325,9 @@ def run(args):
                 if rank == 0:
                     records.append(row)
                     if args.task == 'phases':
+                        for label, data in row['phases'].get('operator', {}).items():
+                            print('M2_CORE_US', label, 'P50', round(data['p50_us'], 2),
+                                  'P95', round(data['p95_us'], 2), flush=True)
                         for label, data in row['phases']['timings'].items():
                             print('M2_PHASE_US', label, {k: round(v['p50_us'], 2) for k, v in data['ep_max'].items()},
                                   flush=True)
@@ -384,6 +387,8 @@ def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=['precision', 'perf', 'phases'], default='precision')
+    parser.add_argument('--measure-core', action='store_true',
+                        help='Additionally time repeated MegaMoE-only graph replay in a phases run')
     parser.add_argument('--hidden-size', type=int, choices=(3072, 5120), default=3072,
                         help='BF16 input/output and shared expert width. Routed experts use 1536 channels.')
     parser.add_argument('--weight-format', choices=['mxfp2', 'int2'], default='mxfp2',
@@ -408,6 +413,8 @@ if __name__ == '__main__':
     parser.add_argument('--share', action='store_true', help='Also emit a path-free compressed numeric report')
     parser.add_argument('--output', default='w2-decode.json')
     args = parser.parse_args()
+    if args.measure_core and args.task != 'phases':
+        parser.error('--measure-core needs --task phases')
     if not (1 <= min(args.sizes) <= max(args.sizes) <= min(4096, args.capacity)):
         parser.error('sizes must be between 1 and min(4096, capacity)')
     if min(args.samples, args.repeats) < 1 or len(set(args.modes)) != len(args.modes):
