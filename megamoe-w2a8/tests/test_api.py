@@ -308,14 +308,24 @@ class TestForward(unittest.TestCase):
                 self.dg.fp8_fp4_mega_moe(torch.empty(2, 1536), *weights, self.buf, w2_variant=name)
         self.assertFalse(self.events)
 
+    def test_large_projected_lookup(self):
+        select = self.dg._select_w2_variant
+        for m, expected in [(1024, 'wide'), (1025, 'table'), (1536, 'table'),
+                            (2048, 'table'), (4096, 'table'), (4097, 'base')]:
+            self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False, 5120), expected)
+            self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', True, 5120), 'base')
+            self.assertEqual(select(self.dg.W2A8, m, 'auto', False, 5120), 'base')
+            self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'base', False, 5120), 'base')
+
     def test_auto_specialization(self):
         select = self.dg._select_w2_variant
         self.assertEqual(self.dg._W2_VARIANTS.index('balance'), 31)
         for i, name in enumerate(('front2', 'front3', 'push8', 'direct8'), start=36):
             self.assertEqual(self.dg._W2_VARIANTS.index(name), i)
-            for m in (0, 1, 2):
+            limit = 8 if name in ('front2', 'front3') else 2
+            for m in range(limit + 1):
                 self.assertEqual(select(self.dg.MXFP2_W2A8, m, name, False, 5120), name)
-            for fmt, m, burst, h in ((self.dg.MXFP2_W2A8, 2, False, 3072), (self.dg.MXFP2_W2A8, 3, False, 5120),
+            for fmt, m, burst, h in ((self.dg.MXFP2_W2A8, 2, False, 3072), (self.dg.MXFP2_W2A8, limit + 1, False, 5120),
                                      (self.dg.MXFP2_W2A8, 2, True, 5120), (self.dg.W2A8, 2, False, 5120)):
                 with self.assertRaisesRegex(ValueError, 'MXFP2'):
                     select(fmt, m, name, burst, h)
@@ -328,7 +338,7 @@ class TestForward(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'MXFP2'):
                 select(self.dg.W2A8, 8, candidate, False)
         for m in range(1, 65):
-            choice = 'balance' if 5 <= m <= 8 else 'paired' if 3 <= m <= 4 else 'front2' if m == 2 else 'mask'
+            choice = 'front2' if 2 <= m <= 8 else 'mask'
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False, 5120), choice)
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'mask', False, 5120), 'mask')
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False, 3072), 'mask')

@@ -83,7 +83,8 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
     static_assert(kFrontWaves == 0 or kFrontWaves == 2 or kFrontWaves == 3);
     static_assert(!kFront or (kNumAICoresPerDomain == 16 and num_local_n_blocks[0] == 6 and
                   num_local_n_blocks[1] == 3 and num_local_n_blocks[2] == 20));
-    const uint32_t front_padding = kFront and num_shared_tokens == 2 and num_routed_m_blocks >= 2 * kFrontWaves
+    const uint32_t front_padding = kFront and num_shared_tokens >= 2 and num_shared_tokens <= 8 and
+                                   num_routed_m_blocks >= 2 * kFrontWaves
         ? kSkippedPerWave * kFrontWaves : 0;
     const uint32_t num_tasks[]{
         num_routed_m_blocks * num_local_n_blocks[0] + front_padding,
@@ -120,12 +121,11 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                               kConfig.num_max_tokens_per_rank >= 4096)
                     lookahead = 6 * num_local_n_blocks[0];
                 if constexpr (kBalanceDecodeRows) {
+                    // Even the shortest lookahead must include every padded slot.
+                    static_assert(!kFront or kSkippedPerWave * kFrontWaves <= kDefaultLookahead);
                     if (num_shared_tokens >= 8 or (num_shared_tokens >= 4 and num_routed_m_blocks >= 24))
                         lookahead = 6 * num_local_n_blocks[0];
                     else if (num_shared_tokens == 2 or num_shared_tokens == 3) {
-                        // For M=2 at most 12 of the 24 lookahead slots are
-                        // padding. The required Linear1 prefix is always real.
-                        static_assert(!kFront or kSkippedPerWave * kFrontWaves <= 4 * num_local_n_blocks[0]);
                         lookahead = 4 * num_local_n_blocks[0];
                     }
                 }

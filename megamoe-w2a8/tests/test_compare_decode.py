@@ -69,7 +69,12 @@ class TestCompare(unittest.TestCase):
         self.assertEqual(t['w2_front3_fused']['vs_w2_auto_fused']['p50_speedup'], 8 / 8.5)
         for variant in ('front2', 'front3', 'push8', 'direct8'):
             tool.validate_decode_variants([variant], 'mxfp2', 5120, [2])
-            for fmt, h, sizes in [('int2', 5120, [2]), ('mxfp2', 5120, [2, 3]), ('mxfp2', 3072, [2])]:
+            if variant in ('front2', 'front3'):
+                tool.validate_decode_variants([variant], 'mxfp2', 5120, list(range(2, 9)))
+            else:
+                with self.assertRaisesRegex(ValueError, 'push8'):
+                    tool.validate_decode_variants(['front2', variant], 'mxfp2', 5120, [2, 3])
+            for fmt, h, sizes in [('int2', 5120, [2]), ('mxfp2', 5120, [2, 9]), ('mxfp2', 3072, [2])]:
                 with self.assertRaisesRegex(ValueError, 'front2'):
                     tool.validate_decode_variants([variant], fmt, h, sizes)
 
@@ -173,6 +178,19 @@ class TestCompare(unittest.TestCase):
         self.assertEqual(result['overall']['w2_serial']['vs_w4_serial']['cases_p50_reduction_ge_20pct'], 0)
         self.assertLess(result['cases'][0]['graph']['w2_stripe_fused']['vs_w4_fused']['gap_us'], 0)
         self.assertNotIn('gap_us', result['overall']['w2_fused']['vs_w8_fused'])
+
+    def test_w4_ten_percent_latency_target(self):
+        data = fixture(True)
+        for record, w2 in zip(data['records'], (90, 91)):
+            record['graph']['w4_fused']['ep_max_us'] = [100] * 3
+            record['graph']['w2_fused']['ep_max_us'] = [w2] * 3
+        result = tool.compare(data)
+        overall = result['overall']['w2_fused']['vs_w4_fused']
+        self.assertEqual(overall['cases_p50_reduction_ge_10pct'], 1)
+        self.assertEqual(overall['cases_p50_reduction_ge_20pct'], 0)
+        self.assertEqual(overall['median_case_gap_10pct_us'], .5)
+        self.assertIn('>=10% in 1/2 cases', tool.w4_summary(overall, 2))
+        self.assertNotIn('gap_10pct_us', result['overall']['w2_fused']['vs_w8_fused'])
 
     def test_w4_cli_summary(self):
         with TemporaryDirectory() as tmp:

@@ -25,9 +25,10 @@ BLOCK_N = _C._mega_moe_block_n
 def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     # A local choice only. The collective template, route metadata and final
     # retirement handshake are identical across all automatic choices.
-    if variant in _FRONT_VARIANTS and (mma_type != MXFP2_W2A8 or model_hidden != 5120 or
-                                       not 0 <= rows <= 2 or burst):
-        raise ValueError('front2, front3, push8 and direct8 require MXFP2, H=5120, M=0..2 and no burst')
+    if variant in _FRONT_VARIANTS:
+        limit = 8 if variant in ('front2', 'front3') else 2
+        if mma_type != MXFP2_W2A8 or model_hidden != 5120 or not 0 <= rows <= limit or burst:
+            raise ValueError(f'{variant} requires MXFP2, H=5120, M=0..{limit} and no burst')
     if variant in _MUL_VARIANTS:
         if mma_type != MXFP2_W2A8 or burst or model_hidden != 5120 or not 0 <= rows <= 64:
             raise ValueError('mul decoding requires MXFP2, H=5120, M=0..64 and no burst')
@@ -43,16 +44,18 @@ def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
         raise ValueError('balance requires H=5120 and M<=8')
     if variant != 'auto':
         return variant
-    if mma_type != MXFP2_W2A8 or burst or rows > 1024:
+    if mma_type != MXFP2_W2A8 or burst:
         return 'base'
+    if rows > 1024:
+        # Above 1024 the ordinary return protocol is retained. The activation
+        # table still avoids evaluating SiTUGLU for every routed row.
+        return 'table' if model_hidden == 5120 and rows <= 4096 else 'base'
     # Zero local rows can still mean many expert rows from other ranks.
     if rows == 0:
         return 'wide'
-    # The shared second GEMM has ten tasks per locality domain at H=5120.
-    if model_hidden == 5120 and rows == 2:
+    # Keep the four cores with an extra shared task off the first two waves.
+    if model_hidden == 5120 and 2 <= rows <= 8:
         return 'front2'
-    if model_hidden == 5120 and 3 <= rows <= 8:
-        return 'balance' if rows >= 5 else 'paired'
     return 'mask' if rows <= 64 else ('table' if rows < 512 else 'wide')
 
 
@@ -422,15 +425,17 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
 
     For W2 decode, w2_return_burst=True allows one extra nonblocking return
     attempt after dispatch when no epilogue progressed in this iteration.
-    For MXFP2 at H=5120, 'auto' selects 'front2' at M=2, 'paired' at M=3..4
-    and 'balance' at M=5..8. 'front2' and 'front3' give the first two or
+    For MXFP2 at H=5120, 'auto' selects 'front2' at M=2..8.
+    Explicit 'front2' and 'front3' give the first two or
     three routed waves to cores with one shared first-layer task each,
-    keeping the paired decoder. Explicit MXFP2 variants for H=5120 and
-    M=0..2 also use front2 scheduling. 'push8' reserves eight return slots.
+    keeping the paired decoder. Both accept M=0..8 at H=5120. M<2 or
+    too few routed blocks use the ordinary task order. 'push8' and 'direct8'
+    are limited to M=0..2 and use front2 scheduling with eight return slots.
     'direct8' additionally decodes half of each routed tile on each AIV
     with independent L1B credits. Both require the default striped layout.
     The remaining nonempty MXFP2 cases use
     'mask' at M=1..64, 'table' at 65..511 and 'wide' at 512..1024.
+    H=5120 also uses 'table' at 1025..4096.
     An empty source also runs 'wide' to return other ranks' rows.
     Larger batches keep the original path. 'mask' folds the bit shifts
     into integer coefficients. 'paired' has the mask schedule and decodes

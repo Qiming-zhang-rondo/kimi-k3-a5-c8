@@ -112,7 +112,7 @@ Trace replay(unsigned m, unsigned blocks, unsigned core, unsigned ready_after) {
         if (phase == Phase::kLinear2) {
             // Strip the skipped slots from the scheduled prefix before
             // checking the last required expert for this Linear2 task.
-            const bool active = DecodeRows && m==2 && blocks>=2*Front &&
+            const bool active = DecodeRows && m>=2 && m<=8 && blocks>=2*Front &&
                 Workspace.config.model_hidden==5120 && Workspace.config.w2_lut==layout::kMxFp2Lut;
             assert(state.task_base[0] >= (task/6+1)*6 + (active ? 4*Front : 0));
         }
@@ -200,7 +200,7 @@ void check(unsigned m, unsigned blocks) {
 
 template<unsigned V> void check_front(unsigned m, unsigned blocks) {
     constexpr unsigned waves = W2Policy<V>::front_waves;
-    const bool active = m == 2 && blocks >= 2*waves;
+    const bool active = m >= 2 && m <= 8 && blocks >= 2*waves;
     const unsigned padding = active ? 4*waves : 0;
     const unsigned shared = m ? 20 : 0;
     const unsigned sizes[]{12*blocks,6*blocks,2*shared,shared};
@@ -251,11 +251,13 @@ int main() {
         for (unsigned m=0; m<=9; ++m) check<true>(m,blocks);
         for (unsigned m : {16,32,64}) check<true>(m,blocks);
         check<false>(0,blocks); // auto selects wide on an empty source.
-        for (unsigned m : {0,1,2,3,5,8,64}) {
+        for (unsigned m : {0,1,2,3,4,5,6,7,8,9,64}) {
             check_front<36>(m,blocks);
             check_front<37>(m,blocks);
-            check_front<38>(m,blocks);
-            check_front<39>(m,blocks);
+            if (m <= 2) {
+                check_front<38>(m,blocks);
+                check_front<39>(m,blocks);
+            }
         }
     }
 }

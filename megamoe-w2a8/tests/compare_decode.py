@@ -2,7 +2,7 @@
 
 P50/P95 cover EP-max microseconds per replay, averaged over --repeats.
 median_speedup is the median paired ratio. p50_speedup divides the two
-latency medians. The W4 target is W2 P50 <= 0.8 * W4 P50 in the same mode.
+latency medians. Compare W2 P50 to 90% and 80% of W4 P50 in the same mode.
 Positive reduction percentages mean lower latency. A positive gap_us is the
 remaining time to save. Median case reductions weight each case equally.
 """
@@ -39,8 +39,11 @@ def decode_dimensions(hidden_size):
 
 def validate_decode_variants(variants, weight_format, hidden_size, sizes):
     if set(variants).intersection(FRONT_VARIANTS):
-        require(weight_format == 'mxfp2' and hidden_size == 5120 and sizes == [2],
-                'front2, front3, push8 and direct8 require MXFP2, H=5120 and --sizes 2')
+        require(weight_format == 'mxfp2' and hidden_size == 5120 and sizes and
+                all(2 <= m <= 8 for m in sizes),
+                'front2, front3, push8 and direct8 require MXFP2, H=5120 and sizes 2..8')
+        if set(variants).intersection(('push8', 'direct8')):
+            require(sizes == [2], 'push8 and direct8 require --sizes 2')
     # Sizes are the requested nonempty batch sizes. An individual rank can
     # still be empty in a zero, zero_hot or mixed routing case.
     if any(v in MUL_VARIANTS for v in variants):
@@ -117,6 +120,7 @@ def add_w4_reductions(graph):
         for field in ('p50', 'p95'):
             us = w4[field + '_us']
             stats[field + '_reduction_pct'] = 100 * (us - row[field + '_us']) / us
+        stats['gap_10pct_us'] = row['p50_us'] - 0.9 * w4['p50_us']
         stats['gap_us'] = row['p50_us'] - 0.8 * w4['p50_us']
 
 
@@ -124,7 +128,9 @@ def w4_summary(stats, n):
     return (f'P50 latency down >=20% in {stats["cases_p50_reduction_ge_20pct"]}/{n} cases, '
             f'median case reduction P50 {stats["median_case_p50_reduction_pct"]:+.2f}%, '
             f'P95 {stats["median_case_p95_reduction_pct"]:+.2f}%, '
-            f'paired {stats["median_speedup"]:.3f}x, wins {stats["win_rate"]:.1%}')
+            f'paired {stats["median_speedup"]:.3f}x, wins {stats["win_rate"]:.1%}, '
+            f'P50 latency down >=10% in {stats["cases_p50_reduction_ge_10pct"]}/{n} cases, '
+            f'median gap to 10% {stats["median_case_gap_10pct_us"]:+.2f} us')
 
 
 def metrics(times):
@@ -202,7 +208,9 @@ def compare(data):
                 continue
             comparisons = [c['graph'][label][ref] for c in cases]
             if ref.startswith('vs_w4_'):
-                stats.update(cases_p50_reduction_ge_20pct=sum(c['gap_us'] <= 0 for c in comparisons),
+                stats.update(cases_p50_reduction_ge_10pct=sum(c['gap_10pct_us'] <= 0 for c in comparisons),
+                             median_case_gap_10pct_us=median(c['gap_10pct_us'] for c in comparisons),
+                             cases_p50_reduction_ge_20pct=sum(c['gap_us'] <= 0 for c in comparisons),
                              median_case_p50_reduction_pct=median(c['p50_reduction_pct'] for c in comparisons),
                              median_case_p95_reduction_pct=median(c['p95_reduction_pct'] for c in comparisons))
             cells = [c['median_speedup'] for c in comparisons]

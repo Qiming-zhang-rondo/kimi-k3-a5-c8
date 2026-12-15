@@ -61,17 +61,16 @@ W2 以 `uint8` 保存四个相邻的 2 位码。相同的字节可用两种规�
 
 ## 默认 MXFP2 解码路径
 
-`m2_mega_moe(..., low_latency=True, w2_variant='auto')` 按本卡输入行数选择已编译的模板。每个 rank 使用同一个低延迟通信协议。空卡也必须调用。INT2、W4、W8、显式 Burst 以及 M>1024 沿用原路径。需要回归时指定 `w2_variant='base'`。
+`m2_mega_moe(..., low_latency=True, w2_variant='auto')` 按本卡输入行数选择已编译的模板。每个 rank 使用同一个低延迟通信协议。空卡也必须调用。INT2、W4、W8、显式 Burst 和其他宽度的 M>1024 沿用原路径。需要回归时指定 `w2_variant='base'`。
 
 | 本卡 M | 模板 | 主要变化 |
 | --- | --- | --- |
 | 0 | `wide` | 本卡无输入，仍计算其余卡分来的专家任务，使用按目的卡分组回传 |
-| 2 且 H=5120 | `front2` | 沿用 paired 解码。共享第一层有额外任务的 0～3 号核先跳过两轮路由任务，其余 12 核先跑，随后恢复 16 核。每域独立分配，少于 4 个路由块时沿用原排程 |
-| 3～4 且 H=5120 | `paired` | AIV0 将两个 2 bit 码一起处理，复用一组偏置计算，输出次序保持不变 |
-| 5～8 且 H=5120 | `balance` | 保留 `paired` 解码。共享专家第二层移到每域的 6～15 号核，避开第一层已分配双份任务的核 |
+| 2～8 且 H=5120 | `front2` | 采用 paired 解码。每域先让共享第一层负载较轻的 12 个核接前两轮路由任务，随后恢复 16 核。少于 4 个路由块时沿用原排程 |
 | 1～64 的其余情况 | `mask` | AIV0 用位掩码和整数乘加直接生成 E4M3 字节，保留小批量行均衡 |
 | 65～511 | `table` | 叠加稀疏拉取、FIX 槽轮换和按目的卡分组。利用连续来源索引，合读至多 4 行，按 Top-12 槽位逐行写回 |
 | 512～1024 | `wide` | 同上，每次合读至多 8 行，尾部只搬有效行 |
+| 1025～4096 且 H=5120 | `table` | 在常规回传路径启用 SiTUGLU 查表。跨卡协议不变 |
 
 `table` 和 `wide` 在两个 beta 均为 10 时启用 SiTUGLU 激活查表，自定义 beta 仍直接计算。`flow` 便于单独测量关闭激活查表时的四行回传。所有默认路径都保留完整的跨卡完成握手。单独的 `early` 和 `comm` 实验才启用提前通知。
 
@@ -101,6 +100,26 @@ bash run.sh perf "${opts[@]}" --patterns local24 spread24 ring24 local12 spread1
 ```
 
 `--measure-edges` 分别回放输入准备和输出投影。独立回放会改变缓存和图间开销，不能将三段相加推算整层。整层结论以 `perf` 为准。路由对照中每卡固定 24 条路由，后缀为每卡活跃专家数。同后缀同种子的 512 个专家接收计数逐项相同。`local` 全本地，`spread` 每个目的卡分到 3 条，`ring` 全部发到下一张卡。三组均保留通信协议和完成握手。
+
+### 单卡输入准备与 EP8 回放
+
+`prepare` 只占用指定的单卡，默认对比串行、双流和融合输入准备。它会替换输入再回放，验证路由和共享量化结果、双流对串行的逐字节一致性，以及各入口相对各自 BF16 降维结果的量化精度。融合 GEMM 与框架 matmul 的舍入差异单独记录在 `fused_vs_serial` 中。单卡结果不含跨卡、专家和输出投影。
+
+```bash
+bash run.sh prepare --device 0 --sizes 2 4 8 --samples 40 --repeats 32 --output results/prepare.json
+```
+
+用同一张图内的各卡最大耗时比较整层。下列命令需要八张空闲卡。串行和双流同轮测量，融合另跑，避免把不同 GEMM 的输出当作同一个逐位金标。每个模式仍以同模式等值 W8 输出校验。原 M=3～4 默认是 `paired`，M=5～8 是 `balance`。P 的大 M 测试使用当前 W2 和 W4 共用的低延迟专家入口，4096 行使用 prefill 投影分块。没有测注意力或模型全链路。
+
+```bash
+common=(--hidden-size 5120 --weight-format mxfp2 --capacity 4096 --transport hccl
+        --share --compare-w4 --max-error 0 --patterns uniform --seeds 1069 3781 9013)
+bash run.sh perf "${common[@]}" --sizes 2 4 8 --modes serial stream --variants auto --output results/streams.json
+bash run.sh perf "${common[@]}" --sizes 2 3 4 5 6 7 8 --modes fused --variants paired auto balance --output results/decode.json
+bash run.sh perf "${common[@]}" --sizes 512 1024 1536 2048 4096 --modes fused --variants auto table wide --output results/large.json
+```
+
+`gap_10pct_us` 为 W2 的 P50 减去同模式 W4 的 P50 × 0.9，`gap_us` 继续用 0.8。小于等于零表示达到对应目标。汇总先按相同 M、路由和种子配对，再取中位数。两列中位数的比值可能不同。更多数据见[小批量和长输入实测](W2A8_EP8_RESULTS.md)。
 
 ### 可选双 AIV 解码
 

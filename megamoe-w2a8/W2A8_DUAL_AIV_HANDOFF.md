@@ -1,5 +1,7 @@
 # W2A8 双 AIV 解码：实测结论与交接（Qiming agent，2026-12-15）
 
+最新结果见[复测记录](W2A8_EP8_RESULTS.md)。`direct8` 和 `push8` 的性能对照只接受每卡 M=2。
+
 目标：H=5120 EP8 小批量（M=1..8）的 W2A8 decode 整层延迟要明显优于 W4A8，并尽量逼近/超过 W4A4。
 
 本文件汇总我这边的探针数据、kernel 集成尝试、踩到的死锁与排查结论；主线已由另一位 agent 落了
@@ -92,7 +94,7 @@ AIV1 做 K 后半，AIV1 的 producer 在 epilogue 轮询里推进，GM 计数�
    # 由 tests/with_idle_ep8.sh 抢 /tmp/npu241.lock，避免和另一位 agent 抢 241 的卡
    bash tests/with_idle_ep8.sh bash run.sh perf \
      --weight-format mxfp2 --hidden-size 5120 --capacity 4096 \
-     --sizes 2 4 5 8 --seeds 9013 --patterns uniform --modes fused \
+     --compare-w4 --sizes 2 --seeds 9013 --patterns uniform --modes fused \
      --variants front2 push8 direct8 --samples 15 --repeats 5 --output results/m2-direct.json
    ```
    先看 precision（`w2_direct8_fused` 是否 exact）与 P50；再和 `front2`/`push8` 对比，确认

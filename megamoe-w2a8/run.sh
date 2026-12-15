@@ -13,8 +13,8 @@ case "$task" in
   int2_5120) exec "$py" tests/int2_5120.py "$@" ;;
   compile) exec bash tests/compile_probe.sh "$root/deepgemm" "$root/.run/offline" ;;
   cpu) export TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"; exec "$py" -m unittest discover -s tests -v "$@" ;;
-  aiv|aivprof|build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
-  *) echo 'Usage: bash run.sh [cpu|compile|aiv|aivprof|build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
+  prepare|aiv|aivprof|build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|prepare|aiv|aivprof|build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -92,6 +92,9 @@ if [[ "$task" == aivprof ]]; then
     "$py" tests/aiv_counters.py "$out" --output "$out/summary.json" "${counter_args[@]}"
     echo "Local profiles in $out. Share only the reviewed summary.json."
     exit 0
+fi
+if [[ "$task" == prepare ]]; then
+    exec "$py" tests/prepare_probe.py "$@"
 fi
 if [[ "$task" == aiv ]]; then
     exec "$py" tests/aiv_probe.py "$@"

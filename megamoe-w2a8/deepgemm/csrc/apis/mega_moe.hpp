@@ -278,8 +278,9 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
                    "mul decoding requires H=5120 and M<=64");
     DJ_HOST_ASSERT(w2_variant < 34 or w2_variant > 35 or (num_tokens >= 5 and num_tokens <= 8),
                    "balanced mul decoding requires M=5..8");
-    DJ_HOST_ASSERT(w2_variant < 36 or (model_hidden == 5120 and num_tokens <= 2),
-                   "front2, front3, push8 and direct8 require H=5120 and M<=2");
+    DJ_HOST_ASSERT(w2_variant < 36 or (model_hidden == 5120 and num_tokens <= 8),
+                   "front scheduling requires H=5120 and M<=8");
+    DJ_HOST_ASSERT(w2_variant < 38 or num_tokens <= 2, "push8 and direct8 require M<=2");
     DJ_HOST_ASSERT(w2_variant != 31 or (model_hidden == 5120 and num_tokens <= 8),
                    "balance requires H=5120 and M<=8");
     if (w2 or m2_w4) {
