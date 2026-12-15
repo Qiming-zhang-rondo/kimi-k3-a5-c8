@@ -478,6 +478,7 @@ int main() {
         std::vector<uint32_t> rows(64,0);
         for (unsigned j=0;j<active;++j) rows[(17*j+3)%64]=1+j%3;
         check<true,layout::kMxFp2Lut,W2Policy<36>::producer,W2Policy<36>::front_waves>(2,rows,weights);
+        check<true,layout::kMxFp2Lut,W2Policy<40>::producer,W2Policy<40>::front_waves>(2,rows,weights);
         check<true,layout::kMxFp2Lut,W2Policy<37>::producer,W2Policy<37>::front_waves>(2,rows,weights);
     }
     // Zero source with remote work, idle destinations, a full ring and

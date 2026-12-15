@@ -13,6 +13,18 @@ tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
 
+class TestCaptureOrders(unittest.TestCase):
+    def test_positions(self):
+        orders = tool.capture_orders(['auto', 'frontpipe256'], 120)
+        self.assertEqual(len({tuple(order) for order in orders}), 6)
+        for col in ('w4_fused', 'w2_auto_fused', 'w2_frontpipe256_fused'):
+            self.assertEqual(sorted(row.index(col) for row in orders), [1, 1, 2, 2, 3, 3])
+        for variants, n in [(['auto'], 120), (['auto', 'auto'], 120),
+                            (['front2', 'front3'], 120), (['auto', 'frontpipe256'], 18)]:
+            with self.assertRaises(ValueError):
+                tool.capture_orders(variants, n)
+
+
 def fixture(compare_w4=False):
     args = dict(task='perf', weight_format='mxfp2', transport='hccl', modes=['serial', 'fused'], max_error=0.,
                 capacity=4096, samples=3, repeats=8, sizes=[1, 64], seeds=[127], patterns=['uniform'],
@@ -32,6 +44,96 @@ def fixture(compare_w4=False):
         precision = {k: dict(exact=True, max_row_error=0.) for k in graph}
         records.append(dict(size=size, seed=127, pattern='uniform', precision=precision, graph=graph))
     return dict(meta=meta, records=records)
+
+
+def rotated_fixture():
+    data = fixture(compare_w4=True)
+    meta = data['meta']
+    meta['dimensions'] = tool.decode_dimensions(5120)
+    args = meta['args']
+    args.update(hidden_size=5120, modes=['fused'], samples=12, sizes=[2, 3, 4, 5, 6, 7, 8],
+                seeds=[127, 542], variants=['auto', 'frontpipe256'], compare_burst=False,
+                rotate_captures=True)
+    middle = ['w4_fused', 'w2_auto_fused', 'w2_frontpipe256_fused']
+    orders = args['crossover_orders'] = [
+        ['w8_fused', *(middle[i] for i in indices), 'w2_fused']
+        for indices in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))]
+    scale = dict(w8_fused=6, w4_fused=5, w2_fused=7, w2_auto_fused=4.5, w2_frontpipe256_fused=4)
+    exact = dict(exact=True, max_row_error=0.)
+    records = data['records'] = []
+    for seed_idx, seed in enumerate(args['seeds']):
+        for size_idx, size in enumerate(args['sizes']):
+            start = (seed_idx + size_idx) % 6
+            graph = {}
+            for label, factor in scale.items():
+                # Each capture contributes one forward and one reverse sample.
+                # Assign a fixed cost to each graph position and replay direction.
+                times = [factor * (20 + order.index(label) + reverse)
+                         for order in orders[start:] + orders[:start] for reverse in (0, 1)]
+                ordered = sorted(times)
+                graph[label] = dict(ep_max_us=times, p50_us=(ordered[5] + ordered[6]) / 2,
+                                    p95_us=ordered[-1], replay=exact.copy(), timed=exact.copy(),
+                                    checks_by_order=[[exact.copy(), exact.copy()] for _ in orders])
+            records.append(dict(size=size, seed=seed, pattern='uniform', capture_start=start,
+                                precision={k: exact.copy() for k in graph}, graph=graph))
+    return data
+
+
+class TestRotatedCompare(unittest.TestCase):
+    def test_two_seeds_full_rotation(self):
+        data = rotated_fixture()
+        self.assertEqual([r['capture_start'] for r in data['records']],
+                         [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1])
+        result = tool.compare(json.loads(json.dumps(data)))
+        self.assertEqual(len(result['cases']), 14)
+        self.assertEqual(result['crossover_orders'], data['meta']['args']['crossover_orders'])
+        self.assertEqual(result['samples_per_order'], 2)
+        self.assertEqual([r['capture_start'] for r in result['cases']], [r['capture_start'] for r in data['records']])
+        for graph, n in [(result['overall'], 168)] + [(case['graph'], 12) for case in result['cases']]:
+            candidate = graph['w2_frontpipe256_fused']
+            self.assertEqual((candidate['p50_us'], candidate['p95_us']), (90, 96))
+            for base, ratio in [('w4_fused', 1.25), ('w2_auto_fused', 1.125)]:
+                stats = candidate['vs_' + base]
+                self.assertEqual((stats['pairs'], stats['wins']), (n, n))
+                self.assertEqual(stats['p50_speedup'], ratio)
+
+    def test_reject_wrong_rotation(self):
+        for name, change in (
+                ('absent', lambda a: a.pop('crossover_orders')),
+                ('duplicate', lambda a: a['crossover_orders'].__setitem__(2, a['crossover_orders'][1])),
+                ('reordered', lambda a: a['crossover_orders'].reverse()),
+                ('missing W4', lambda a: a.update(compare_w4=False)),
+                ('wrong mode', lambda a: a.update(modes=['serial'])),
+                ('odd samples per order', lambda a: a.update(samples=18))):
+            with self.subTest(name=name):
+                data = rotated_fixture()
+                change(data['meta']['args'])
+                with self.assertRaisesRegex(ValueError, 'capture'):
+                    tool.compare(data)
+        for name, change in (('missing', lambda r: r.pop('capture_start')),
+                             ('wrong start for second seed', lambda r: r.update(capture_start=0))):
+            with self.subTest(name=name):
+                data = rotated_fixture()
+                change(data['records'][7])
+                with self.assertRaisesRegex(ValueError, 'starting order'):
+                    tool.compare(data)
+
+    def test_reject_incomplete_or_inexact_rotated_checks(self):
+        for name, change in (
+                ('missing checks', lambda g: g['w8_fused'].pop('checks_by_order')),
+                ('missing order', lambda g: g['w2_fused']['checks_by_order'].pop()),
+                ('missing timed check', lambda g: g['w2_auto_fused']['checks_by_order'][3].pop()),
+                ('inexact replay', lambda g: g['w4_fused']['checks_by_order'][0][0].update(exact=False)),
+                ('timed error', lambda g: g['w2_frontpipe256_fused']['checks_by_order'][4][1].update(max_row_error=1e-9))):
+            with self.subTest(name=name):
+                data = rotated_fixture()
+                change(data['records'][-1]['graph'])
+                with self.assertRaisesRegex(ValueError, 'rotated replay'):
+                    tool.compare(data)
+        data = rotated_fixture()
+        data['records'][-1]['graph']['w2_auto_fused']['ep_max_us'].pop()
+        with self.assertRaisesRegex(ValueError, 'unpaired'):
+            tool.compare(data)
 
 
 class TestCompare(unittest.TestCase):
@@ -62,14 +164,20 @@ class TestCompare(unittest.TestCase):
         trial = tool.metrics({'w8_serial': [4], 'w2_serial': [3], 'w2_twice4_serial': [2]})
         self.assertNotIn('vs_w2_auto_serial', trial['w2_twice4_serial'])
 
+    def test_frontpipe_single_row(self):
+        tool.validate_decode_variants(['auto', 'frontpipe256'], 'mxfp2', 5120, [1, 2, 8])
+        for variants, sizes in [(['frontpipe256'], [0]), (['front2', 'frontpipe256'], [1])]:
+            with self.assertRaises(ValueError):
+                tool.validate_decode_variants(variants, 'mxfp2', 5120, sizes)
+
     def test_front_vs_original_paired(self):
         t = tool.metrics({'w8_fused': [10], 'w2_fused': [12], 'w2_auto_fused': [8],
                           'w2_paired_fused': [9], 'w2_front3_fused': [8.5]})
         self.assertEqual(t['w2_auto_fused']['vs_w2_paired_fused']['p50_speedup'], 9 / 8)
         self.assertEqual(t['w2_front3_fused']['vs_w2_auto_fused']['p50_speedup'], 8 / 8.5)
-        for variant in ('front2', 'front3', 'push8', 'direct8'):
+        for variant in ('front2', 'front3', 'push8', 'direct8', 'frontpipe256'):
             tool.validate_decode_variants([variant], 'mxfp2', 5120, [2])
-            if variant in ('front2', 'front3'):
+            if variant in ('front2', 'front3', 'frontpipe256'):
                 tool.validate_decode_variants([variant], 'mxfp2', 5120, list(range(2, 9)))
             else:
                 with self.assertRaisesRegex(ValueError, 'push8'):
@@ -80,8 +188,11 @@ class TestCompare(unittest.TestCase):
 
     def test_direct_controls(self):
         for mode in ('fused', 'stream', 'serial'):
-            labels = {'w8': 12, 'w4': 10, 'w2': 11, 'w2_auto': 9, 'w2_front2': 9, 'w2_push8': 8.5, 'w2_direct8': 8}
+            labels = {'w8': 12, 'w4': 10, 'w2': 11, 'w2_auto': 9, 'w2_front2': 9, 'w2_push8': 8.5, 'w2_direct8': 8, 'w2_frontpipe256': 7.5}
             stats = tool.metrics({f'{k}_{mode}': [v] for k, v in labels.items()})
+            pipe = stats[f'w2_frontpipe256_{mode}']
+            for name in ('w2_auto', 'w2_front2', 'w4'):
+                self.assertAlmostEqual(pipe[f'vs_{name}_{mode}']['p50_speedup'], labels[name] / 7.5)
             trial = stats[f'w2_direct8_{mode}']
             for name in ('w2_auto', 'w2_front2', 'w2_push8', 'w4'):
                 self.assertEqual(trial[f'vs_{name}_{mode}']['p50_speedup'], labels[name] / 8)

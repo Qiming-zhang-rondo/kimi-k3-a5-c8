@@ -11,7 +11,7 @@ from .w2 import transform_w2a8_weights
 W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
-_FRONT_VARIANTS = ('front2', 'front3', 'push8', 'direct8')
+_FRONT_VARIANTS = ('front2', 'front3', 'push8', 'direct8', 'frontpipe256')
 _MUL_VARIANTS = ('mul4', 'twice4', 'mul4_balance', 'twice4_balance')
 _W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
                 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance',
@@ -26,7 +26,7 @@ def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     # A local choice only. The collective template, route metadata and final
     # retirement handshake are identical across all automatic choices.
     if variant in _FRONT_VARIANTS:
-        limit = 8 if variant in ('front2', 'front3') else 2
+        limit = 8 if variant in ('front2', 'front3', 'frontpipe256') else 2
         if mma_type != MXFP2_W2A8 or model_hidden != 5120 or not 0 <= rows <= limit or burst:
             raise ValueError(f'{variant} requires MXFP2, H=5120, M=0..{limit} and no burst')
     if variant in _MUL_VARIANTS:
@@ -426,6 +426,11 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     For W2 decode, w2_return_burst=True allows one extra nonblocking return
     attempt after dispatch when no epilogue progressed in this iteration.
     For MXFP2 at H=5120, 'auto' selects 'front2' at M=2..8.
+    'frontpipe256' is opt-in for H=5120, MXFP2 and 0..8 local rows. It
+    uses front2 assignment, loads routed activations and scales before
+    waiting for each weight tile, and releases that slot after its last
+    L0B copy. It extends the two-row BF16 output projection (K=256) to
+    3..8 rows. This does not change the automatic path.
     Explicit 'front2' and 'front3' give the first two or
     three routed waves to cores with one shared first-layer task each,
     keeping the paired decoder. Both accept M=0..8 at H=5120. M<2 or
@@ -572,7 +577,10 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     prefill_sum = 4096 <= m <= 32768 and low_latency is not True
     decode_sum = (2 <= m <= 64 and low_latency is not False) or (128 < m <= (1024 if fused_routes else 1023) and low_latency is True)
     if bf16_up and (decode_sum or prefill_sum or (model_hidden == 5120 and m <= 32768)):
-        output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12])
+        if w2_variant == 'frontpipe256' and 3 <= m <= 8:
+            output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12], True)
+        else:
+            output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12])
         if output is not None:
             return output
     if bf16_up:

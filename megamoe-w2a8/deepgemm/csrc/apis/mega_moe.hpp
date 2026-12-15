@@ -271,7 +271,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const bool w2 = workspace.config.w2_lut != 0;
     const bool m2_w4 = m2_projected and not (workspace.config.routed_w8a8 or w2);
     DJ_HOST_ASSERT(not w2_return_burst or w2);
-    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 39 and !w2_return_burst));
+    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 40 and !w2_return_burst));
     DJ_HOST_ASSERT(w2_variant < 28 or workspace.config.w2_lut == layout::kMxFp2Lut,
                    "hybrid, hybrid8, mask3, balance, mul and front variants require MXFP2 weights");
     DJ_HOST_ASSERT(w2_variant < 32 or w2_variant > 35 or (model_hidden == 5120 and num_tokens <= 64),
@@ -280,7 +280,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
                    "balanced mul decoding requires M=5..8");
     DJ_HOST_ASSERT(w2_variant < 36 or (model_hidden == 5120 and num_tokens <= 8),
                    "front scheduling requires H=5120 and M<=8");
-    DJ_HOST_ASSERT(w2_variant < 38 or num_tokens <= 2, "push8 and direct8 require M<=2");
+    DJ_HOST_ASSERT((w2_variant != 38 and w2_variant != 39) or num_tokens <= 2, "push8 and direct8 require M<=2");
     DJ_HOST_ASSERT(w2_variant != 31 or (model_hidden == 5120 and num_tokens <= 8),
                    "balance requires H=5120 and M<=8");
     if (w2 or m2_w4) {
@@ -379,7 +379,7 @@ static bool has_plain_storage(const torch::Tensor& tensor) {
 
 // Return an empty optional for weights or devices that need the framework matmul.
 static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tensor& routed, const torch::Tensor& weight,
-                                                             const torch::Tensor& shared, const torch::Tensor& gate) {
+                                                             const torch::Tensor& shared, const torch::Tensor& gate, bool short_up) {
     const auto rows = routed.size(0);
     const bool prefill = rows >= 4096 and rows <= 32768;
     DJ_HOST_ASSERT(weight.dim() == 2 and (weight.size(0) == 3072 or weight.size(0) == 5120) and weight.size(1) == 1536);
@@ -440,7 +440,7 @@ static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&m2_project_output<{}, {}, {}>);
 }}
 }}
-)", gate.scalar_type() == at::kFloat ? "float" : "bfloat16_t", width, width == 5120 and rows == 2);
+)", gate.scalar_type() == at::kFloat ? "float" : "bfloat16_t", width, width == 5120 and (rows == 2 or (short_up and rows >= 3 and rows <= 8)));
     if (runtime->get_dry_run()) {
         jit->compile_without_load("m2_project_output", code);
         return result;
@@ -575,7 +575,8 @@ static void register_apis(py::module_& m) {
           py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none(),
           py::arg("routes") = py::none(), py::arg("decode") = false);
     m.def("_m2_shared_sum_", &m2_shared_sum_);
-    m.def("_m2_project_and_add_shared", &m2_project_and_add_shared);
+    m.def("_m2_project_and_add_shared", &m2_project_and_add_shared, py::arg("routed"), py::arg("weight"),
+          py::arg("shared"), py::arg("gate"), py::arg("short_up") = false);
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     m.def("_probe_aiv_channels", &HCCLSymmetricBuffer::probe_channels,
           py::arg("group_name"), py::arg("rank"), py::arg("size"));

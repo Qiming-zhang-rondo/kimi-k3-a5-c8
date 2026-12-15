@@ -2077,7 +2077,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr bool kRoutedW2A8 = kW2Lut != 0;
     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
-    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 39));
+    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 40));
     static_assert(not kRoutedW2A8 or (kM2Projected and kLowLatency and kNumRanks == 8 and kNumExperts == 512 and
                   kNumTopk == 12 and kNumSharedExperts == 1 and kHidden == 1536 and kIntermediateHidden == 1536 and
                   not kRMSNorm and not kRoutedW8A8 and not kLinear1FP4 and not kLinear2FP4 and not kSharedW8A8));

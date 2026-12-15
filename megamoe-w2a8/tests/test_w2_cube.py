@@ -16,8 +16,8 @@ using namespace deep_gemm::mega_moe;
 
 template<unsigned V> void check() {
     using P = W2Policy<V>;
-    static_assert(P::producer == (V < 5 ? V : (V <= 16 ? 3 : (V >= 27 ? 12 + (V-27) : V >= 23 ? 11 : V - 12))));
-    static_assert(P::overlap == (V >= 5 && V <= 16));
+    static_assert(P::producer == (V >= 36 ? 12 : V < 5 ? V : (V <= 16 ? 3 : (V >= 27 ? 12 + (V-27) : V >= 23 ? 11 : V - 12))));
+    static_assert(P::overlap == (V == 40 || (V >= 5 && V <= 16)));
     static_assert(P::double_b == (V == 6 || (V >= 9 && V <= 16)));
     static_assert(P::compact == (V == 7 || (V >= 9 && V <= 16)));
     static_assert(P::two_sf == (V >= 8 && V <= 16));
@@ -39,12 +39,24 @@ template<unsigned V> void check() {
     for (bool balance : {true, false}) {
         unsigned b_slots = balance && !P::double_b ? 1 : 2;
         unsigned b = 0, sf = 0, seq = 0, retired = 0, last[2]{}, a_last[2]{}, a = 0;
+        unsigned cursor = 0, shared = 0, produced = 0;
+        bool offered = false;
         bool wait_first = true;
-        // Shared L1, alternating cold/hot routed experts and shared L2.
-        for (unsigned rows : {0, 1, 17, 33, 128, 129, 256, 32, 16, 31, 0}) {
+        // Model the first four cores in each domain. Both of their
+        // shared Linear1 tasks run before the first routed assignment.
+        for (unsigned rows : {0, 0, 1, 17, 33, 128, 129, 256, 32, 16, 31, 0}) {
             bool direct = !rows;
             unsigned m = aligned(direct ? 16u : rows, FRAC_MN);
-            unsigned k = direct ? 3072 : 1536;
+            unsigned k = direct ? (V >= 36 ? 5120 : 3072) : 1536;
+            if constexpr (V >= 36) {
+                static_assert(P::front_waves == 2 && P::producer == 12 && !P::double_b);
+                static_assert(!P::split && !P::rotate_fix);
+            }
+            if (!direct && !offered) {
+                if constexpr (V >= 36) assert(shared == 2 && cursor == 1);
+                cursor = 0;
+                offered = true;
+            }
             bool compact = P::compact_a(direct, m, k);
             assert(compact == (P::compact && !direct && rows <= 32));
             assert(!P::compact_a(true, 16, 1536) && !P::compact_a(false, 16, 3072));
@@ -52,9 +64,23 @@ template<unsigned V> void check() {
             bool defer_b = P::overlap && !direct && b_slots == 1;
             unsigned mad_k = mad_n == 256 ? L0BSizeBytes / b_slots / 256 : (m <= 128 ? 256 : 128);
             unsigned copies = 0, chunks = 0;
+            unsigned a_acquire[3]{},a_release[3]{};
+            bool held[3]{};
             for (unsigned i = 0; i < k; i += 256) {
-                unsigned slot = i / 256 % 3, a_slot = compact ? 0 : slot;
-                if (!compact || !i) ++copies;
+                unsigned slot = cursor, a_slot = compact ? 0 : slot;
+                if (!direct) {
+                    assert(offered && slot == produced % 3);
+                    ++produced;
+                }
+                cursor = (cursor + 1) % 3;
+                if (!compact || !i) {
+                    ++copies;
+                    assert(!held[a_slot]);
+                    ++a_acquire[a_slot];
+                    held[a_slot]=true;
+                }
+                assert(held[a_slot]);
+                if (compact) assert(a_slot==0 && k*m<=tile);
                 if (!(i / 64 % pairs)) { ++chunks; sf = (sf + 1) % sf_slots; }
                 for (unsigned j = 0; j < 256; j += mad_k) {
                     unsigned offset = compact ? i + j : j;
@@ -72,18 +98,64 @@ template<unsigned V> void check() {
                     wait_first = mad_n == 256;
                     a ^= 1;
                 }
+                if (!compact || i+256==k) {
+                    ++a_release[a_slot]; held[a_slot]=false;
+                }
             }
-            assert(copies == (direct ? 12 : compact ? 1 : 6));
-            assert(chunks == (direct && !P::two_sf ? 2 : 1));
-            assert((k / 256) % 3 == 0 && b == 0 && sf < sf_slots);
+            for(unsigned slot=0;slot<3;++slot)
+                assert(!held[slot] && a_acquire[slot]==a_release[slot]);
+            assert(copies == (direct ? k/256 : compact ? 1 : 6));
+            assert(chunks == ((k/64+pairs-1)/pairs));
+            if (direct && !offered) {
+                ++shared;
+                if constexpr (V >= 36) assert(cursor == (20 * shared) % 3 && chunks == 3);
+            } else if (!direct) {
+                assert(cursor == 0 && produced % 3 == 0);
+            }
+            assert(b == 0 && sf < sf_slots);
+        }
+    }
+}
+// Prefix lengths include zero local tokens with remote work and a
+// shared-only core. AIV0 is not a producer for the shared weights.
+template<unsigned V> void check_front_boundaries() {
+    using P = W2Policy<V>;
+    static_assert(P::front_waves == 2 && !P::split && P::producer == 12);
+    for (unsigned shared = 0; shared <= 2; ++shared) {
+        for (unsigned routed : {0u, 1u, 2u, 6u, 64u}) {
+            unsigned cursor=0, returns[3]{}, waits[3]{};
+            for (unsigned i=0; i<shared; ++i) cursor=(cursor+20)%3;
+            assert(cursor == (shared==2 ? 1 : 2*shared));
+            if (routed) cursor=0;
+            for (unsigned t=0; t<routed; ++t)
+                for (unsigned k=0; k<6; ++k) {
+                    unsigned reads=0, last_read=0;
+                    if (!P::overlap) ++waits[cursor];
+                    // Single full-width MAD or 2 x 2 partial MADs.
+                    unsigned depth=t%2 ? 2 : 1;
+                    for (unsigned i=0; i<depth; ++i) {
+                        if (P::overlap && !i) ++waits[cursor];
+                        for (unsigned n=0; n<depth; ++n) {
+                            ++reads;
+                            if (P::overlap && i+1==depth && n+1==depth)
+                                { last_read=reads; ++returns[cursor]; }
+                        }
+                    }
+                    if (!P::overlap) { last_read=reads; ++returns[cursor]; }
+                    assert(last_read == depth*depth && waits[cursor] == returns[cursor]);
+                    cursor=(cursor+1)%3;
+                }
+            for (unsigned s=0;s<3;++s) assert(waits[s]==2*routed && returns[s]==waits[s]);
+            assert(cursor==(routed ? 0u : 20*shared%3));
         }
     }
 }
 int main() {
+    check_front_boundaries<36>(); check_front_boundaries<40>();
     check<0>(); check<1>(); check<2>(); check<3>(); check<4>(); check<5>();
     check<6>(); check<7>(); check<8>(); check<9>(); check<10>();
     check<11>(); check<12>(); check<13>(); check<14>(); check<15>(); check<16>();
-    check<17>(); check<18>(); check<19>(); check<20>(); check<21>(); check<22>(); check<23>(); check<24>(); check<25>(); check<26>(); check<27>(); check<28>(); check<29>(); check<30>();
+    check<17>(); check<18>(); check<19>(); check<20>(); check<21>(); check<22>(); check<23>(); check<24>(); check<25>(); check<26>(); check<27>(); check<28>(); check<29>(); check<30>(); check<36>(); check<40>();
 }
 '''
 

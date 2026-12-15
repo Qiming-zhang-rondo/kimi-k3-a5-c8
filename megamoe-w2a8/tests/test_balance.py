@@ -73,7 +73,10 @@ template<unsigned V> constexpr bool check_policy() {
     if constexpr (V > 0) return check_policy<V-1>();
     return true;
 }
-static_assert(check_policy<39>());
+static_assert(check_policy<40>());
+static_assert(W2Policy<40>::overlap && !W2Policy<36>::overlap);
+static_assert(!W2Policy<40>::push8 && !W2Policy<40>::split && !W2Policy<40>::double_b);
+static_assert(W2Policy<40>::front_waves == W2Policy<36>::front_waves);
 static_assert(W2Policy<38>::push8 && W2Policy<39>::push8 && !W2Policy<36>::push8);
 static_assert(!W2Policy<38>::split && W2Policy<39>::split);
 
@@ -254,6 +257,7 @@ int main() {
         for (unsigned m : {0,1,2,3,4,5,6,7,8,9,64}) {
             check_front<36>(m,blocks);
             check_front<37>(m,blocks);
+            check_front<40>(m,blocks);
             if (m <= 2) {
                 check_front<38>(m,blocks);
                 check_front<39>(m,blocks);

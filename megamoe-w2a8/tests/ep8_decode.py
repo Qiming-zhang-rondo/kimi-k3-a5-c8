@@ -1,5 +1,6 @@
 """M2 EP8 decode with identical routed weights in W2, W8 and optional packed W4."""
 import argparse
+import copy
 import gzip
 import hashlib
 import json
@@ -15,7 +16,7 @@ import deep_gemm as dg
 from ep8_comm import make_buffer, warmup
 from decode_phases import profile_phases
 from route_controls import ROUTE_CONTROLS, controlled_routes
-from compare_decode import (FRONT_VARIANTS, MUL_VARIANTS, add_w4_reductions, decode_dimensions,
+from compare_decode import (FRONT_VARIANTS, MUL_VARIANTS, add_w4_reductions, capture_orders, decode_dimensions,
                             decode_controls, validate_decode_variants)
 
 W8 = 'fp8xfp8+fp8xfp8'
@@ -147,8 +148,8 @@ def check(actual, ref, label, limit, stats=None, expected=None, expected_shape=N
 
 
 def check_projection(x, down, up, gates):
-    # All precision controls share the output kernel. Independently exercise
-    # every output strip against a BF16 matmul and separate FP32 weighting.
+    # Check the output strips against a BF16 matmul and separate FP32
+    # weighting, then compare the short K implementation with that reference.
     routed = x @ down
     projected = torch.nn.functional.linear(routed, up)
     checks = {}
@@ -159,6 +160,15 @@ def check_projection(x, down, up, gates):
             raise AssertionError('Expected a native projection for contiguous EP8 inputs')
         ref = (projected.float() + x.float() * gate[:, None].float()).bfloat16()
         checks[str(dtype)] = check(actual, ref, 'projection ' + str(dtype), 0., expected_shape=x.shape)
+        if x.size(0) > 8:
+            continue
+        other = dg._C._m2_project_and_add_shared(routed, up, x, gate, True)
+        checks[f'up_{dtype}'] = check(other, actual, 'short K projection', 0., expected_shape=x.shape)
+        if x.size(0) == 8:
+            for n in (1, 3, 5, 6, 7):
+                baseline = dg._C._m2_project_and_add_shared(routed[:n], up, x[:n], gate[:n])
+                alt = dg._C._m2_project_and_add_shared(routed[:n], up, x[:n], gate[:n], True)
+                checks[f'up_{n}_{dtype}'] = check(alt, baseline, 'short K projection', 0., expected_shape=x[:n].shape)
     return checks
 
 
@@ -170,7 +180,30 @@ def clear_routes(buf, m):
         buf.topk_weights[:m].zero_()
 
 
-def benchmark(ops, x, ids, gates, args, buffers):
+def benchmark(ops, x, ids, gates, args, buffers, start=0):
+    if not args.rotate_captures:
+        return capture_and_time(ops, x, ids, gates, args, buffers)
+    # All six permutations use the same input. Restore and verify that input
+    # on every pass. Keep the unmodified samples for each graph in pass order.
+    per = copy.copy(args)
+    per.samples = args.samples // len(args.crossover_orders)
+    samples = {k: [] for k in ops}
+    checks = {k: [] for k in ops}
+    # Rotate the starting order across seeds and sizes to spread warm-up effects.
+    for order in args.crossover_orders[start:] + args.crossover_orders[:start]:
+        result = capture_and_time({k: ops[k] for k in order}, x, ids, gates, per, buffers)
+        for k in ops:
+            samples[k].extend(result[k]['ep_max_us'])
+            checks[k].append([result[k]['replay'], result[k]['timed']])
+    replay = {k: checks[k][-1][0] for k in ops}
+    final = {k: checks[k][-1][1] for k in ops}
+    result = summarize(samples, replay, final)
+    for k in ops:
+        result[k]['checks_by_order'] = checks[k]
+    return result
+
+
+def capture_and_time(ops, x, ids, gates, args, buffers):
     # Retain graph outputs and the auxiliary stream through replay. No stats,
     # host transfers, barriers or reductions inside the timed interval.
     graphs = {}
@@ -228,6 +261,10 @@ def benchmark(ops, x, ids, gates, args, buffers):
                 final[label] = check(outputs[label], gold, 'timed ' + label, args.max_error)
     for graph in graphs.values():
         graph.reset()
+    return summarize(samples, replay, final)
+
+
+def summarize(samples, replay, final):
     results = {}
     for key, times in samples.items():
         if not all(math.isfinite(t) and t > 0 for t in times):
@@ -333,7 +370,11 @@ def run(args):
                         row['precision'][label] = check(out, reference if name == 'w8' else gold,
                                                         label, args.max_error, stats, expected, expected_shape=x.shape)
                 if args.task == 'perf':
-                    row['graph'] = benchmark(ops, x, ids, gates, args, buffers)
+                    start = 0
+                    if args.rotate_captures:
+                        start = (args.seeds.index(seed) + args.sizes.index(size)) % len(args.crossover_orders)
+                        row['capture_start'] = start
+                    row['graph'] = benchmark(ops, x, ids, gates, args, buffers, start)
                 elif args.task == 'phases':
                     row['phases'] = profile_phases(ops, args, align, check)
                 if rank == 0:
@@ -428,7 +469,17 @@ if __name__ == '__main__':
     parser.add_argument('--repeats', type=int, default=8)
     parser.add_argument('--share', action='store_true', help='Also emit a path-free compressed numeric report')
     parser.add_argument('--output', default='w2-decode.json')
+    parser.add_argument('--rotate-captures', action='store_true',
+                        help='Cycle W4, auto and one candidate over six graph orders. Samples are the total per variant.')
     args = parser.parse_args()
+    if args.rotate_captures:
+        if (args.task != 'perf' or args.modes != ['fused'] or not args.compare_w4 or
+                args.compare_burst or args.max_error != 0):
+            parser.error('Capture rotation requires exact fused perf with --compare-w4 and no burst')
+        try:
+            args.crossover_orders = capture_orders(args.variants, args.samples)
+        except ValueError as exc:
+            parser.error(str(exc))
     if set(args.patterns).intersection(ROUTE_CONTROLS) and args.sizes != [2]:
         parser.error('Placement controls require --sizes 2')
     try:

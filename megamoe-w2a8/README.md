@@ -121,6 +121,22 @@ bash run.sh perf "${common[@]}" --sizes 512 1024 1536 2048 4096 --modes fused --
 
 `gap_10pct_us` 为 W2 的 P50 减去同模式 W4 的 P50 × 0.9，`gap_us` 继续用 0.8。小于等于零表示达到对应目标。汇总先按相同 M、路由和种子配对，再取中位数。两列中位数的比值可能不同。更多数据见[小批量和长输入实测](W2A8_EP8_RESULTS.md)。
 
+### 可选的单 AIV 解码与小 M 升维
+
+H=5120、MXFP2、EP8 下，可显式指定 `w2_variant="frontpipe256"`，沿用 `striped` 权重和原有通信协议，关闭 `w2_return_burst`。本地 M 允许 0～8，零行的卡仍须参与通信。性能对照优先看 M=2～8。`auto` 的选择保持原样。
+
+`frontpipe256` 沿用 `front2` 的任务分配和单 AIV 权重生产。在路由专家上，Cube 先装入激活及 scale，再等对应的权重块。最后一份权重搬入 L0B 后即可归还 L1B 槽。M=3～8 的原生 BF16 升维复用 M=2 的小行数实现，行容量从 64 改成 16，K 分块从 512 改成 256，并预取下一块。W4、W8 和默认策略的升维保持原样。
+
+以下命令需要八张空闲卡。加 `--rotate-captures` 后，W8 和基础 W2 固定在首尾，W4、auto 和一个显式候选轮流占中间三位。对每个输入穷举六种排列，按种子和 M 轮换起始排列。每组回放正反交替，`--samples` 是每个变体的样本总数，须为 12 的倍数。要求 `--compare-w4`、单独的 `fused` 模式、`--max-error 0`，并且不同时测试 burst。原始 `.share.json.gz` 保留逐个顺序的精度与计时，可用比较脚本离线复核。
+
+```bash
+bash run.sh perf --weight-format mxfp2 --hidden-size 5120 --transport hccl --capacity 4096 \
+  --modes fused --patterns uniform --sizes 2 3 4 5 6 7 8 --seeds 22003 22064 \
+  --compare-w4 --variants auto frontpipe256 --rotate-captures --max-error 0 \
+  --samples 120 --repeats 7 --share --output results/rotated.json
+python3 -I -S tests/compare_decode.py results/rotated.share.json.gz --output results/checked.json
+```
+
 ### 可选双 AIV 解码
 
 H=5120、MXFP2、每卡 M=2 可显式指定 `push8` 和 `direct8`，仍使用默认 `striped` 权重。两者沿用 `front2` 分核，允许本地 M=0 或 1 的卡参加混合路由。`push8` 仅将回传缓冲限制为 8 行。`direct8` 另外让两条 AIV 各展开 K=128，AIC 在读取完整 K=256 前等待两条独立的就绪事件。AIV1 用 3 个 8 KiB 压缩块和 2 个 32 KiB 展开块，占 88 KiB。两者均需显式选择，`auto` 仍沿用原策略。

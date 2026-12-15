@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 from statistics import median
 
-FRONT_VARIANTS = ('front2', 'front3', 'push8', 'direct8')
+FRONT_VARIANTS = ('front2', 'front3', 'push8', 'direct8', 'frontpipe256')
 MUL_VARIANTS = ('mul4', 'twice4')
 # The redacted-result CLI runs standalone with python -I -S.
 ROUTE_CONTROLS = tuple(f'{p}{n}' for n in (24, 12) for p in ('local', 'spread', 'ring'))
@@ -38,10 +38,12 @@ def decode_dimensions(hidden_size):
 
 
 def validate_decode_variants(variants, weight_format, hidden_size, sizes):
-    if set(variants).intersection(FRONT_VARIANTS):
+    front = set(variants).intersection(FRONT_VARIANTS)
+    if front:
+        minimum = 1 if front == {'frontpipe256'} else 2
         require(weight_format == 'mxfp2' and hidden_size == 5120 and sizes and
-                all(2 <= m <= 8 for m in sizes),
-                'front2, front3, push8 and direct8 require MXFP2, H=5120 and sizes 2..8')
+                all(minimum <= m <= 8 for m in sizes),
+                f'front2, front3, frontpipe256, push8 and direct8 require MXFP2, H=5120 and sizes {minimum}..8')
         if set(variants).intersection(('push8', 'direct8')):
             require(sizes == [2], 'push8 and direct8 require --sizes 2')
     # Sizes are the requested nonempty batch sizes. An individual rank can
@@ -51,10 +53,19 @@ def validate_decode_variants(variants, weight_format, hidden_size, sizes):
                 'mul4 and twice4 require MXFP2, H=5120 and sizes 1..64')
 
 
+def capture_orders(variants, samples):
+    """Balance the three measured graphs over positions two through four."""
+    require(len(variants) == 2 and len(set(variants)) == 2 and 'auto' in variants,
+            'Capture rotation requires auto and one explicit candidate')
+    require(samples > 0 and samples % 12 == 0, 'Use a multiple of 12 samples for six alternating captures')
+    middle = ['w4_fused'] + [f'w2_{v}_fused' for v in variants]
+    return [['w8_fused', *order, 'w2_fused'] for order in itertools.permutations(middle)]
+
+
 def decode_controls(label, mode):
     if label == f'w2_direct8_{mode}':
         return [f'w2_push8_{mode}', f'w2_front2_{mode}', f'w2_auto_{mode}']
-    if label == f'w2_push8_{mode}':
+    if label in (f'w2_push8_{mode}', f'w2_frontpipe256_{mode}'):
         return [f'w2_front2_{mode}', f'w2_auto_{mode}']
     if label in (f'w2_front2_{mode}', f'w2_front3_{mode}'):
         return [f'w2_auto_{mode}', f'w2_paired_{mode}']
@@ -101,6 +112,10 @@ def manifest(meta):
         require(meta.get('w4_mma_type') == 'fp8xfp4+fp8xfp4' and
                 meta.get('w4_e2m1_codes') == ([1, 4, 9, 12] if a['weight_format'] == 'mxfp2' else [0, 2, 12, 10]),
                 'Expected packed W4 with the same routed values')
+    if a.get('rotate_captures', False):
+        require(compare_w4 and a['modes'] == ['fused'] and not a['compare_burst'] and
+                a.get('crossover_orders') == capture_orders(variants, a['samples']),
+                'Missing or invalid capture orders')
     prefixes = ['w8'] + (['w4'] if compare_w4 else []) + ['w2'] + ['w2_' + v for v in variants]
     labels = [p + '_' + mode for mode in a['modes'] for p in prefixes]
     cases = set(itertools.product(a['sizes'], a['seeds'], a['patterns']))
@@ -176,6 +191,9 @@ def compare(data):
         size, seed, pattern = key = record['size'], record['seed'], record['pattern']
         require(type(size) is int and type(seed) is int and key in expected, 'Unexpected or duplicate case')
         expected.remove(key)
+        if a.get('rotate_captures', False):
+            start = (a['seeds'].index(seed) + a['sizes'].index(size)) % len(a['crossover_orders'])
+            require(record.get('capture_start') == start, 'Wrong starting order')
         graph, accuracy = record['graph'], record['precision']
         require(graph.keys() == accuracy.keys() == pooled.keys(), 'Missing or mixed candidates')
         times = {}
@@ -188,6 +206,14 @@ def compare(data):
                     result = graph[label].get(name, {})
                     require(result.get('exact') is True and result.get('max_row_error') == 0,
                             'Missing or non-exact ' + name + ' output for ' + label)
+            if a.get('rotate_captures', False):
+                checks = graph[label].get('checks_by_order', [])
+                require(isinstance(checks, list) and len(checks) == 6 and
+                        checks[-1] == [graph[label].get('replay'), graph[label].get('timed')] and
+                        all(isinstance(pair, list) and len(pair) == 2 and all(
+                            isinstance(value, dict) and value.get('exact') is True and
+                            value.get('max_row_error') == 0 for value in pair)
+                            for pair in checks), 'Missing or inexact rotated replay for ' + label)
             values = graph[label]['ep_max_us']
             require(isinstance(values, list) and len(values) == a['samples'] and all(map(positive, values)),
                     'Missing, unpaired or invalid samples for ' + label)
@@ -199,7 +225,10 @@ def compare(data):
                 if field in graph[label]:
                     value = graph[label][field]
                     require(positive(value) and math.isclose(value, checked[label][field]), 'Inconsistent latency summary')
-        cases.append(dict(size=size, seed=seed, pattern=pattern, graph=checked))
+        case = dict(size=size, seed=seed, pattern=pattern, graph=checked)
+        if a.get('rotate_captures', False):
+            case['capture_start'] = start
+        cases.append(case)
     require(not expected, 'Missing declared cases')
     overall = metrics(pooled)
     for label, row in overall.items():
@@ -221,7 +250,10 @@ def compare(data):
                          regressions=[dict(size=c['size'], seed=c['seed'], pattern=c['pattern'], speedup=x)
                                       for c, x in zip(cases, cells) if x < 1])
     hidden_size = a.get('hidden_size', 3072)
-    return dict(ep=8, hidden_size=hidden_size, dimensions=decode_dimensions(hidden_size),
+    capture = {}
+    if a.get('rotate_captures', False):
+        capture = dict(rotate_captures=True, crossover_orders=a['crossover_orders'], samples_per_order=a['samples'] // 6)
+    return dict(ep=8, hidden_size=hidden_size, dimensions=decode_dimensions(hidden_size), **capture,
                 exact=True, overall=overall, cases=cases, compare_w4=a.get('compare_w4', False),
                 **{k: a[k] for k in ('capacity', 'weight_format', 'transport', 'samples', 'repeats')})
 

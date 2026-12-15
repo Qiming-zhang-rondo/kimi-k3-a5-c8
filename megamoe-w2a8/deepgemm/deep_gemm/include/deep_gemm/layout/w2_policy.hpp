@@ -10,7 +10,7 @@ namespace deep_gemm::mega_moe {
 // All communication candidates keep the same Cube and weight producer.
 template<unsigned Variant>
 struct W2Policy {
-    static_assert(Variant <= 39);
+    static_assert(Variant <= 40);
     // 31 keeps paired decoding and changes only the shared L2 assignment.
     // 32/33 decode the alternate MXFP2 layout. 34/35 add the same tail
     // assignment for M=5..8 while retaining the one/two-pass decoder.
@@ -18,7 +18,7 @@ struct W2Policy {
     // 36/37 keep paired decoding and narrow only the first routed L1 waves.
     static constexpr bool split = Variant == 39;
     static constexpr bool push8 = Variant == 38 || split;
-    static constexpr unsigned front_waves = (Variant == 36 || push8) ? 2u : Variant == 37 ? 3u : 0u;
+    static constexpr unsigned front_waves = (Variant == 36 || Variant == 40 || push8) ? 2u : Variant == 37 ? 3u : 0u;
     // 23 mask, 24 flow, 25 table, 26 wide use the same packed NZ format.
     // 27 paired, 28 hybrid, 29 mask3 and 30 hybrid8 only change AIV0.
     static constexpr bool flow = Variant >= 24 && Variant <= 26;
@@ -27,7 +27,10 @@ struct W2Policy {
     static constexpr unsigned producer = front_waves ? 12 : Variant >= 32 ? 16 + (Variant & 1u) : Variant < 5 ? Variant :
         Variant <= 16 ? 3 : Variant <= 22 ? Variant - 12 :
         Variant <= 26 ? 11 : balance_tail ? 12 : Variant - 15;
-    static constexpr bool overlap = Variant >= 5 && Variant <= 16;
+    // ID 40 keeps the front2 schedule and a single weight producer.
+    // For routed tiles it loads A and scales before waiting for B, defers
+    // the single L0B wait and returns L1B after the final L0B copy.
+    static constexpr bool overlap = Variant == 40 || (Variant >= 5 && Variant <= 16);
     static constexpr bool double_b = Variant == 6 || (Variant >= 9 && Variant <= 16);
     static constexpr bool compact = Variant == 7 || (Variant >= 9 && Variant <= 16);
     static constexpr bool two_sf = Variant == 8 || (Variant >= 9 && Variant <= 16);

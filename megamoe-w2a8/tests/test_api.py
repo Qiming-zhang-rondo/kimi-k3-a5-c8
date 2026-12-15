@@ -57,7 +57,7 @@ class TestForward(unittest.TestCase):
             return torch.zeros((len(y), self.buf.model_hidden), dtype=torch.bfloat16)
 
         ext = SimpleNamespace(_mega_moe_block_n=256, _dynamic_mx_quant_into=quant,
-                              fp8_fp4_mega_moe=launch, _m2_project_and_add_shared=lambda r, w, s, g: s)
+                              fp8_fp4_mega_moe=launch, _m2_project_and_add_shared=lambda r, w, s, g, short_up=False: s)
         with patch.dict(sys.modules, {'dgtest': SimpleNamespace(_C=ext), 'dgtest.mega.w2': load_module('w2')}):
             self.dg = load_module('inference')
         self.buf = SimpleNamespace(model_hidden=3072, m2_projected=True, mma_type=self.dg.MXFP2_W2A8, activation='situglu',
@@ -89,6 +89,29 @@ class TestForward(unittest.TestCase):
                 self.assertIn(('main', 'quant', 1536), self.events)
         with self.assertRaisesRegex(ValueError, 'model_hidden'):
             self.dg.SymmBuffer(None, 512, 4096, 12, 1536, 1536, m2_projected=True, model_hidden=4096)
+
+    def test_frontpipe256_projection_selection(self):
+        self.buf.model_hidden = 5120
+        for name in ('x', 'x_sf', 'shared_l1_acts', 'shared_l1_acts_sf', 'topk_idx', 'topk_weights'):
+            value = getattr(self.buf, name)
+            width = {'shared_l1_acts': 5120, 'shared_l1_acts_sf': 80}.get(name, value.size(1))
+            setattr(self.buf, name, value.new_empty((8, width)))
+        striped = (torch.empty(1, 1, 256, 64, dtype=torch.uint8), torch.empty(0))
+        choices = []
+
+        def project(routed, weight, shared, gate, short_up=False):
+            choices.append(short_up)
+            return shared
+
+        with patch.object(self.dg._C, '_m2_project_and_add_shared', project):
+            for m in (1, 2, 3, 5, 8):
+                for variant in ('auto', 'front2', 'frontpipe256'):
+                    choices.clear()
+                    y = self.call(m, (striped, striped), low_latency=True, w2_variant=variant)
+                    self.assertEqual(tuple(y.shape), (m, 5120))
+                    self.assertEqual(choices, [variant == 'frontpipe256' and m >= 3])
+                    expected = 40 if variant == 'frontpipe256' else 23 if variant == 'auto' and m == 1 else 36
+                    self.assertEqual(self.variant, expected)
 
     def test_push8_and_direct8_are_opt_in(self):
         self.buf.model_hidden = 5120
@@ -320,9 +343,9 @@ class TestForward(unittest.TestCase):
     def test_auto_specialization(self):
         select = self.dg._select_w2_variant
         self.assertEqual(self.dg._W2_VARIANTS.index('balance'), 31)
-        for i, name in enumerate(('front2', 'front3', 'push8', 'direct8'), start=36):
+        for i, name in enumerate(('front2', 'front3', 'push8', 'direct8', 'frontpipe256'), start=36):
             self.assertEqual(self.dg._W2_VARIANTS.index(name), i)
-            limit = 8 if name in ('front2', 'front3') else 2
+            limit = 8 if name in ('front2', 'front3', 'frontpipe256') else 2
             for m in range(limit + 1):
                 self.assertEqual(select(self.dg.MXFP2_W2A8, m, name, False, 5120), name)
             for fmt, m, burst, h in ((self.dg.MXFP2_W2A8, 2, False, 3072), (self.dg.MXFP2_W2A8, limit + 1, False, 5120),
