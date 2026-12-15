@@ -2,8 +2,9 @@
 
 P50/P95 cover EP-max microseconds per replay, averaged over --repeats.
 median_speedup is the median paired ratio. p50_speedup divides the two
-latency medians. Assess the 2x W4 target per case via cases_p50_ge_2x.
-Overall metrics pool samples within a mode. Every case has equal weight.
+latency medians. The W4 target is W2 P50 <= 0.8 * W4 P50 in the same mode.
+Positive reduction percentages mean lower latency. A positive gap_us is the
+remaining time to save. Median case reductions weight each case equally.
 """
 import argparse
 import gzip
@@ -99,6 +100,29 @@ def manifest(meta):
     return labels, cases
 
 
+def add_w4_reductions(graph):
+    """Enrich both the original benchmark records and recomputed summaries."""
+    for label, row in graph.items():
+        if not label.startswith('w2_'):
+            continue
+        base = 'w4_' + label.rsplit('_', 1)[1]
+        stats = row.get('vs_' + base)
+        if stats is None:
+            continue
+        w4 = graph[base]
+        for field in ('p50', 'p95'):
+            us = w4[field + '_us']
+            stats[field + '_reduction_pct'] = 100 * (us - row[field + '_us']) / us
+        stats['gap_us'] = row['p50_us'] - 0.8 * w4['p50_us']
+
+
+def w4_summary(stats, n):
+    return (f'P50 latency down >=20% in {stats["cases_p50_reduction_ge_20pct"]}/{n} cases, '
+            f'median case reduction P50 {stats["median_case_p50_reduction_pct"]:+.2f}%, '
+            f'P95 {stats["median_case_p95_reduction_pct"]:+.2f}%, '
+            f'paired {stats["median_speedup"]:.3f}x, wins {stats["win_rate"]:.1%}')
+
+
 def metrics(times):
     graph = {}
     for label, values in times.items():
@@ -129,6 +153,7 @@ def metrics(times):
                                      p50_speedup=median(times[base]) / row['p50_us'],
                                      win_rate=wins / len(ratios), ge_1p2x=sum(x >= 1.2 for x in ratios),
                                      ge_1p5x=sum(x >= 1.5 for x in ratios), ge_2x=sum(x >= 2 for x in ratios))
+    add_w4_reductions(graph)
     return graph
 
 
@@ -171,8 +196,13 @@ def compare(data):
         for ref, stats in row.items():
             if not ref.startswith('vs_'):
                 continue
-            cells = [c['graph'][label][ref]['median_speedup'] for c in cases]
-            p50_ratios = [c['graph'][label][ref]['p50_speedup'] for c in cases]
+            comparisons = [c['graph'][label][ref] for c in cases]
+            if ref.startswith('vs_w4_'):
+                stats.update(cases_p50_reduction_ge_20pct=sum(c['gap_us'] <= 0 for c in comparisons),
+                             median_case_p50_reduction_pct=median(c['p50_reduction_pct'] for c in comparisons),
+                             median_case_p95_reduction_pct=median(c['p95_reduction_pct'] for c in comparisons))
+            cells = [c['median_speedup'] for c in comparisons]
+            p50_ratios = [c['p50_speedup'] for c in comparisons]
             stats.update(cases_ge_1p2x=sum(x >= 1.2 for x in cells), cases_ge_1p5x=sum(x >= 1.5 for x in cells),
                          cases_ge_2x=sum(x >= 2 for x in cells), cases_p50_ge_2x=sum(x >= 2 for x in p50_ratios),
                          min_case_p50_speedup=min(p50_ratios),
@@ -205,7 +235,9 @@ def main():
     print(f'H={result["hidden_size"]} / {n} exact cases / {result["samples"]} rounds / {result["repeats"]} replays per round')
     for label, row in result['overall'].items():
         for ref, stats in row.items():
-            if ref.startswith('vs_'):
+            if ref.startswith('vs_w4_'):
+                print(f'{label} vs {ref[3:]} {w4_summary(stats, n)}')
+            elif ref.startswith('vs_'):
                 print(f'{label} ({row["p50_us"]:.2f}/{row["p95_us"]:.2f} us P50/P95) vs {ref[3:]}: '
                       f'paired {stats["median_speedup"]:.3f}x, wins {stats["win_rate"]:.1%}, '
                       f'>=1.2x {stats["cases_ge_1p2x"]}/{n}, >=1.5x {stats["cases_ge_1p5x"]}/{n}, '

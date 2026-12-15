@@ -49,6 +49,21 @@ static_assert(ws.config.get_num_ring_blocks() == 48);
 constexpr layout::Workspace narrow{{8,512,1,4096,12,1536,1536,false,false,false,false,true,layout::kMxFp2Lut,3072}};
 constexpr layout::Workspace int2{{8,512,1,4096,12,1536,1536,false,false,false,false,true,layout::kInt2Lut,5120}};
 
+constexpr layout::Config w4{8,512,1,4096,12,1536,1536,true,true,true,false,true,0,5120};
+constexpr layout::Config w8{8,512,1,4096,12,1536,1536,false,false,false,true,true,0,5120};
+constexpr layout::Config ep4{4,512,1,4096,12,1536,1536,false,false,false,false,true,0,5120};
+constexpr bool check_shared_hints() {
+    for (unsigned rows=0; rows<=65; ++rows) {
+        const bool track = rows >= 1 && rows <= 8;
+        if (ws.config.track_shared_reuse(rows) != track || w4.track_shared_reuse(rows) != track ||
+            w8.track_shared_reuse(rows) != track || narrow.config.track_shared_reuse(rows) != (rows == 1) ||
+            ep4.track_shared_reuse(rows) != (rows == 1))
+            return false;
+    }
+    return true;
+}
+static_assert(check_shared_hints());
+
 template<unsigned V> constexpr bool check_policy() {
     using P = W2Policy<V>;
     static_assert(P::front_waves == (V == 36 ? 2 : V == 37 ? 3 : 0));

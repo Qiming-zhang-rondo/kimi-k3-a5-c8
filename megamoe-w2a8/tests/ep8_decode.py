@@ -15,7 +15,8 @@ import deep_gemm as dg
 from ep8_comm import make_buffer, warmup
 from decode_phases import profile_phases
 from route_controls import ROUTE_CONTROLS, controlled_routes
-from compare_decode import FRONT_VARIANTS, MUL_VARIANTS, decode_dimensions, decode_controls, validate_decode_variants
+from compare_decode import (FRONT_VARIANTS, MUL_VARIANTS, add_w4_reductions, decode_dimensions,
+                            decode_controls, validate_decode_variants)
 
 W8 = 'fp8xfp8+fp8xfp8'
 W4 = 'fp8xfp4+fp8xfp4'
@@ -246,6 +247,7 @@ def benchmark(ops, x, ids, gates, args, buffers):
                                              p50_speedup=statistics.median(samples[base]) / row['p50_us'],
                                              median_speedup=statistics.median(b / a for a, b in pairs))
         results[key] = row
+    add_w4_reductions(results)
     return results
 
 
@@ -368,7 +370,7 @@ def run(args):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(dict(meta=meta, records=records), indent=2, allow_nan=False))
         print(f'Wrote {path.resolve()}', flush=True)
-        if args.share:
+        if args.share or (args.compare_w4 and args.task == 'perf' and args.max_error == 0):
             # Keep full numeric samples but omit machine, path and JIT location.
             public = {k: meta[k] for k in ('revision', 'source_id', 'extension_sha256', 'low_latency',
                                            'a8', 'ep', 'weight_format', 'mma_type', 'dimensions')}
@@ -376,12 +378,13 @@ def run(args):
                 public.update({k: meta[k] for k in ('codebook', 'w4_mma_type', 'w4_e2m1_codes')})
             public['args'] = {k: v for k, v in vars(args).items() if k != 'output'}
             report = dict(meta=public, records=records)
-            bundle = path.with_suffix('.share.json.gz')
-            with gzip.open(bundle, 'wt', encoding='utf-8') as f:
-                json.dump(report, f, separators=(',', ':'), allow_nan=False)
-            print(f'Numeric results {bundle}', flush=True)
+            if args.share:
+                bundle = path.with_suffix('.share.json.gz')
+                with gzip.open(bundle, 'wt', encoding='utf-8') as f:
+                    json.dump(report, f, separators=(',', ':'), allow_nan=False)
+                print(f'Numeric results {bundle}', flush=True)
             if args.task == 'perf' and args.max_error == 0:
-                from compare_decode import compare
+                from compare_decode import compare, w4_summary
                 result = compare(report)
                 path.with_suffix('.summary.json').write_text(json.dumps(result, indent=2, allow_nan=False))
                 for label, metrics in result['overall'].items():
@@ -392,8 +395,7 @@ def run(args):
                               ref['cases_ge_1p2x'], '/', len(records), flush=True)
                     ref = metrics.get('vs_w4_' + mode)
                     if ref is not None:
-                        print(label, 'vs W4 paired', round(ref['median_speedup'], 3), 'x, W4/W2 P50 >=2x cases',
-                              ref['cases_p50_ge_2x'], '/', len(records), flush=True)
+                        print(label, 'vs w4_' + mode, w4_summary(ref, len(records)), flush=True)
 
 
 if __name__ == '__main__':

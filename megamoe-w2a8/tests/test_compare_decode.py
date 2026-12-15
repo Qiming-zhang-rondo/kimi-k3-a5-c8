@@ -142,6 +142,37 @@ class TestCompare(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tool.compare(data)
 
+    def test_w4_twenty_percent_latency_target(self):
+        data = fixture(True)
+        for record, w4, w2 in zip(data['records'], ([120, 120, 150], [250, 250, 300]),
+                                  ([100, 100, 180], [190, 200, 210])):
+            record['graph']['w4_fused']['ep_max_us'] = w4
+            record['graph']['w2_fused']['ep_max_us'] = w2
+        result = tool.compare(data)
+        first, second = (c['graph']['w2_fused']['vs_w4_fused'] for c in result['cases'])
+        self.assertEqual((first['p50_speedup'], first['gap_us']), (1.2, 4))
+        self.assertEqual((second['p50_speedup'], second['gap_us']), (1.25, 0))
+        self.assertAlmostEqual(first['p50_reduction_pct'], 100 / 6)
+        self.assertEqual(second['p50_reduction_pct'], 20)
+        self.assertEqual((first['p95_reduction_pct'], second['p95_reduction_pct']), (-20, 30))
+        overall = result['overall']['w2_fused']['vs_w4_fused']
+        self.assertEqual((overall['cases_ge_1p2x'], overall['cases_p50_reduction_ge_20pct']), (2, 1))
+        self.assertAlmostEqual(overall['median_case_p50_reduction_pct'], (100 / 6 + 20) / 2)
+        self.assertEqual(overall['median_case_p95_reduction_pct'], 5)
+        self.assertNotEqual(overall['median_case_p50_reduction_pct'], overall['p50_reduction_pct'])
+        self.assertEqual(result['overall']['w2_serial']['vs_w4_serial']['cases_p50_reduction_ge_20pct'], 0)
+        self.assertLess(result['cases'][0]['graph']['w2_stripe_fused']['vs_w4_fused']['gap_us'], 0)
+        self.assertNotIn('gap_us', result['overall']['w2_fused']['vs_w8_fused'])
+
+    def test_w4_cli_summary(self):
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'raw.json'
+            src.write_text(json.dumps(fixture(True)))
+            proc = subprocess.run([sys.executable, '-B', '-I', '-S', str(SCRIPT), str(src)],
+                                  capture_output=True, text=True, check=True)
+            self.assertIn('w2_stripe_fused vs w4_fused P50 latency down >=20% in 1/2 cases, '
+                          'median case reduction P50 +25.00%, P95 +0.00%', proc.stdout)
+
     def test_replay_and_timed_checks(self):
         data = fixture()
         result = data['records'][0]['graph']['w2_fused']

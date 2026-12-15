@@ -72,6 +72,13 @@ struct Config {
     constexpr bool shared_l2_fp4() const { return linear2_fp4 and not shared_w8a8; }
     constexpr bool shared_l2_needs_dequant() const { return shared_l1_fp4() and not linear2_fp4; }
 
+    // Only predict reuse for small, nonempty decode batches. This is a
+    // cache hint for the shared FP8 projections, independent of routed bits.
+    constexpr __aicore__ bool track_shared_reuse(uint32_t rows) const {
+        return rows == 1 or (m2_projected and model_hidden == 5120 and num_ranks == 8 and
+                             num_shared_experts == 1 and rows >= 2 and rows <= 8);
+    }
+
     const uint32_t shared_intermediate_hidden = num_shared_experts * (m2_projected ? shared_hidden : intermediate_hidden);
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
 

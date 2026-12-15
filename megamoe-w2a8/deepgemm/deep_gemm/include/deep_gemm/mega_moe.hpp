@@ -827,7 +827,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
     // The last layer on this buffer predicts shared-weight reuse across decode steps.
     // The tag selects an L2 hint only. All loads use the current weight pointers.
-    const bool check_shared_reuse = kBalanceDecodeRows and num_tokens == 1;
+    const bool check_shared_reuse = kBalanceDecodeRows and kConfig.track_shared_reuse(num_tokens);
     const uint64_t shared_weights_tag = check_shared_reuse ?
         reinterpret_cast<uintptr_t>(weights.shared_l1.data) ^ (reinterpret_cast<uintptr_t>(weights.shared_l2.data) >> 7) : 0;
     const bool reuse_shared_weights = num_shared_m_blocks > 1 or
