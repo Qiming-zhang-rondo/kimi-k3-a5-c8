@@ -9,7 +9,7 @@ from pathlib import Path
 # The order matches the w2_aiv_probe_impl template specializations.
 DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut', 'hybrid', 'hybrid8')
 STAGES = ('read', 'decode', 'write', 'read_decode', 'decode_write', 'pipe', 'credits', 'credits1', 'credits3',
-          'credits_resident', 'l0', 'l0_resident')
+          'credits_resident', 'l0', 'l0_resident', 'write2', 'split')
 CORES, TILE = 32, 65536
 
 
@@ -32,6 +32,8 @@ def parse_args(argv=None):
         p.error('choose 1..8 banks and positive repeats and samples')
     if 'credits3' in args.stages and 'w4' in args.decoders:
         p.error('W4 needs 128 KiB of packed slots. Three decoded slots exceed UB capacity.')
+    if 'split' in args.stages and 'w4' in args.decoders:
+        p.error('split is an MXFP2 half-tile stage; do not combine it with w4')
     if args.profile and (len(args.decoders) != 1 or len(args.stages) != 1):
         p.error('--profile requires one decoder and one stage')
     return args
@@ -42,7 +44,7 @@ def reference(src, d, stage):
     import torch
     size = TILE // (2 if d == 'w4' else 4)
     stripes = src.view(-1, CORES, 6, size)
-    if stage == 'write':
+    if stage in ('write', 'write2'):
         return stripes[0].reshape(CORES, -1)[:, :TILE]
     x = stripes[0, :, 0] if stage in ('decode', 'decode_write') else stripes[-1, :, -1]
     if stage in ('credits_resident', 'l0_resident'):

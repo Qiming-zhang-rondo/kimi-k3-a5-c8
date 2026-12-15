@@ -11,10 +11,18 @@ template <uint32_t Decoder, uint32_t Stage>
 __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ uint8_t* output,
                                                 uint32_t count) {
     constexpr bool fp4 = Decoder == 0;
-    constexpr bool read = Stage == 0 or Stage == 3 or Stage >= 5;
-    constexpr bool decode = Stage != 0 and Stage != 2;
+    // Stage 12 is a bandwidth probe: both AIVs of the block write the same
+    // 64 KiB to L1B, with no AIC handshake. If ns/tile stays at the single-AIV
+    // value the two AIVs double the UB->L1 throughput; if it doubles, they
+    // share one bottleneck.
+    constexpr bool dual = Stage == 12;
+    // Stage 13 splits every B tile along K: AIV0 decodes and writes the first
+    // 128 columns, AIV1 the second 128, into one L1B slot. AIC waits both.
+    constexpr bool split = Stage == 13;
+    constexpr bool read = Stage == 0 or Stage == 3 or (Stage >= 5 and not dual and not split);
+    constexpr bool decode = Stage != 0 and Stage != 2 and not dual and not split;
     constexpr bool write = Stage == 2 or Stage >= 4;
-    constexpr bool credits = Stage >= 6;
+    constexpr bool credits = Stage >= 6 and not dual and not split;
     constexpr bool resident = Stage == 9 or Stage == 11;
     constexpr bool load_b = Stage == 10 or Stage == 11;
     // Vary only the number of decoded FP8 tiles held in UB. AIC still
@@ -23,10 +31,24 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
     static_assert(6 % nz_slots == 0);
     constexpr uint32_t elems = BLOCK_N * BLOCK_K, bytes = elems / (fp4 ? 2 : 4);
     constexpr uint32_t slots = fp4 ? kNumFP4Stages : 3;
-    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 7 and Stage <= 11);
+    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 7 and Stage <= 13);
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
     asc_init();
     if ASCEND_IS_AIC {
+        if constexpr (split) {
+            // Flags 4..6 on each subblock carry the same three L1B slots.
+            for (uint32_t b = 0; b < kNumL1BStages; ++b) {
+                set_intra_block(PIPE_MTE1, 0, 4 + b);
+                set_intra_block(PIPE_MTE1, 1, 4 + b);
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                wait_intra_block(PIPE_MTE1, 0, 4 + i % 3);
+                wait_intra_block(PIPE_MTE1, 1, 4 + i % 3);
+                set_intra_block(PIPE_MTE1, 0, 4 + i % 3);
+                set_intra_block(PIPE_MTE1, 1, 4 + i % 3);
+            }
+            return;
+        }
         if constexpr (credits) {
             constexpr l0b_ptr<float8_e4m3_t> l0b(BLOCK_N, BLOCK_K);
             static_assert(elems == L0BSizeBytes);
@@ -42,7 +64,7 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
         }
         return;
     }
-    if (asc_get_sub_block_id() != 0)
+    if (asc_get_sub_block_id() != 0 and not dual and not split)
         return;
     constexpr ub_ptr<uint8_t> packed(1, bytes);
     constexpr ub_ptr<uint8_t> nz(1, elems, packed.offset(slots));
@@ -59,6 +81,55 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
             notify_intra_block<PIPE_MTE3, 0>(kL1BFull, b);
     };
 
+    if constexpr (split) {
+        // Both AIVs share the tile: AIV s reads packed bytes [s*hb, (s+1)*hb)
+        // and writes NZ bytes [s*he, (s+1)*he) of the same L1B slot.
+        constexpr uint32_t he = elems / 2, hb = bytes / 2;
+        const uint32_t sub = asc_get_sub_block_id();
+        constexpr ub_ptr<uint8_t> packed_h(1, hb);
+        constexpr ub_ptr<uint8_t> nz_h(1, he, packed_h.offset(3));
+        static_assert(nz_h.offset(nz_slots) <= UBSizeBytes);
+        notify<PIPE_V, PIPE_MTE2, 3>(kFP4Empty);
+        notify<PIPE_MTE3, PIPE_V, nz_slots>(kNZEmpty);
+        auto srch = src + sub * hb;
+        auto outh = out + sub * he;
+        for (uint32_t i = 0; i < count; i += 6, srch += 32 * 6 * bytes) {
+            const auto prefetch = [&](uint32_t t) __aicore__ {
+                const uint32_t p = (i + t) % 3;
+                wait<PIPE_V, PIPE_MTE2>(kFP4Empty, p);
+                copy_gm_to_ub(packed_h[p], srch + t * bytes, hb, hint);
+                notify<PIPE_MTE2, PIPE_V>(kFP4Full, p);
+            };
+            for (uint32_t t = 0; t < 3; ++t)
+                prefetch(t);
+            for (uint32_t t = 0; t < 6; ++t) {
+                const uint32_t p = (i + t) % 3, z = t % nz_slots, b = (i + t) % 3;
+                wait<PIPE_MTE2, PIPE_V>(kFP4Full, p);
+                wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+                vf_unpack_mxfp2_fast2<he>(packed_h[p].ptr(), nz_h[z].ptr());
+                notify<PIPE_V, PIPE_MTE2>(kFP4Empty, p);
+                notify<PIPE_V, PIPE_MTE3>(kNZFull, z);
+                if (t + 3 < 6)
+                    prefetch(t + 3);
+                wait<PIPE_V, PIPE_MTE3>(kNZFull, z);
+                wait_intra_block(PIPE_MTE3, sub, 4 + b);
+                asc_copy_ub2l1(l1b[b].template ptr<uint8_t>() + sub * he, nz_h[z].ptr(),
+                               BLOCK_K / 2 / get_frac_k<uint8_t>(), BLOCK_N, 0, 0);
+                set_intra_block(PIPE_MTE3, sub, 4 + b);
+                notify<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+            }
+        }
+        wait<PIPE_MTE3, PIPE_V, nz_slots>(kNZEmpty);
+        wait<PIPE_V, PIPE_MTE2, 3>(kFP4Empty);
+        for (uint32_t b = 0; b < 3; ++b)
+            wait_intra_block(PIPE_MTE3, sub, 4 + b);
+        notify<PIPE_V, PIPE_MTE3>(kNZFull);
+        wait<PIPE_V, PIPE_MTE3>(kNZFull);
+        copy_ub_to_gm(outh, nz_h[nz_slots-1].ptr(), 1, he, he);
+        notify<PIPE_MTE3, PIPE_S>(kCommDone);
+        wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        return;
+    }
     if constexpr (Stage == 0) {
         // Keep the packed-slot credits even without VF work. Concurrent
         // MTE2 requests can complete out of order on the same UB address.
@@ -77,7 +148,7 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
         notify<PIPE_MTE2, PIPE_MTE3>(kPackedFull);
         wait<PIPE_MTE2, PIPE_MTE3>(kPackedFull);
         copy_ub_to_gm(out, packed[(count-1) % slots].ptr(), 1, bytes, bytes);
-    } else if constexpr (Stage == 2) {
+    } else if constexpr (Stage == 2 or Stage == 12) {
         // The same initialized 64 KiB is read repeatedly by MTE3.
         copy_gm_to_ub(nz[0], src, elems, hint);
         notify<PIPE_MTE2, PIPE_MTE3>(kPackedFull);
@@ -163,7 +234,8 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
         copy_ub_to_gm(out, nz[nz_slots-1].ptr(), 1, elems, elems);
     }
     if constexpr (not credits)
-        notify_intra_block<PIPE_MTE3, 0>(kL1BFull, 0);
+        if (not dual or asc_get_sub_block_id() == 0)
+            notify_intra_block<PIPE_MTE3, 0>(kL1BFull, 0);
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
 }

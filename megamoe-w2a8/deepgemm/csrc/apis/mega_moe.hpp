@@ -530,7 +530,7 @@ static void __instantiate() {{
 static void w2_aiv_probe(const torch::Tensor& input, const torch::Tensor& output,
                          uint32_t decoder, uint32_t stage) {
     constexpr uint32_t cores = 32, tile = 65536;
-    DJ_HOST_ASSERT(decoder <= 7 and stage <= 11 and !(stage == 8 and decoder == 0));
+    DJ_HOST_ASSERT(decoder <= 7 and stage <= 13 and !(stage == 8 and decoder == 0));
     const uint32_t packed = decoder == 0 ? tile / 2 : tile / 4;
     DJ_HOST_ASSERT(input.device().type() == c10::DeviceType::PrivateUse1 and input.device() == output.device());
     DJ_HOST_ASSERT(input.scalar_type() == torch::kUInt8 and output.scalar_type() == torch::kUInt8 and
