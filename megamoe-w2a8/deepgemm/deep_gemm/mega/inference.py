@@ -12,7 +12,7 @@ W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
 _W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
-                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8')
+                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance')
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 _W4_FORMATS = ('fp8xfp4', 'fp8xfp4+fp8xfp4')
 
@@ -22,8 +22,10 @@ BLOCK_N = _C._mega_moe_block_n
 def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     # A local choice only. The collective template, route metadata and final
     # retirement handshake are identical across all automatic choices.
-    if variant in ('hybrid', 'mask3', 'hybrid8') and mma_type != MXFP2_W2A8:
-        raise ValueError('hybrid, hybrid8 and mask3 require MXFP2 weights')
+    if variant in ('hybrid', 'mask3', 'hybrid8', 'balance') and mma_type != MXFP2_W2A8:
+        raise ValueError('hybrid, hybrid8, mask3 and balance require MXFP2 weights')
+    if variant == 'balance' and (model_hidden != 5120 or rows > 8):
+        raise ValueError('balance requires H=5120 and M<=8')
     if variant != 'auto':
         return variant
     if mma_type != MXFP2_W2A8 or burst or rows > 1024:
@@ -31,9 +33,9 @@ def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     # Zero local rows can still mean many expert rows from other ranks.
     if rows == 0:
         return 'wide'
-    # Only this H=5120 range improved consistently across graph orders.
+    # The shared second GEMM has ten tasks per locality domain at H=5120.
     if model_hidden == 5120 and 2 <= rows <= 8:
-        return 'paired'
+        return 'balance' if rows >= 5 else 'paired'
     return 'mask' if rows <= 64 else ('table' if rows < 512 else 'wide')
 
 
@@ -390,12 +392,15 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
 
     For W2 decode, w2_return_burst=True allows one extra nonblocking return
     attempt after dispatch when no epilogue progressed in this iteration.
-    For MXFP2, 'auto' selects 'paired' at H=5120 and M=2..8, otherwise
+    For MXFP2 at H=5120, 'auto' selects 'paired' at M=2..4 and 'balance'
+    at M=5..8. The remaining nonempty MXFP2 cases use
     'mask' at M=1..64, 'table' at 65..511 and 'wide' at 512..1024.
     An empty source also runs 'wide' to return other ranks' rows.
     Larger batches keep the original path. 'mask' folds the bit shifts
     into integer coefficients. 'paired' has the mask schedule and decodes
     two MXFP2 codes per nibble pair before expanding to four FP8 vectors.
+    'balance' keeps paired decoding but places the ten shared second-layer
+    tasks on cores 6..15 of each domain at H=5120 and M=1..8.
     'hybrid' uses one vector lookup for odd codes and arithmetic for even
     codes in the same packed bytes. 'hybrid8' groups eight independent
     vectors for each operation. 'mask3' adds a third decoded tile
@@ -480,7 +485,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     # MegaMoE entry, after both branches have finished writing their views.
     async_routes = packed_decode and caller_stream is not None
     routes = None
-    fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8')
+    fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance')
     if fused_input_prepare and 1 <= m <= (1024 if fused_routes else 8):
         routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
     elif not async_routes:

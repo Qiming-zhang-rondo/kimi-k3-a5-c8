@@ -27,6 +27,15 @@ class TestAivProbe(unittest.TestCase):
         for stage in stages:
             self.assertEqual(reference(x, 'hybrid', stage)[0, :1024:256].tolist(), [192, 176, 64, 48])
 
+    def test_resident_preserves_slot_rotation(self):
+        for d, width, slots in [('paired', TILE // 4, 3), ('w4', TILE // 2, 4)]:
+            for n in (6, 12, 18):
+                src = torch.arange(n, dtype=torch.uint8).view(-1, 1, 6, 1).expand(-1, CORES, 6, width)
+                gold = torch.full_like(src, (n - 1) % slots)
+                for stage in ('credits_resident', 'l0_resident'):
+                    self.assertTrue(torch.equal(reference(src, d, stage), reference(gold, d, 'decode')))
+                self.assertTrue(torch.equal(reference(src, d, 'l0'), reference(src, d, 'credits')))
+
     def test_w4_low_first(self):
         x = torch.full((CORES, 6, TILE // 2), 0xc1, dtype=torch.uint8)
         self.assertEqual(reference(x, 'w4', 'pipe')[0, :4].tolist(), [4, 144, 4, 144])

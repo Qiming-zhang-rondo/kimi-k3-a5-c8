@@ -5,7 +5,8 @@
 namespace deep_gemm::mega_moe {
 
 // 32 independent AIV0 lanes. The GM order is stripe, core, K tile, byte.
-// AIC returns three slot credits only for the credits tests. No MMAD or AIV1.
+// AIC can return credits immediately or perform the real N256 x K256
+// L1B -> L0B load before returning each slot. No MMAD or AIV1.
 template <uint32_t Decoder, uint32_t Stage>
 __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ uint8_t* output,
                                                 uint32_t count) {
@@ -14,19 +15,26 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
     constexpr bool decode = Stage != 0 and Stage != 2;
     constexpr bool write = Stage == 2 or Stage >= 4;
     constexpr bool credits = Stage >= 6;
+    constexpr bool resident = Stage == 9 or Stage == 11;
+    constexpr bool load_b = Stage == 10 or Stage == 11;
     // Vary only the number of decoded FP8 tiles held in UB. AIC still
     // returns three L1 credits. W4 cannot fit three NZ + four packed slots.
     constexpr uint32_t nz_slots = Stage == 7 ? 1 : Stage == 8 ? 3 : 2;
     static_assert(6 % nz_slots == 0);
     constexpr uint32_t elems = BLOCK_N * BLOCK_K, bytes = elems / (fp4 ? 2 : 4);
     constexpr uint32_t slots = fp4 ? kNumFP4Stages : 3;
-    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 7 and Stage <= 8);
+    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 7 and Stage <= 11);
+    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
     asc_init();
     if ASCEND_IS_AIC {
         if constexpr (credits) {
+            constexpr l0b_ptr<float8_e4m3_t> l0b(BLOCK_N, BLOCK_K);
+            static_assert(elems == L0BSizeBytes);
             notify_intra_block<PIPE_MTE1, 0, kNumL1BStages>(kL1BEmpty);
             for (uint32_t i = 0; i < count; ++i) {
                 wait_intra_block<PIPE_MTE1, 0>(kL1BFull, i % 3);
+                if constexpr (load_b)
+                    copy_l1_to_l0b(l0b, l1b[i % 3], 0, 0);
                 notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, i % 3);
             }
         } else {
@@ -38,7 +46,6 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
         return;
     constexpr ub_ptr<uint8_t> packed(1, bytes);
     constexpr ub_ptr<uint8_t> nz(1, elems, packed.offset(slots));
-    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
     static_assert(nz.offset(nz_slots) <= UBSizeBytes);
     const uint32_t lane = static_cast<uint32_t>(block_idx);
     auto src = input + lane * 6 * bytes;
@@ -80,6 +87,12 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
         copy_ub_to_gm(out, nz[0].ptr(), 1, elems, elems);
     } else if constexpr (decode) {
         if constexpr (read) {
+            // Seed each physical slot once. In resident mode retain the
+            // exact same slot rotation and MTE2/V handshake in the loop.
+            // Each slot's first MTE2 -> V signal also covers its initial DMA.
+            if constexpr (resident)
+                for (uint32_t p = 0; p < slots; ++p)
+                    copy_gm_to_ub(packed[p], src + p * bytes, bytes, hint);
             notify<PIPE_V, PIPE_MTE2, slots>(kFP4Empty);
         } else {
             copy_gm_to_ub(packed[0], src, bytes, hint);
@@ -92,7 +105,8 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
             const auto prefetch = [&](uint32_t t) __aicore__ {
                 const uint32_t p = (i+t) % slots;
                 wait<PIPE_V, PIPE_MTE2>(kFP4Empty, p);
-                copy_gm_to_ub(packed[p], src + t * bytes, bytes, hint);
+                if constexpr (not resident)
+                    copy_gm_to_ub(packed[p], src + t * bytes, bytes, hint);
                 notify<PIPE_MTE2, PIPE_V>(kFP4Full, p);
             };
             if constexpr (read and not fp4)

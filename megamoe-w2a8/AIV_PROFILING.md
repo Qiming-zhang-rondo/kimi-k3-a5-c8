@@ -1,8 +1,82 @@
 # 读懂 950DT 上的 AIV0 性能
 
-## H=5120 最终复测
+## H=5120 的权重流水和共享专家分核
 
-默认策略只改一段。自定义 MXFP2 在 H=5120、每卡 M=2～8 时，`auto` 选择 `paired`。M=1 和 M=9～64 仍用 `mask`。H=3072、INT2、空卡和更大批次保持原策略。可用 `w2_variant='mask'` 复现旧的小批量路径。
+每块有 256×256 个权重。W4 和自定义 MXFP2 从全局内存分别取 32 和 16 KiB，展开后都要从 UB 写 64 KiB 到 L1，再搬进 L0B。以旧版验证集的三个路由种子 991、1663、2357 为例，M=2 时每次取八卡中活跃专家最多的那张，三次的中位数是 28 个。每个活跃路由专家有 3×1536² 个权重，另有每 32 个值一个字节的 scale。共享专家始终为 W8，两个投影始终为 BF16。
+
+| 权重和 scale 逻辑读取量，MiB | W4 | MXFP2 |
+| --- | ---: | ---: |
+| 28 个路由专家裸权重 | 94.50 | 47.25 |
+| 路由 scale | 5.91 | 5.91 |
+| 共享专家和 scale | 77.34 | 77.34 |
+| 下投影和上投影 | 30 | 30 |
+| 合计 | 207.75 | 160.50 |
+
+这里减少了 22.7%。实际 HBM 流量还受缓存、激活与跨卡传输影响。以上估算只用来解释量级。
+
+### 去掉循环读取的对照
+
+950DT、CANN 9.2.1，单卡 32 个 AIV0，4 组输入，41 轮，按每核 36 和 90 块的差分取中位数。单位 ns/块。
+
+| 路径 | 只读 | 只解码 | 只写 L1 | 解码和写 L1 | credits | credits_resident | l0 | l0_resident |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| W4 | 272.42 | 248.78 | 309.15 | 387.54 | 387.61 | 386.42 | 388.94 | 384.82 |
+| paired | 184.19 | 324.40 | 310.77 | 403.57 | 415.23 | 403.49 | 413.13 | 405.06 |
+| hybrid8 | 185.94 | 250.18 | 310.68 | 405.96 | 413.68 | 403.54 | 415.92 | 404.69 |
+
+- `credits` 有读、解码、写 L1 及握手，AIC 立即归还槽位。新增的 `l0` 在归还前执行 64 KiB 的 L1B → L0B。两者都没有 MMAD 或跨卡通信。
+- `_resident` 仅在开始时填满各压缩槽。保留原来的轮转和信号，循环中不再从 GM 读取。它会重复使用权重，只能用于隔离测量。每个核最终抽查一块 UB 结果，逐字节对齐独立参考。
+- `msprof op` 在 90 块下测得每核 MTE1 指令数中位数从 2 变成 92。`l0` 中 W4、paired、hybrid8 的 GM 读取计数为 92,168、46,088、46,088 KiB。`hybrid8` 的 `l0_resident` 仅为 1,544 KiB。MTE3 在三条 `credits` 路径上的占比分别为 94.89%、95.92%、95.72%。流水可重叠，占比可能包含等待。
+- 即使拿掉循环读取，`hybrid8` 在 L0B 对照中也只省了 11.23 ns/块，仍慢于常规 W4。单独读取节约约 86 ns，绝大部分被其余流水覆盖。仅凭占比无法把差异归因于某一种 UB bank 冲突。
+- 单独回放 EP8 主核时，M=2、三颗旧种子下 W4、paired、hybrid8 的 P50 中位数分别为 83.63、82.87、83.59 µs。主核包含共享专家和通信，省略输入准备与输出投影。跨图插桩会改变调度，不能将各段中位数相加当作端到端结果。
+
+### 共享第二层的调度
+
+`balance` 沿用 `paired` 的码本、布局、AIV0 和路由任务归属。每个域有 16 个核，第一层共享专家有 20 个任务，0～3 号核已经各做两份。第二层共享专家有 10 个任务，交给 6～15 号核。AIC 和 AIV1 同时采用这个分配，空卡没有共享任务。CPU 测试遍历每卡 0～64 个活跃专家以及各个行数边界，校验任务所有权、路由顺序、FIX 收发和最忙核块数。
+
+理论块数只用于筛选。M=2 的旧种子测试中，最忙核块数中位数从 150 降为 136，三组实测延迟均未下降，仍用 `paired`。换五颗种子双向交换 `auto` 和 `balance` 的捕获位置，M=5～8 的 20 个同路由比较中 17 个 P50 下降。
+
+### 独立种子整层复测
+
+融合入口，EP8，合成均匀路由，五颗独立种子 1069、1801、3781、5827、9013。每次计时连续回放 10 次取均值，每轮按最慢卡统计，41 轮。每个 M、种子先平均两个捕获顺序的 P50 或 P95，再跨种子取中位数。表中为 P50，单位 µs。
+
+| 每卡 M | W4 | 原 paired | 新 auto | 实际模板 |
+| ---: | ---: | ---: | ---: | --- |
+| 2 | 95.19 | 93.69 | 93.97 | paired |
+| 4 | 112.86 | 111.00 | 111.31 | paired |
+| 5 | 117.82 | 115.86 | 115.47 | balance |
+| 6 | 125.59 | 123.44 | 123.22 | balance |
+| 7 | 130.52 | 128.50 | 126.00 | balance |
+| 8 | 133.05 | 131.10 | 130.93 | balance |
+
+对 M=5～8 的 20 个同路由案例分别计算降幅，再取中位数。相对 W4，P50 下降 1.825%（20/20），P95 下降 1.795%（18/20）。相对原 paired，P50 下降 0.241%（14/20），P95 下降 0.266%（12/20）。M=6、8 的配对 P50 降幅中位数接近零。M=2、4 两个标签的实现完全相同，仍有数百纳秒的测量偏差。这个优化的额外收益很小，不能保证每个批次都更快。旧版 102 µs 与这轮使用不同的测量样本，不能跨轮相减当作提速。
+
+M=1、2、4、5、6、7、8、9 与均匀、热点、稀疏、空卡、空卡收热点、混合行数组合，48 个场景都通过。240 组输出和计数检查及 16 组投影检查均通过。每次性能测试还检查更换输入后的图回放及计时后的结果。同值 W8 参考用于验证执行精度，真实模型量化损失需要另行评估。
+
+### 复测命令
+
+先确认机器空闲并加载 CANN 环境。在本目录运行以下命令。单卡 PMU 与八卡图回放分开。每次 `aivprof` 只选一个解码器和阶段，可切换到 `l0_resident` 检查读量。调优参考 [CANN 上板性能采集](https://gitcode.com/cann/cannbot-skills/blob/master/ops/ops-profiling/SKILL.md) 和 [通算瓶颈诊断](https://gitcode.com/cann/cannbot-skills/blob/master/ops/ascendc-perf-optimize/references/comm-compute/bound_diagnosis.md)。
+
+```bash
+bash run.sh cpu
+W2_PROBE_MODEL_HIDDEN=5120 W2_PROBE_VARIANTS=balance bash run.sh compile
+bash run.sh aiv --decoders w4 paired hybrid8 --short 36 --long 90 --samples 41 \
+  --stages read decode write decode_write credits credits_resident l0 l0_resident
+bash run.sh aivprof --decoders hybrid8 --stages l0 --short 36 --long 90
+
+args=(--weight-format mxfp2 --hidden-size 5120 --capacity 4096 --compare-w4
+      --transport hccl --max-error 0 --share --modes fused)
+bash run.sh smoke "${args[@]}" --sizes 1 2 4 5 6 7 8 9 --seeds 5297 \
+  --patterns uniform hot sparse zero zero_hot mixed --variants auto paired
+perf=(--sizes 2 4 5 6 7 8 --seeds 1069 1801 3781 5827 9013
+      --patterns uniform --samples 41 --repeats 10)
+bash run.sh perf "${args[@]}" "${perf[@]}" --variants auto paired --output results/finalA.json
+bash run.sh perf "${args[@]}" "${perf[@]}" --variants paired auto --output results/finalB.json
+```
+
+## 上一版 H=5120 复测（f8d0c99）
+
+当时的默认策略只改一段。自定义 MXFP2 在 H=5120、每卡 M=2～8 时，`auto` 选择 `paired`。M=1 和 M=9～64 仍用 `mask`。H=3072、INT2、空卡和更大批次保持原策略。可用 `w2_variant='mask'` 复现旧的小批量路径。
 
 ### 为什么选 paired
 

@@ -60,7 +60,8 @@ struct ExpertCursor {
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
-template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false, bool kBalanceDecodeRows = false>
+template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false, bool kBalanceDecodeRows = false,
+          bool kTailBalance = false>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true) {
@@ -130,7 +131,13 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         }
 
         // Partition N-blocks across locality domains; distribute each domain's tasks cyclically.
-        const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
+        // H=5120 has 20 shared L1 and 10 shared L2 tasks per 16-core
+        // domain. Cores 0..3 already get two 20-tile L1 tasks each.
+        // Keep routed ownership unchanged and place L2 on cores 6..15.
+        const uint32_t tail = kTailBalance and num_shared_tokens > 0 and num_shared_tokens <= 8
+            ? kNumAICoresPerDomain - num_local_n_blocks[3]
+            : num_shared_l1_tasks + num_l1_tasks + num_l2_tasks;
+        const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, tail};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
         const uint32_t local_task_idx = state.task_base[phase_idx] +
             (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;

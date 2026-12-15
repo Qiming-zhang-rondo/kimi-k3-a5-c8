@@ -68,6 +68,21 @@ class TestAivCounters(unittest.TestCase):
         for secret in ('private', '123456789', str(self.parent)):
             self.assertNotIn(secret, out.read_text() + stdout.getvalue())
 
+    def test_consumer_metrics(self):
+        path = self.export / 'Memory.csv'
+        with path.open(encoding='utf-8-sig', newline='') as src:
+            header, *rows = list(csv.reader(src))
+        header = header[:-1] + ['aic_mte1_instructions', 'aic_mte1_ratio', 'aic_l1_read_bw(GB/s)']
+        rows = [row[:-1] + ([92, .25, 151.5] if row[2] == 'NA' else ['NA'] * 3) for row in rows]
+        self.write(path.name, [header, *rows])
+        result = counters.summarize(self.export)
+        self.assertEqual(result['aic_mte1_instructions']['median'], 92)
+        self.assertEqual(result['aic_l1_read_gb_s']['min'], 151.5)
+        self.assertEqual(result['aic_mte1_ratio']['max'], .25)
+        self.write(path.name, [header, *rows, next(row for row in rows if row[2] == 'NA')])
+        with self.assertRaisesRegex(ValueError, 'one AIC'):
+            counters.summarize(self.export)
+
     def test_reject_ambiguous_parent(self):
         (self.parent / 'OPPROF_another').mkdir()
         with self.assertRaisesRegex(ValueError, 'exactly one'):

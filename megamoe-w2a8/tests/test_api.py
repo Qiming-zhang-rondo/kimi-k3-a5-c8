@@ -264,11 +264,17 @@ class TestForward(unittest.TestCase):
 
     def test_auto_specialization(self):
         select = self.dg._select_w2_variant
-        for candidate in ('hybrid', 'mask3', 'hybrid8'):
+        self.assertEqual(self.dg._W2_VARIANTS.index('balance'), 31)
+        for m in (0, 1, 2, 8):
+            self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'balance', False, 5120), 'balance')
+        for m, h in ((2, 3072), (9, 5120)):
+            with self.assertRaisesRegex(ValueError, 'H=5120'):
+                select(self.dg.MXFP2_W2A8, m, 'balance', False, h)
+        for candidate in ('hybrid', 'mask3', 'hybrid8', 'balance'):
             with self.assertRaisesRegex(ValueError, 'MXFP2'):
                 select(self.dg.W2A8, 8, candidate, False)
         for m in range(1, 65):
-            choice = 'paired' if 2 <= m <= 8 else 'mask'
+            choice = 'balance' if 5 <= m <= 8 else 'paired' if 2 <= m <= 4 else 'mask'
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False, 5120), choice)
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'mask', False, 5120), 'mask')
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False, 3072), 'mask')

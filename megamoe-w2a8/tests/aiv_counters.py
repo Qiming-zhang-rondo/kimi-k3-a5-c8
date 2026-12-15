@@ -72,6 +72,26 @@ def _active(folder, name, fields):
     return active
 
 
+def _consumer(folder):
+    """Compare credit-only and L0B consumers on CANN exports with AIC metrics."""
+    fields = {'aic_mte1_instructions': 'aic_mte1_instructions',
+              'aic_l1_read_gb_s': 'aic_l1_read_bw(GB/s)',
+              'aic_mte1_ratio': 'aic_mte1_ratio'}
+    rows = _rows(folder, 'Memory.csv', ('block_id', 'aiv_time(us)'))
+    if not rows or not any(name in rows[0] for name in fields.values()):
+        return {}
+    consumers = [row for row in rows if row['aiv_time(us)'] == 'NA']
+    if len(consumers) != BLOCKS or {_number(r['block_id'], 'block_id') for r in consumers} != set(range(BLOCKS)):
+        raise ValueError('Expected one AIC per block in Memory.csv')
+    result = {}
+    for key, field in fields.items():
+        values = [_number(r.get(field), field) for r in consumers]
+        if key == 'aic_mte1_instructions' and not all(x.is_integer() for x in values):
+            raise ValueError('Non-integer AIC MTE1 instruction count')
+        result[key] = dict(median=median(values), min=min(values), max=max(values))
+    return result
+
+
 def summarize(path):
     """Read one OPPROF directory, or its parent if there is exactly one export."""
     folder = Path(path)
@@ -110,6 +130,7 @@ def summarize(path):
                     raise ValueError('Non-integer MTE3 instruction count')
                 values = list(map(int, values))
             result[metric] = dict(median=median(values), min=min(values), max=max(values))
+    result.update(_consumer(folder))
     return result
 
 
@@ -129,7 +150,7 @@ def main(argv=None):
         parser.error(str(exc))
     print(f"Active AIVs {data['active_aivs']}   task {data['task_duration_us']:.3f} us   "
           f"GM read {data['gm_read_total_kib']:g} KiB")
-    print(f"{'Per active AIV':24} {'median':>12} {'min':>12} {'max':>12}")
+    print(f"{'Per active AIV or AIC':24} {'median':>12} {'min':>12} {'max':>12}")
     for key, stats in data.items():
         if isinstance(stats, dict):
             print(f"{key:24} {stats['median']:12.6g} {stats['min']:12.6g} {stats['max']:12.6g}")

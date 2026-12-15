@@ -46,7 +46,7 @@ bash run.sh smoke --hidden-size 5120 --compare-w4 --modes fused stream
 bash run.sh check5120
 bash run.sh decode5120
 # 离线验证芯片代码编译与链接，不占用 NPU
-W2_PROBE_MODEL_HIDDEN=5120 W2_PROBE_VARIANTS=mask,paired,hybrid,hybrid8,mask3,table,wide,w4,w8 bash run.sh compile
+W2_PROBE_MODEL_HIDDEN=5120 W2_PROBE_VARIANTS=mask,paired,balance,hybrid,hybrid8,mask3,table,wide,w4,w8 bash run.sh compile
 ```
 
 `check5120` 对比同值 W8、W4、W2 和自动策略，检查均匀、热点、稀疏、空卡、空卡接收全部任务和各卡 M 不同的路由。均匀样本还独立对照框架 BF16 升维和 FP32 加权相加，分别覆盖 FP32 和 BF16 gate。此处比较同一组可表示权重的计算一致性，实际 checkpoint 的量化损失需要单独评估。
@@ -66,7 +66,8 @@ W2 以 `uint8` 保存四个相邻的 2 位码。相同的字节可用两种规�
 | 本卡 M | 模板 | 主要变化 |
 | --- | --- | --- |
 | 0 | `wide` | 本卡无输入，仍计算其余卡分来的专家任务，使用按目的卡分组回传 |
-| 2～8 且 H=5120 | `paired` | AIV0 将两个 2 bit 码一起处理，复用一组偏置计算，输出次序保持不变 |
+| 2～4 且 H=5120 | `paired` | AIV0 将两个 2 bit 码一起处理，复用一组偏置计算，输出次序保持不变 |
+| 5～8 且 H=5120 | `balance` | 保留 `paired` 解码。共享专家第二层移到每域的 6～15 号核，避开第一层已分配双份任务的核 |
 | 1～64 的其余情况 | `mask` | AIV0 用位掩码和整数乘加直接生成 E4M3 字节，保留小批量行均衡 |
 | 65～511 | `table` | 叠加稀疏拉取、FIX 槽轮换和按目的卡分组。利用连续来源索引，合读至多 4 行，按 Top-12 槽位逐行写回 |
 | 512～1024 | `wide` | 同上，每次合读至多 8 行，尾部只搬有效行 |

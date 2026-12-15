@@ -8,7 +8,8 @@ from pathlib import Path
 
 # The order matches the w2_aiv_probe_impl template specializations.
 DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut', 'hybrid', 'hybrid8')
-STAGES = ('read', 'decode', 'write', 'read_decode', 'decode_write', 'pipe', 'credits', 'credits1', 'credits3')
+STAGES = ('read', 'decode', 'write', 'read_decode', 'decode_write', 'pipe', 'credits', 'credits1', 'credits3',
+          'credits_resident', 'l0', 'l0_resident')
 CORES, TILE = 32, 65536
 
 
@@ -44,6 +45,9 @@ def reference(src, d, stage):
     if stage == 'write':
         return stripes[0].reshape(CORES, -1)[:, :TILE]
     x = stripes[0, :, 0] if stage in ('decode', 'decode_write') else stripes[-1, :, -1]
+    if stage in ('credits_resident', 'l0_resident'):
+        slots = 4 if d == 'w4' else 3
+        x = stripes[0, :, (stripes.size(0) * 6 - 1) % slots]
     if stage == 'read':
         return x
     if d == 'w4':
