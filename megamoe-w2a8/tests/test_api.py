@@ -47,19 +47,20 @@ class TestForward(unittest.TestCase):
             self.events.append((self.current, 'quant', x.shape[1]))
 
         def launch(y, *args):
-            self.variant = args[-1]
-            self.events.append((self.current, 'launch', args[-2]))
-            self.assertEqual(args[-7], self.buf.mma_type)
+            self.assertEqual(args[-1], self.buf.model_hidden)
+            self.variant = args[-2]
+            self.events.append((self.current, 'launch', args[-3]))
+            self.assertEqual(args[-8], self.buf.mma_type)
             self.assertTrue(torch.equal(self.buf.topk_idx[:len(y)], self.ids))
             self.assertTrue(torch.equal(self.buf.topk_weights[:len(y)], self.gates[:, :12]))
             y.zero_()
-            return torch.zeros((len(y), 3072), dtype=torch.bfloat16)
+            return torch.zeros((len(y), self.buf.model_hidden), dtype=torch.bfloat16)
 
         ext = SimpleNamespace(_mega_moe_block_n=256, _dynamic_mx_quant_into=quant,
                               fp8_fp4_mega_moe=launch, _m2_project_and_add_shared=lambda r, w, s, g: s)
         with patch.dict(sys.modules, {'dgtest': SimpleNamespace(_C=ext), 'dgtest.mega.w2': load_module('w2')}):
             self.dg = load_module('inference')
-        self.buf = SimpleNamespace(m2_projected=True, mma_type=self.dg.MXFP2_W2A8, activation='situglu',
+        self.buf = SimpleNamespace(model_hidden=3072, m2_projected=True, mma_type=self.dg.MXFP2_W2A8, activation='situglu',
                                    x=torch.empty(2, 1536), x_sf=torch.empty(2, 24),
                                    shared_l1_acts=torch.empty(2, 3072), shared_l1_acts_sf=torch.empty(2, 48),
                                    topk_idx=torch.full((2, 12), -1), topk_weights=torch.zeros(2, 12),
@@ -70,9 +71,23 @@ class TestForward(unittest.TestCase):
     def call(self, m, **kwargs):
         self.ids = torch.arange(m * 12).reshape(m, 12) % 512
         self.gates = torch.arange(m * 13).float().reshape(m, 13)
-        projection = torch.zeros(3072, 1536, dtype=torch.bfloat16)
-        return self.dg.m2_mega_moe(torch.zeros(m, 3072, dtype=torch.bfloat16), self.ids, self.gates,
+        projection = torch.zeros(self.buf.model_hidden, 1536, dtype=torch.bfloat16)
+        return self.dg.m2_mega_moe(torch.zeros(m, self.buf.model_hidden, dtype=torch.bfloat16), self.ids, self.gates,
                                    projection, projection, (), (), (), (), self.buf, **kwargs)
+
+    def test_5120_input_and_shared_output(self):
+        self.buf.model_hidden = 5120
+        self.buf.shared_l1_acts = torch.empty(2, 5120)
+        self.buf.shared_l1_acts_sf = torch.empty(2, 80)
+        for m in (0, 1, 2):
+            self.events.clear()
+            y = self.call(m, low_latency=True, shared_input_stream=self.side)
+            self.assertEqual(tuple(y.shape), (m, 5120))
+            if m:
+                self.assertIn(('side', 'quant', 5120), self.events)
+                self.assertIn(('main', 'quant', 1536), self.events)
+        with self.assertRaisesRegex(ValueError, 'model_hidden'):
+            self.dg.SymmBuffer(None, 512, 4096, 12, 1536, 1536, m2_projected=True, model_hidden=4096)
 
     def test_local_ipc_reuse_and_close_order(self):
         group = SimpleNamespace(rank=lambda: 3, size=lambda: 8)

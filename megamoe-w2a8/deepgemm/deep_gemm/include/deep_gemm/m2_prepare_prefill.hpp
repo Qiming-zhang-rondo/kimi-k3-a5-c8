@@ -6,16 +6,16 @@ namespace deep_gemm::m2_prepare {
 
 // Keep the decode task and its JIT instantiations independent of prefill.
 // The derived task adds no arguments to the four-pointer kernel ABI.
-template <uint32_t kTransferBytes>
+template <uint32_t kTransferBytes, uint32_t kShared = 3072>
 struct PrepareGroupedInputs : PrepareInputs<true> {
     template <uint32_t kWidth>
     static __aicore__ void quantize_matrix(gm_ptr<bfloat16_t> x, uintptr_t data, uintptr_t sf,
                                           uint32_t rows, uint32_t aiv, uint32_t num_aivs) {
-        // Transfer several adjacent rows together. Both
-        // widths preserve MX32 group boundaries and packed scale order.
-        constexpr uint32_t kCols = kTransferBytes / sizeof(bfloat16_t);
-        static_assert(kCols % kWidth == 0 and kWidth % 256 == 0);
-        constexpr uint32_t kRows = kCols / kWidth;
+        // Round down to whole rows for each matrix independently. The
+        // 5120-column shared row need not divide the routed transfer size.
+        constexpr uint32_t kRows = kTransferBytes / (kWidth * sizeof(bfloat16_t));
+        constexpr uint32_t kCols = kRows * kWidth;
+        static_assert(kRows > 0 and kWidth % 256 == 0);
         quantize_input<kCols, kCols>(x, data, sf, rows / kRows, aiv, num_aivs);
 
         // The grouped loop drains its UB slots before the one-row tail.
@@ -29,7 +29,7 @@ struct PrepareGroupedInputs : PrepareInputs<true> {
     __aicore__ void prepare_inputs(gm_ptr<bfloat16_t> x, gm_ptr<bfloat16_t> projected,
                                    uint32_t rows, uint32_t core, uint32_t cores) const {
         const uint32_t sub = asc_get_sub_block_id(), aiv = core * 2 + sub;
-        quantize_matrix<3072>(x, shared, shared_sf, rows, aiv, 2 * cores);
+        quantize_matrix<kShared>(x, shared, shared_sf, rows, aiv, 2 * cores);
         wait_intra_block(PIPE_MTE2, sub, 0);
         quantize_matrix<1536>(projected, routed, routed_sf, rows, aiv, 2 * cores);
     }

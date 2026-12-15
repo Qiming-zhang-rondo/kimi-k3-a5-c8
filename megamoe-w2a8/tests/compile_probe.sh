@@ -31,7 +31,7 @@ if not (inc / "deep_gemm/simd/w2_decode.hpp").is_file() or not jit.is_file():
     sys.exit("Expected a W2-enabled deepgemm source tree.")
 host = jit.read_text()
 match = re.search(r'const auto code = std::format\(R"\((.*?)\)"\s*,', host, re.S)
-if not match or match.group(1).count("{}") != 25 or "config.w2_lut, args.w2_return_burst, args.w2_variant" not in host:
+if not match or match.group(1).count("{}") != 26 or "config.w2_lut, args.w2_return_burst, args.w2_variant" not in host:
     sys.exit("Unexpected MegaMoE JIT signature. Check the W2/burst source revision.")
 template = match.group(1)
 arch = os.getenv("W2_PROBE_ARCH", "dav-3510")
@@ -39,6 +39,9 @@ if arch.isdigit():
     arch = "dav-" + arch
 if not re.fullmatch(r"dav-\d+", arch):
     sys.exit("W2_PROBE_ARCH must look like dav-3510.")
+model_hidden = int(os.getenv("W2_PROBE_MODEL_HIDDEN", "3072"))
+if model_hidden not in (3072, 5120):
+    sys.exit("Expected an M2 model width of 3072 or 5120.")
 capacity = int(os.getenv("W2_PROBE_CAPACITY", "4096"))
 if capacity < 129 or 8 * capacity * 12 >= 1 << 24:
     sys.exit("Invalid EP8 capacity for the three decode shapes.")
@@ -52,7 +55,7 @@ emit = os.getenv("W2_PROBE_EMIT_ONLY") == "1"
 out.mkdir(parents=True, exist_ok=True)
 run = Path(tempfile.mkdtemp(prefix="w2-probe-", dir=str(out)))
 print("Artifacts:", run, flush=True)
-meta = {"arch": arch, "capacity": capacity, "max_progress_blocks": progress,
+meta = {"arch": arch, "capacity": capacity, "model_hidden": model_hidden, "max_progress_blocks": progress,
         "source": str(src), "compile_only": True, "emit_only": emit, "cases": []}
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -136,7 +139,7 @@ for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), select
     # M itself is a runtime argument. Mirror the two M-dependent JIT predicates.
     args = [8, 512, 1, capacity, 12, 1536, 1536, True, progress, "bfloat16_t",
             False, False, False, False, False, False, False, name == "w8", True, True,
-            m <= 64, 64 < m <= (1024 if name in ("flow", "table", "wide") else 256 if name in ("peer", "send", "comm") else 128), lut, burst, variant]
+            m <= 64, 64 < m <= (1024 if name in ("flow", "table", "wide") else 256 if name in ("peer", "send", "comm") else 128), lut, burst, variant, model_hidden]
     source = template.format(*(str(v).lower() for v in args))
     (case / "kernel.asc").write_text(source)
     row = {"label": label, "template_args": args, "status": "EMITTED"}

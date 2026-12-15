@@ -67,8 +67,9 @@ __simd_vf__ inline void quantize_rows(__ubuf__ bfloat16_t* input, __ubuf__ uint8
 
 
 // Cube writes the BF16 projection into the storage later used by combine.
-template <bool kFullRow>
+template <bool kFullRow, uint32_t kShared = 3072>
 struct PrepareInputs {
+    static_assert(kShared == 3072 || kShared == 5120);
     uintptr_t shared, shared_sf, routed, routed_sf;
 
     __aicore__ void publish_cube_output() const {
@@ -115,7 +116,7 @@ struct PrepareInputs {
     __aicore__ void prepare_inputs(gm_ptr<bfloat16_t> x, gm_ptr<bfloat16_t> projected,
                                    uint32_t rows, uint32_t core, uint32_t cores) const {
         const uint32_t sub = asc_get_sub_block_id(), aiv = core * 2 + sub;
-        quantize_input<3072, kFullRow ? 3072 : 1024>(x, shared, shared_sf, rows, aiv, 2 * cores);
+        quantize_input<kShared, kFullRow ? kShared : 1024>(x, shared, shared_sf, rows, aiv, 2 * cores);
         wait_intra_block(PIPE_MTE2, sub, 0);
         quantize_input<1536, kFullRow ? 1536 : 768>(projected, routed, routed_sf, rows, aiv, 2 * cores);
     }

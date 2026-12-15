@@ -2,11 +2,36 @@
 
 本版优先使用项目自定义 MXFP2。两个路由专家矩阵在 HBM 保持 2 bit，AIV0 在片上直接展开为 E4M3，Cube 做 MXFP8 × MXFP8，AIV1 负责 Dispatch、激活量化和回传。共享专家用 W8A8，两个投影用 BF16。此目录是独立算子和测试工程，未修改仓库现有 K3 服务或 KV Cache 路径。
 
-在 950DT EP8 的合成输入上，自动选择的 W2 与同值预展开 W8 的 BF16 输出逐元素相等。主机扩展已在 CANN 9.2.1 和 9.3 两套环境完成构建、动态加载与 Python 绑定检查。实际 checkpoint 的编码和 scale 仍需核对。
+此前在 H=3072 的 950DT EP8 合成输入上，自动选择的 W2 与同值预展开 W8 的 BF16 输出逐元素相等。主机扩展已在 CANN 9.2.1 和 9.3 两套环境完成构建、动态加载与 Python 绑定检查。实际 checkpoint 的编码和 scale 仍需核对。
 
-[950DT EP8 实测与复算](../evidence/megamoe_3832a1e_ep8/README.md) 包含 145 组严格精度回归、双流与融合入口的 P50/P95、分段和分项实验。对仓库原 W4，M=1024 融合入口从 912.50 µs 降至 596.33 µs。单独给 W4 相同的调度、查表和投影优化后，72 组 P50 比值中位数为 1.000×。当前实现未达到 2× 整层目标。
+[H=3072 实测与复算](../evidence/megamoe_3832a1e_ep8/README.md) 包含 145 组严格精度回归、双流与融合入口的 P50/P95、分段和分项实验。对仓库原 W4，M=1024 融合入口从 912.50 µs 降至 596.33 µs。单独给 W4 相同的调度、查表和投影优化后，72 组 P50 比值中位数为 1.000×。当前实现未达到 2× 整层目标。
 
 [空卡回传专项验证](../evidence/megamoe_3832a1e_ep8/receive.md) 新增 52 组精度回归，包含第 0 卡本地输入为零、其余七卡路由全部集中到第 0 卡的情况。只有一张卡为空且其余各卡 M=1 时，双流比原自动策略多用 1.77 µs。已知此分布时可仅在空卡手动选 `mask`。
+
+## H=5120 接入与测试
+
+H=5120 的完整 EP8 精度和性能待内网复测。上方 H=3072 的历史数据仅适用于原宽度。
+
+当前测试以每卡 BF16 输入和输出 `[M,5120]` 为准。共享专家采用 W8A8，输入和中间宽度均为 5120。路由分支先降到 1536，经过 Top-12 专家和 Combine，再升到 5120。每个 rank 持有 512 个路由专家中的 64 个和一个共享专家。每卡容量 4096 时，对称缓冲区为 638 MiB。
+
+```bash
+bash run.sh cpu
+bash run.sh smoke --hidden-size 5120 --compare-w4 --modes fused stream
+bash run.sh check5120
+bash run.sh decode5120
+# 离线验证芯片代码编译与链接，不占用 NPU
+W2_PROBE_MODEL_HIDDEN=5120 W2_PROBE_VARIANTS=mask,table,wide,w4,w8 bash run.sh compile
+```
+
+`check5120` 对比同值 W8、W4、W2 和自动策略，检查均匀、热点、稀疏、空卡、空卡接收全部任务和各卡 M 不同的路由。均匀样本还独立对照框架 BF16 升维和 FP32 加权相加，分别覆盖 FP32 和 BF16 gate。此处比较同一组可表示权重的计算一致性，实际 checkpoint 的量化损失需要单独评估。
+
+`decode5120` 对融合与双流入口各测 3 个种子、13 档 M，每组采 31 轮，每轮连续回放 8 次。报告保留每轮最慢卡用时。通用命令如 `speed` 可加 `--hidden-size 5120`。为兼容现有调用，未指定 `model_hidden` 的 SymmBuffer 和旧测试命令默认使用 3072。所有 rank 应配置相同宽度。变更宽度后重新创建缓冲区，并使用对应的共享权重与投影权重。
+
+在空闲的单机 8 卡环境中先跑 smoke，确认通过后再依次运行两条 5120 命令。将 `results/check5120-*.share.json.gz` 和 `results/decode5120-*.share.json.gz` 返回即可。若出现超时，保留最后一条 `M2_EP8 eager`、首个异常与 rank 的脱敏摘要。
+
+### 核对客户权重
+
+W2 以 `uint8` 保存四个相邻的 2 位码。相同的字节可用两种规则解释。例如原始字节 `0xE4` 从低位到高位为 `00 01 10 11`，未乘 scale 时自定义 MXFP2 解作 `+0.5, +2, -0.5, -2`，补码 INT2 解作 `0, +1, -2, -1`。两条路径都在 AIV 上展开至 E4M3，再交给 Cube。需核对导出器的解码公式、位序和分组 scale，再选择对应的 `mma_type`。若客户采用浮点 scale 或额外零点，需另行适配，不能只改张量类型。
 
 ## 默认 MXFP2 解码路径
 
@@ -204,8 +229,10 @@ bash run.sh perf --sizes 8 64 128 --patterns hot sparse --compare-burst --sample
 | --- | --- | --- |
 | 路由 Linear1 | [64,3072,1536] | [64,3072,24] |
 | 路由 Linear2 | [64,1536,1536] | [64,1536,24] |
-| 共享 Linear1 | [6144,3072] E4M3 | [6144,48] |
-| 共享 Linear2 | [3072,3072] E4M3 | [3072,48] |
+| 共享 Linear1，H=5120 | [10240,5120] E4M3 | [10240,80] |
+| 共享 Linear2，H=5120 | [5120,5120] E4M3 | [5120,80] |
+| 共享 Linear1，H=3072 | [6144,3072] E4M3 | [6144,48] |
+| 共享 Linear2，H=3072 | [3072,3072] E4M3 | [3072,48] |
 
 ```python
 # 在初始化 HCCL EP8 和本进程的 NPU 后，加载权重时执行一次。
@@ -218,7 +245,7 @@ w2 = dg.MXFP2_W2A8
 q1, sf1 = dg.quantize_mxfp2(gate_up_weight)
 q2, sf2 = dg.quantize_mxfp2(down_weight)
 buf = dg.SymmBuffer(ep_group, 512, 4096, 12, 1536, 1536, num_shared_experts=1,
-                    mma_type=w2, activation='situglu', m2_projected=True)
+                    mma_type=w2, activation='situglu', m2_projected=True, model_hidden=5120)
 routed = dg.transform_weights_for_mega_moe((q1, sf1), (q2, sf2),
                                           mma_type=w2, activation='situglu')
 routed = tuple(tuple(t.npu() for t in pair) for pair in routed)
@@ -227,13 +254,13 @@ shared = dg.transform_weights_for_mega_moe((sw1, ss1), (sw2, ss2),
 shared = tuple(tuple(t.npu() for t in pair) for pair in shared)
 side = torch.npu.Stream()  # 在图捕获前创建并保留
 
-# 每次前向。x 为 BF16 [M,3072]，down 与 up 均为 BF16 [3072,1536]。
+# 每次前向。x 为 BF16 [M,5120]，down 与 up 均为 BF16 [5120,1536]。
 out = dg.m2_mega_moe(x, ids, gates, down, up, *routed, *shared, buf,
                      low_latency=True, shared_input_stream=side,
                      situglu_betas=(10., 10.), w2_return_burst=False)
 ```
 
-每卡 M 在 0～4096 且不超过注册容量。所有 rank 必须同序调用并显式选 `low_latency=True`，空 rank 也参与。每行 `ids[M,12]` 为 INT32 或 INT64，有效 ID 0～511 互异，-1 表示忽略。调用者负责保证该约束，热路径不做同步内容扫描。`gates[M,13]` 为 FP32 或 BF16，前 12 列在路由 Linear2 输入量化前生效，最后一列用于共享输出。返回 BF16 [M,3072]，内部已完成升维与共享加权。使用融合入口时去掉 `shared_input_stream` 并传入 `fused_input_prepare=True`。同一个 SymmBuffer 按序复用，结束时等所有流和图回放完成后整组同步再 `buf.destroy()`。
+每卡 M 在 0～4096 且不超过注册容量。所有 rank 必须同序调用并显式选 `low_latency=True`，空 rank 也参与。每行 `ids[M,12]` 为 INT32 或 INT64，有效 ID 0～511 互异，-1 表示忽略。调用者负责保证该约束，热路径不做同步内容扫描。`gates[M,13]` 为 FP32 或 BF16，前 12 列在路由 Linear2 输入量化前生效，最后一列用于共享输出。返回 BF16 [M,model_hidden]，内部已完成升维与共享加权。使用融合入口时去掉 `shared_input_stream` 并传入 `fused_input_prepare=True`。同一个 SymmBuffer 按序复用，结束时等所有流和图回放完成后整组同步再 `buf.destroy()`。
 
 ## 内核审查位置
 

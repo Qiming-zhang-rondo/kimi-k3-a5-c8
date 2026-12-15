@@ -33,7 +33,10 @@ namespace py = pybind11;
 static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
                                        uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
-                                       const std::string& mma_type, bool shared_w8a8, bool m2_projected = false) {
+                                       const std::string& mma_type, bool shared_w8a8, bool m2_projected = false,
+                                       uint32_t model_hidden = 3072) {
+    DJ_HOST_ASSERT(model_hidden == 3072 or (m2_projected and model_hidden == 5120),
+                   "model_hidden=5120 requires M2 projection");
     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
@@ -65,7 +68,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                        not shared_w8a8 and num_shared_experts == 1 and hidden == 1536 and
                        intermediate_hidden == 1536 and num_topk == 12 and num_experts == 512);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected, w2_lut}};
+                              num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected, w2_lut, model_hidden}};
 }
 
 // The root tensor retains the communication window and peer offsets; data views borrow its memory
@@ -125,10 +128,11 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
 static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
-    const std::string& activation, uint32_t num_shared_experts = 0, bool shared_w8a8 = false, bool m2_projected = false) {
+    const std::string& activation, uint32_t num_shared_experts = 0, bool shared_w8a8 = false, bool m2_projected = false,
+    uint32_t model_hidden = 3072) {
     DJ_HOST_ASSERT(activation == "swiglu" or activation == "situglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                         hidden, intermediate_hidden, num_shared_experts, mma_type, shared_w8a8, m2_projected);
+                                         hidden, intermediate_hidden, num_shared_experts, mma_type, shared_w8a8, m2_projected, model_hidden);
     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
         const auto workspace = handle.get_workspace(config);
         const auto& buffer = handle.buffer;
@@ -206,7 +210,8 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
-    const std::string& mma_type, bool shared_w8a8, float gate_beta, float up_beta, bool m2_projected, bool w2_return_burst, uint32_t w2_variant
+    const std::string& mma_type, bool shared_w8a8, float gate_beta, float up_beta, bool m2_projected, bool w2_return_burst, uint32_t w2_variant,
+    uint32_t model_hidden
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -222,7 +227,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
     // Use the registered layout dimensions, then validate tensors against them
     const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                                              hidden, intermediate_hidden, num_shared_experts, mma_type, shared_w8a8, m2_projected).config);
+                                                              hidden, intermediate_hidden, num_shared_experts, mma_type, shared_w8a8, m2_projected, model_hidden).config);
     const auto& sym_buffer = handle.buffer;
     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
@@ -313,12 +318,14 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
 static void m2_shared_sum_(const torch::Tensor& projected, const torch::Tensor& shared, const torch::Tensor& gate) {
     DJ_HOST_ASSERT(projected.device().type() == c10::DeviceType::PrivateUse1 and shared.device() == projected.device() and
                    gate.device() == projected.device());
-    DJ_HOST_ASSERT(projected.dim() == 2 and projected.size(1) == 3072 and projected.scalar_type() == at::kBFloat16 and
+    DJ_HOST_ASSERT(projected.dim() == 2 and (projected.size(1) == 3072 or projected.size(1) == 5120) and
+                   projected.scalar_type() == at::kBFloat16 and
                    shared.sizes() == projected.sizes() and shared.scalar_type() == at::kBFloat16 and
                    projected.is_contiguous() and shared.is_contiguous());
     DJ_HOST_ASSERT(gate.dim() == 1 and gate.size(0) == projected.size(0) and
                    (gate.scalar_type() == at::kFloat or gate.scalar_type() == at::kBFloat16));
-    DJ_HOST_ASSERT(projected.size(0) <= UINT32_MAX / 3072);
+    const uint32_t width = projected.size(1);
+    DJ_HOST_ASSERT(projected.size(0) <= UINT32_MAX / width);
     const uint32_t rows = projected.size(0);
     if (rows == 0)
         return;
@@ -327,16 +334,16 @@ static void m2_shared_sum_(const torch::Tensor& projected, const torch::Tensor& 
 #include <deep_gemm/m2_shared_sum.hpp>
 namespace deep_gemm::mega_moe {{
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&m2_shared_sum<{}>);
+    auto p = reinterpret_cast<void*>(&m2_shared_sum<{}, {}>);
 }}
 }}
-)", gate.scalar_type() == at::kFloat ? "float" : "bfloat16_t");
+)", gate.scalar_type() == at::kFloat ? "float" : "bfloat16_t", width);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("m2_shared_sum", code);
         return;
     }
     const auto kernel = jit->compile("m2_shared_sum", code);
-    const uint32_t cores = std::min(rows * 12, 2 * static_cast<uint32_t>(runtime->get_num_sms()));
+    const uint32_t cores = std::min(rows * (width / 256), 2 * static_cast<uint32_t>(runtime->get_num_sms()));
     jit->launch(kernel, {.num_blocks = static_cast<int>(cores)}, projected.data_ptr(), shared.data_ptr(),
                 gate.data_ptr(), static_cast<uint64_t>(gate.stride(0)), rows, cores);
 }
@@ -356,9 +363,11 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
                                                              const torch::Tensor& shared, const torch::Tensor& gate) {
     const auto rows = routed.size(0);
     const bool prefill = rows >= 4096 and rows <= 32768;
-    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and ((rows > 0 and rows <= 64) or (rows > 128 and rows <= 1024) or prefill));
-    DJ_HOST_ASSERT(weight.dim() == 2 and weight.size(0) == 3072 and weight.size(1) == 1536);
-    DJ_HOST_ASSERT(shared.dim() == 2 and shared.size(0) == rows and shared.size(1) == 3072);
+    DJ_HOST_ASSERT(weight.dim() == 2 and (weight.size(0) == 3072 or weight.size(0) == 5120) and weight.size(1) == 1536);
+    const uint32_t width = weight.size(0);
+    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and rows > 0 and
+                   (rows <= 64 or (rows > 128 and rows <= 1024) or prefill or (width == 5120 and rows < 4096)));
+    DJ_HOST_ASSERT(shared.dim() == 2 and shared.size(0) == rows and shared.size(1) == width);
     DJ_HOST_ASSERT(gate.dim() == 1 and gate.size(0) == rows and
                    (gate.scalar_type() == at::kFloat or gate.scalar_type() == at::kBFloat16));
     DJ_HOST_ASSERT(routed.scalar_type() == at::kBFloat16 and weight.scalar_type() == at::kBFloat16 and shared.scalar_type() == at::kBFloat16);
@@ -373,22 +382,22 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
         return std::nullopt;
 
     const auto result = torch::empty_like(shared);
-    if (prefill or rows > 128) {
-        // The 3072-column up projection uses eight N tiles at the upper decode sizes.
+    if (rows > 64) {
+        // Use full N tiles so the shared epilogue never reads a partial strip.
         const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
-                          rows >= 768 ? "128, 384, 256, 128, 128, 128" : "128, 256, 256, 128, 128, 128";
+                          width == 3072 and rows >= 768 ? "128, 384, 256, 128, 128, 128" : "128, 256, 256, 128, 128, 128";
         const auto code = std::format(R"(
 #include <deep_gemm/m2_prefill_output.hpp>
 namespace deep_gemm {{
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&bf16_gemm_impl<Major::K, Major::K, 0, 3072, 1536,
+    auto p = reinterpret_cast<void*>(&bf16_gemm_impl<Major::K, Major::K, 0, {}, 1536,
         {}, 2, 2, 2, 32,
         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, false, GemmType::Normal, bfloat16_t,
-        mega_moe::{}, 16>);
+        mega_moe::{}{}, 16>);
 }}
 }}
-)", tile, gate.scalar_type() == at::kFloat ? "SharedGateFP32" : "SharedGateBF16");
+)", width, tile, gate.scalar_type() == at::kFloat ? "SharedGateFP32" : "SharedGateBF16", width == 5120 ? "_5120" : "");
         if (runtime->get_dry_run()) {
             jit->compile_without_load("m2_prefill_output", code);
             return result;
@@ -401,7 +410,7 @@ static void __instantiate() {{
         args.sfd_stride = gate.stride(0);
         args.bias = ptr(shared);
         jit->launch(kernel, {.num_blocks = 32}, gm_ptr<uint8_t>{1536, ptr(routed)}, gm_ptr<uint8_t>{1536, ptr(weight)},
-                    gm_ptr<uint8_t>{3072, ptr(result)}, static_cast<uint32_t>(rows), 3072u, 1536u,
+                    gm_ptr<uint8_t>{width, ptr(result)}, static_cast<uint32_t>(rows), width, 1536u,
                     static_cast<int32_t*>(nullptr), 1u, args);
         return result;
     }
@@ -409,10 +418,10 @@ static void __instantiate() {{
 #include <deep_gemm/m2_project_output.hpp>
 namespace deep_gemm::mega_moe {{
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&m2_project_output<{}>);
+    auto p = reinterpret_cast<void*>(&m2_project_output<{}, {}>);
 }}
 }}
-)", gate.scalar_type() == at::kFloat ? "float" : "bfloat16_t");
+)", gate.scalar_type() == at::kFloat ? "float" : "bfloat16_t", width);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("m2_project_output", code);
         return result;
@@ -427,18 +436,20 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
                               const torch::Tensor& routed_sf, const torch::Tensor& shared, const torch::Tensor& shared_sf,
                               const std::optional<torch::Tensor>& scratch,
                               const std::optional<std::array<torch::Tensor, 4>>& routes, bool decode) {
-    DJ_HOST_ASSERT(x.dim() == 2 and x.size(1) == 3072 and x.device().type() == c10::DeviceType::PrivateUse1);
+    DJ_HOST_ASSERT(x.dim() == 2 and (x.size(1) == 3072 or x.size(1) == 5120) and
+                   x.device().type() == c10::DeviceType::PrivateUse1);
+    const uint32_t width = x.size(1);
     const auto rows = x.size(0);
     const auto check = [&](const torch::Tensor& t, at::ScalarType dtype, int64_t m, int64_t n) {
         DJ_HOST_ASSERT(t.device() == x.device() and t.scalar_type() == dtype and t.is_contiguous() and
                        t.dim() == 2 and t.size(0) == m and t.size(1) == n);
     };
-    check(x, at::kBFloat16, rows, 3072);
-    check(down, at::kBFloat16, 3072, 1536);
+    check(x, at::kBFloat16, rows, width);
+    check(down, at::kBFloat16, width, 1536);
     check(routed, at::kFloat8_e4m3fn, rows, 1536);
     check(routed_sf, at::kShort, rows, 24);
-    check(shared, at::kFloat8_e4m3fn, rows, 3072);
-    check(shared_sf, at::kShort, rows, 48);
+    check(shared, at::kFloat8_e4m3fn, rows, width);
+    check(shared_sf, at::kShort, rows, width / 64);
     if (scratch) check(*scratch, at::kBFloat16, rows, 1536);
     if (rows == 0) return;
     const c10::DeviceGuard guard(x.device());
@@ -475,11 +486,14 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
     const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
                       medium and rows >= 768 ? "128, 384, 256, 128, 128, 128" :
                       medium ? "128, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128";
+    const auto prepare = (prefill or medium) ?
+        std::format("PrepareGroupedInputs<{}, {}>", prefill ? 48 * 1024 : 12288, width) :
+        std::format("PrepareInputs<{}, {}>", rows >= 32, width);
     const auto code = std::format(R"(
 #include <deep_gemm/{}>
 {}namespace deep_gemm {{
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&bf16_gemm_impl<Major::K, Major::MN, 0, 1536, 3072,
+    auto p = reinterpret_cast<void*>(&bf16_gemm_impl<Major::K, Major::MN, 0, 1536, {},
         {}, 2, 2, 2, {},
         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
         false, GemmType::Normal, bfloat16_t, epilogue::operators::Identity, 16,
@@ -488,9 +502,7 @@ static void __instantiate() {{
 }}
 )", (prefill or medium) ? "m2_prepare_prefill.hpp" : "m2_prepare.hpp",
         route_task.empty() ? "" : "#include <deep_gemm/m2_routes.hpp>\n",
-        tile,
-        cores, route_task, prefill ? "PreparePrefillInputs" :
-                           (medium ? "PrepareGroupedInputs<12288>" : (rows >= 32 ? "PrepareInputs<true>" : "PrepareInputs<false>")));
+        width, tile, cores, route_task, prepare);
     // Allow the vector quantizer's scalar spills without changing other JIT kernels.
     const deep_jit::Ascend::CompilerOptions options{.extra_bisheng_flags = {"-mllvm", "-cce-vf-stack-size=1024"}};
     if (runtime->get_dry_run()) {
@@ -500,8 +512,8 @@ static void __instantiate() {{
     const std::array<uintptr_t, 4> outputs{ptr(shared), ptr(shared_sf), ptr(routed), ptr(routed_sf)};
     auto kernel = jit->compile("m2_prepare", code, options);
     const auto launch = [&](const auto&... tasks) {
-        jit->launch(kernel, {.num_blocks = cores}, gm_ptr<uint8_t>{3072, ptr(x)}, gm_ptr<uint8_t>{1536, ptr(down)},
-                    gm_ptr<uint8_t>{1536, ptr(projected)}, static_cast<uint32_t>(rows), 1536u, 3072u,
+        jit->launch(kernel, {.num_blocks = cores}, gm_ptr<uint8_t>{width, ptr(x)}, gm_ptr<uint8_t>{1536, ptr(down)},
+                    gm_ptr<uint8_t>{1536, ptr(projected)}, static_cast<uint32_t>(rows), 1536u, width,
                     static_cast<int32_t*>(nullptr), 1u, epilogue::Args{}, tasks..., outputs);
     };
     if (route_task.empty())
@@ -535,7 +547,8 @@ static void register_apis(py::module_& m) {
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0, py::arg("shared_w8a8") = false, py::arg("m2_projected") = false);
+          py::arg("num_shared_experts") = 0, py::arg("shared_w8a8") = false, py::arg("m2_projected") = false,
+          py::arg("model_hidden") = 3072);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
@@ -547,7 +560,7 @@ static void register_apis(py::module_& m) {
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("mma_type") = "fp8xfp4", py::arg("shared_w8a8") = false,
           py::arg("gate_beta") = 10.0f, py::arg("up_beta") = 10.0f, py::arg("m2_projected") = false,
-          py::arg("w2_return_burst") = false, py::arg("w2_variant") = 0);
+          py::arg("w2_return_burst") = false, py::arg("w2_variant") = 0, py::arg("model_hidden") = 3072);
 }
 
 } // namespace deep_gemm::mega_moe

@@ -65,8 +65,9 @@ struct Config {
     bool routed_w8a8 = false;
     bool m2_projected = false;
     uint32_t w2_lut = 0;  // Packed in GM, exact E4M3 tiles in L1B
+    uint32_t model_hidden = 3072;  // M2 input, shared and output width, independent of routed K.
     const bool combine_shared = num_shared_experts > 0 and not m2_projected;
-    const uint32_t shared_hidden = m2_projected ? 3072 : hidden;
+    const uint32_t shared_hidden = m2_projected ? model_hidden : hidden;
     constexpr bool shared_l1_fp4() const { return linear1_fp4 and not shared_w8a8; }
     constexpr bool shared_l2_fp4() const { return linear2_fp4 and not shared_w8a8; }
     constexpr bool shared_l2_needs_dequant() const { return shared_l1_fp4() and not linear2_fp4; }

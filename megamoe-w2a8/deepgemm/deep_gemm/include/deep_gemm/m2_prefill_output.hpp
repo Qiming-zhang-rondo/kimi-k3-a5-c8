@@ -6,13 +6,13 @@ namespace deep_gemm::mega_moe {
 
 // FIX rounds the projection to BF16 in UB, just as the standalone linear
 // operation does in GM. Apply the gate in FP32 before the single output store.
-template <typename P, typename gate_t>
+template <typename P, typename gate_t, uint32_t kWidth = 3072>
 struct SharedProjection : epilogue::operators::Operator<P> {
     using epilogue::operators::Operator<P>::Operator;
     static constexpr uint32_t kPitch = kDataBlockBytes / sizeof(gate_t);
     static constexpr uint32_t kStages = P::kNumStagesPerAIV;
     static_assert(std::is_same_v<typename P::cd_dtype_t, bfloat16_t>);
-    static_assert(P::MAD_N % 64 == 0 && 3072 % P::MAD_N == 0);
+    static_assert(P::MAD_N % 64 == 0 && kWidth % P::MAD_N == 0);
 
     constexpr __aicore__ uintptr_t ub_end() const {
         return this->ub_base + kStages * P::MAD_M * (P::MAD_N * sizeof(bfloat16_t) + kDataBlockBytes);
@@ -36,12 +36,12 @@ struct SharedProjection : epilogue::operators::Operator<P> {
         const ub_ptr<gate_t> gates(P::MAD_M, kPitch, shared.offset(kStages));
         const auto slot = block.stage_idx;
         const auto event = static_cast<event_t>(slot);
-        // args.bias holds [M, 3072]. args.sfd points to gates[:, 12], which can
+        // args.bias holds [M, kWidth]. args.sfd points to gates[:, 12], which can
         // be a strided column or a single broadcast value (stride zero).
-        auto src = reinterpret_cast<__gm__ bfloat16_t*>(args.bias) + block.m_idx * 3072 + block.n_idx;
+        auto src = reinterpret_cast<__gm__ bfloat16_t*>(args.bias) + block.m_idx * kWidth + block.n_idx;
         auto scale = reinterpret_cast<__gm__ gate_t*>(args.sfd) + block.m_idx * args.sfd_stride;
         copy_gm_to_ub(shared[slot], src, block.num_rows, P::MAD_N * sizeof(bfloat16_t),
-                      3072 * sizeof(bfloat16_t), P::MAD_N * sizeof(bfloat16_t));
+                      kWidth * sizeof(bfloat16_t), P::MAD_N * sizeof(bfloat16_t));
         copy_gm_to_ub(gates[slot], scale, args.sfd_stride ? block.num_rows : 1u, sizeof(gate_t),
                       args.sfd_stride * sizeof(gate_t), kDataBlockBytes);
         asc_sync_notify(PIPE_MTE2, PIPE_V, event);
@@ -56,4 +56,8 @@ template <typename P>
 using SharedGateFP32 = SharedProjection<P, float>;
 template <typename P>
 using SharedGateBF16 = SharedProjection<P, bfloat16_t>;
+template <typename P>
+using SharedGateFP32_5120 = SharedProjection<P, float, 5120>;
+template <typename P>
+using SharedGateBF16_5120 = SharedProjection<P, bfloat16_t, 5120>;
 } // namespace deep_gemm::mega_moe

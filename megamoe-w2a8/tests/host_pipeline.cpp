@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -224,6 +225,53 @@ constexpr layout::Workspace w2{{8,512,1,4096,12,1536,1536,false,false,false,fals
 constexpr layout::Workspace w8{{8,512,1,4096,12,1536,1536,false,false,false,true,true,0}};
 static_assert(w2<layout::kInt2Lut>.num_aligned_bytes == w8.num_aligned_bytes);
 static_assert(w2<layout::kMxFp2Lut>.num_aligned_bytes == w8.num_aligned_bytes);
+static_assert(w8.config.model_hidden == 3072);
+
+// Check the production GM layout independently of the producer. The shared
+// output follows twelve BF16 routed slots. Only shared Linear2 pads M to 256.
+constexpr bool projected_layout(uint32_t h, uint32_t capacity, uint64_t mib) {
+    const layout::Workspace original{{8,512,1,capacity,12,1536,1536,false,false,false,true,true,0}};
+    const uint64_t padded = (capacity+255)/256*256;
+    const auto align_buffer = [](uint64_t n) { return (n+511)/512*512; };
+    const unsigned pairs = h==5120 ? 80 : 48;
+    // W8, W4 and both W2 codebooks must be able to share one allocation.
+    for (auto [w8_mode,lut] : {std::pair{true,0u}, {false,0u},
+                               {false,layout::kMxFp2Lut}, {false,layout::kInt2Lut}}) {
+        const layout::Workspace ws{{8,512,1,capacity,12,1536,1536,false,false,false,w8_mode,true,lut,h}};
+        const auto& c=ws.config;
+        if (c.model_hidden!=h || c.shared_hidden!=h || c.shared_intermediate_hidden!=h ||
+            c.get_num_shared_linear1_n_blocks()!=(h==5120 ? 40 : 24) ||
+            c.get_num_shared_linear2_n_blocks()!=(h==5120 ? 20 : 12) ||
+            h/MX_SF_DIVISOR!=pairs || c.num_padded_shared_rows!=padded ||
+            c.num_max_shared_m_blocks!=padded/256 || c.combine_shared)
+            return false;
+        if (c.hidden!=1536 || c.intermediate_hidden!=1536 || c.num_input_sf_pairs!=24 ||
+            c.get_num_linear1_n_blocks()!=12 || c.get_num_linear2_n_blocks()!=6 || c.get_num_ring_blocks()!=48 ||
+            ws.input.acts.sf.offset!=original.input.acts.sf.offset ||
+            ws.routed.l1_acts.data.offset!=original.routed.l1_acts.data.offset ||
+            ws.routed.l2_acts.sf.offset!=original.routed.l2_acts.sf.offset ||
+            ws.routed.output.offset!=original.routed.output.offset ||
+            ws.combine_input.offset!=original.combine_input.offset)
+            return false;
+        const uint64_t shared_output=ws.combine_input.offset+uint64_t{capacity}*12*1536*2;
+        const uint64_t l1=align_buffer(shared_output+uint64_t{capacity}*h*2);
+        const uint64_t sf1=align_buffer(l1+uint64_t{capacity}*h);
+        const uint64_t l2=align_buffer(sf1+uint64_t{capacity}*pairs*2);
+        const uint64_t sf2=align_buffer(l2+padded*h);
+        const uint64_t metadata=align_buffer(sf2+padded*pairs*2);
+        if (ws.shared_l1_acts.data.offset!=l1 || ws.shared_l1_acts.sf.offset!=sf1 ||
+            ws.shared_l2_acts.data.offset!=l2 || ws.shared_l2_acts.sf.offset!=sf2 ||
+            ws.token_dst_metadata.offset!=metadata || ws.next_offset!=metadata+capacity*12*4 ||
+            ws.num_aligned_bytes!=mib*1024*1024)
+            return false;
+    }
+    return true;
+}
+static_assert(projected_layout(3072,4096,606));
+static_assert(projected_layout(5120,4096,638));
+static_assert(projected_layout(3072,257,138));
+static_assert(projected_layout(5120,257,142));
+
 template<bool Balance, uint32_t Lut, uint32_t Variant>
 void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights& weights) {
     constexpr auto& ws = w2<Lut>;

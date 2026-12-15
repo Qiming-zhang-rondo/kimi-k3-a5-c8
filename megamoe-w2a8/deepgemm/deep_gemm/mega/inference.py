@@ -116,7 +116,10 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str | None = None,
                  base: 'SymmBuffer | None' = None, *, shared_w8a8: bool = False, m2_projected: bool = False,
-                 local_ipc: bool = False):
+                 local_ipc: bool = False, model_hidden: int = 3072):
+        if model_hidden not in (3072, 5120) or (not m2_projected and model_hidden != 3072):
+            raise ValueError('model_hidden must be 3072 or 5120 for projected M2')
+        self.model_hidden = model_hidden
         self.linear1_fp4, self.linear2_fp4 = _mma_formats(mma_type)
         if activation is None:
             activation = 'situglu' if m2_projected else 'swiglu'
@@ -136,7 +139,7 @@ class SymmBuffer:
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, shared_w8a8, m2_projected)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, shared_w8a8, m2_projected, model_hidden)
         self._ipc_owner = None
         if local_ipc and (base is not None or not m2_projected):
             raise ValueError('Use local_ipc only on the owning M2 buffer')
@@ -341,7 +344,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         sym_buffer.activation if activation is None else activation, activation_clamp,
         fast_math,
         rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8, *situglu_betas, sym_buffer.m2_projected,
-        w2_return_burst, _W2_VARIANTS.index(w2_variant)
+        w2_return_burst, _W2_VARIANTS.index(w2_variant), sym_buffer.model_hidden
     )
 
 
@@ -353,21 +356,23 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                 situglu_betas: tuple[float, float] | None = None,
                 cumulative_local_expert_recv_stats: torch.Tensor | None = None,
                 w2_return_burst: bool = False, w2_variant: str = 'auto', _phase=None) -> torch.Tensor:
-    """Project BF16 tokens, run routed and shared experts together, and return BF16 [M,3072].
+    """Project BF16 tokens, run routed and shared experts together, and return BF16 [M,H].
 
-    down_projection is BF16 [3072,1536] in matmul order. Pass up_projection as
-    a BF16 [3072,1536] weight in output-channel order to project the BF16
+    H = sym_buffer.model_hidden (3072 or 5120). The routed width stays 1536.
+
+    down_projection is BF16 [H,1536] in matmul order. Pass up_projection as
+    a BF16 [H,1536] weight in output-channel order to project the BF16
     combine result directly. On 32 AI cores with a contiguous ND weight,
     the BF16 path can fuse projection and shared add for 2 to 64 local
     decode tokens or 4096 to 32768 prefill tokens per rank. Passing
     low_latency=True also enables this fusion for 129 to 1023 local tokens.
     For an MXFP8 projection, pass (weight, scales)
-    with shapes [3072,1536] and [3072,24]. For fixed MXFP8 weights, prepare
+    with shapes [H,1536] and [H,24]. For fixed MXFP8 weights, prepare
     the scales once when loading the model::
 
         w, sf = up_projection
         up_projection = (w, deep_gemm.transform_sf_into_required_layout(
-            sf, 3072, 1536, (1, 1, 32), is_sfa=False))
+            sf, sym_buffer.model_hidden, 1536, (1, 1, 32), is_sfa=False))
 
     Transform both expert weight pairs with transform_weights_for_mega_moe before
     calling. gates[:, :12] contain routed probabilities and gates[:, 12] weights
@@ -414,8 +419,9 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         raise ValueError("situglu_betas applies only to activation='situglu'")
     elif len(situglu_betas) != 2 or not all(math.isfinite(b) and b > 0 for b in situglu_betas):
         raise ValueError("situglu_betas must contain two finite positive values (gate, up)")
-    if x.ndim != 2 or x.size(1) != 3072 or x.dtype != torch.bfloat16:
-        raise ValueError("expected BF16 x [M,3072]")
+    model_hidden = sym_buffer.model_hidden
+    if x.ndim != 2 or x.size(1) != model_hidden or x.dtype != torch.bfloat16:
+        raise ValueError(f"expected BF16 x [M,{model_hidden}]")
     m = x.size(0)
     w2 = sym_buffer.mma_type in _W2_FORMATS
     packed_decode = w2 or sym_buffer.mma_type in _W4_FORMATS
@@ -432,17 +438,17 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         raise ValueError("expected integer topk_ids [M,12]")
     if gates.shape != (m, 13) or gates.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("expected BF16 or FP32 gates [M,13]")
-    if down_projection.shape != (3072, 1536) or down_projection.dtype != torch.bfloat16:
-        raise ValueError("expected BF16 down_projection [3072,1536]")
+    if down_projection.shape != (model_hidden, 1536) or down_projection.dtype != torch.bfloat16:
+        raise ValueError(f"expected BF16 down_projection [{model_hidden},1536]")
     bf16_up = isinstance(up_projection, torch.Tensor)
     if bf16_up:
-        if up_projection.shape != (3072, 1536) or up_projection.dtype != torch.bfloat16:
-            raise ValueError("expected BF16 up_projection [3072,1536]")
+        if up_projection.shape != (model_hidden, 1536) or up_projection.dtype != torch.bfloat16:
+            raise ValueError(f"expected BF16 up_projection [{model_hidden},1536]")
         up_tensors = (up_projection,)
     else:
         up, sf = up_projection
-        if up.shape != (3072, 1536) or up.dtype != torch.float8_e4m3fn or sf.shape != (3072, 24) or sf.dtype != torch.int16:
-            raise ValueError("expected MXFP8 up projection [3072,1536] and packed int16 scales [3072,24]")
+        if up.shape != (model_hidden, 1536) or up.dtype != torch.float8_e4m3fn or sf.shape != (model_hidden, 24) or sf.dtype != torch.int16:
+            raise ValueError(f"expected MXFP8 up projection [{model_hidden},1536] and packed int16 scales [{model_hidden},24]")
         up_tensors = (up, sf)
     tensors = (x, topk_ids, gates, down_projection, *up_tensors,
                *l1_weights, *l2_weights, *shared_l1_weights, *shared_l2_weights)
@@ -503,7 +509,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         return torch.empty_like(x, memory_format=torch.contiguous_format)
     prefill_sum = 4096 <= m <= 32768 and low_latency is not True
     decode_sum = (2 <= m <= 64 and low_latency is not False) or (128 < m <= (1024 if fused_routes else 1023) and low_latency is True)
-    if bf16_up and (decode_sum or prefill_sum):
+    if bf16_up and (decode_sum or prefill_sum or (model_hidden == 5120 and m <= 32768)):
         output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12])
         if output is not None:
             return output

@@ -45,7 +45,8 @@ struct CopyRoutes {
     __aicore__ void prepare_inputs(gm_ptr<bfloat16_t>, gm_ptr<bfloat16_t>,
                                    uint32_t rows, uint32_t core, uint32_t cores) const {
         // Tail AIVs stage routes before their normal quantization work. At
-        // M<=16 these AIVs are idle, otherwise one VF stages up to 16 rows.
+        // M<=16 (H3072) or M<=10 (H5120) they have no shared quantization
+        // work. The grouped route copy handles up to 16 rows per AIV.
         const uint32_t tail = 2 * cores - 1 - (2 * core + asc_get_sub_block_id());
         const uint32_t row = kGrouped ? 16 * tail : tail;
         if (row >= rows)

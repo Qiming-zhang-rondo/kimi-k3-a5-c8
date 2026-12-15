@@ -24,8 +24,18 @@ def positive(x):
     return type(x) in (float, int) and math.isfinite(x) and x > 0
 
 
+def decode_dimensions(hidden_size):
+    require(type(hidden_size) is int and hidden_size in (3072, 5120), 'Invalid model hidden size')
+    return dict(model_hidden=hidden_size, shared_hidden=hidden_size, shared_intermediate_hidden=hidden_size,
+                routed_hidden=1536, routed_intermediate_hidden=1536, num_experts=512, num_shared_experts=1,
+                num_topk=12)
+
+
 def manifest(meta):
     a = meta['args']
+    # The original EP8 reports predate the width switch and always used H=3072.
+    dimensions = decode_dimensions(a.get('hidden_size', 3072))
+    require(meta.get('dimensions', dimensions) == dimensions, 'Inconsistent EP8 dimensions')
     require(a['task'] == 'perf' and meta['ep'] == 8 and meta['low_latency'] is True and meta['a8'] == 'MXFP8',
             'Expected ep8_decode.py low-latency MXFP8 perf data')
     require(meta['weight_format'] == a['weight_format'] in ('mxfp2', 'int2') and a['transport'] in ('hccl', 'ipc'),
@@ -136,7 +146,9 @@ def compare(data):
                          min_case_p50_speedup=min(p50_ratios),
                          regressions=[dict(size=c['size'], seed=c['seed'], pattern=c['pattern'], speedup=x)
                                       for c, x in zip(cases, cells) if x < 1])
-    return dict(ep=8, exact=True, overall=overall, cases=cases, compare_w4=a.get('compare_w4', False),
+    hidden_size = a.get('hidden_size', 3072)
+    return dict(ep=8, hidden_size=hidden_size, dimensions=decode_dimensions(hidden_size),
+                exact=True, overall=overall, cases=cases, compare_w4=a.get('compare_w4', False),
                 **{k: a[k] for k in ('capacity', 'weight_format', 'transport', 'samples', 'repeats')})
 
 
@@ -158,7 +170,7 @@ def main():
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
         parser.error(str(exc) if type(exc) is ValueError else 'Malformed or incomplete perf JSON')
     n = len(result['cases'])
-    print(f'{n} exact cases / {result["samples"]} rounds / {result["repeats"]} replays per round')
+    print(f'H={result["hidden_size"]} / {n} exact cases / {result["samples"]} rounds / {result["repeats"]} replays per round')
     for label, row in result['overall'].items():
         for ref, stats in row.items():
             if ref.startswith('vs_'):

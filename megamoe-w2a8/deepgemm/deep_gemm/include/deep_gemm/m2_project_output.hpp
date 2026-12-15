@@ -4,26 +4,30 @@
 
 namespace deep_gemm::mega_moe {
 
-template <typename gate_t>
+template <typename gate_t, uint32_t kCols>
 __simd_vf__ inline void vf_weight_projection_strip(__ubuf__ bfloat16_t* routed, __ubuf__ bfloat16_t* shared,
                                                   __ubuf__ gate_t* gates, uint32_t rows, uint32_t gate_pitch) {
     static_assert(sizeof(vector_float) / sizeof(float) == 64);
     for (uint32_t row = 0; row < rows; ++row) {
         vector_float weight;
         load_shared_gate(weight, gates + row * gate_pitch);
-        // Both vector loads stay inside this 96-column row. Write 32 lanes, then the remaining 64.
-        add_weighted_shared(routed + row * 96, shared + row * 96, weight, asc_create_mask_b32(PAT_VL32));
-        add_weighted_shared(routed + row * 96 + 32, shared + row * 96 + 32, weight, asc_create_mask_b32(PAT_ALL));
+        // Handle the 32-lane remainder first so every 64-lane read stays in its row.
+        static_assert(kCols == 96 || kCols == 160);
+        add_weighted_shared(routed + row * kCols, shared + row * kCols, weight, asc_create_mask_b32(PAT_VL32));
+        #pragma unroll
+        for (uint32_t c = 32; c < kCols; c += 64)
+            add_weighted_shared(routed + row * kCols + c, shared + row * kCols + c, weight, asc_create_mask_b32(PAT_ALL));
     }
 }
 
-template <typename gate_t>
+template <typename gate_t, uint32_t kOutput = 3072>
 __global__ __mix__(1, 2) void m2_project_output(__gm__ bfloat16_t* routed, __gm__ bfloat16_t* weight,
                                               __gm__ bfloat16_t* shared, __gm__ gate_t* gates,
                                               __gm__ bfloat16_t* output, uint64_t gate_stride, uint32_t rows) {
     asc_init();
-    constexpr uint32_t kMaxRows = 64, kCols = 96, kHidden = 1536, kOutput = 3072;
-    constexpr uint32_t kBlockK = 512, kMadK = 128, kStages = 2;
+    constexpr uint32_t kMaxRows = 64, kCols = kOutput / kNumAICores, kHidden = 1536;
+    // Two L0B stages of 160 x 128 BF16 would exceed 64 KiB.
+    constexpr uint32_t kBlockK = 512, kMadK = kOutput == 5120 ? 64 : 128, kStages = 2;
     static_assert(kNumAICores * kCols == kOutput);
 
     const uint32_t col = block_idx * kCols;
@@ -84,7 +88,8 @@ __global__ __mix__(1, 2) void m2_project_output(__gm__ bfloat16_t* routed, __gm_
         asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID3);
         wait_intra_block(PIPE_V, 0, 0);
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID3);
-        vf_weight_projection_strip(result.ptr(), shared_tile.ptr(), gate_tile.ptr(), rows, gate_stride ? kGatePitch : 0u);
+        vf_weight_projection_strip<gate_t, kCols>(result.ptr(), shared_tile.ptr(), gate_tile.ptr(),
+                                                 rows, gate_stride ? kGatePitch : 0u);
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
         asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
         copy_ub_to_gm(output + col, result, rows, kCols, kOutput * sizeof(bfloat16_t));

@@ -14,6 +14,7 @@ import torch_npu
 import deep_gemm as dg
 from ep8_comm import make_buffer, warmup
 from decode_phases import profile_phases
+from compare_decode import decode_dimensions
 
 W8 = 'fp8xfp8+fp8xfp8'
 W4 = 'fp8xfp4+fp8xfp4'
@@ -40,7 +41,8 @@ def routed_weights(rank, weight_format, compare_w4=False):
     out = {}
     for start in range(0, 64, 4):
         raw, expanded, fp4 = [], [], []
-        for n, exp in ((3072, 122), (1536, 121)):
+        # The routed gate/up pair spans 2 x 1536 channels at either model width.
+        for n, exp in ((2 * 1536, 122), (1536, 121)):
             if weight_format == 'mxfp2':
                 codes = torch.randint(0, 4, (4, n, 1536), generator=gen, dtype=torch.uint8)
                 values = codebook[codes.int()].to(torch.float8_e4m3fn)
@@ -69,18 +71,20 @@ def routed_weights(rank, weight_format, compare_w4=False):
     return out
 
 
-def shared_weights():
+def shared_weights(hidden_size=3072):
     gen = torch.Generator(device='npu').manual_seed(2293)
 
     def matrix(n, k):
         return torch.randn(n, k, generator=gen, dtype=torch.bfloat16, device='npu') * 0.02
 
     def quant(n):
-        w, sf = torch_npu.npu_dynamic_mx_quant(matrix(n, 3072), dst_type=torch.float8_e4m3fn, scale_alg=1)
+        w, sf = torch_npu.npu_dynamic_mx_quant(matrix(n, hidden_size), dst_type=torch.float8_e4m3fn, scale_alg=1)
         return w, sf.reshape(n, -1).view(torch.int16)
 
-    shared = dg.transform_weights_for_mega_moe(quant(6144), quant(3072), mma_type=W8, activation='situglu')
-    return matrix(3072, 1536), matrix(3072, 1536), shared
+    shared = dg.transform_weights_for_mega_moe(quant(2 * hidden_size), quant(hidden_size),
+                                               mma_type=W8, activation='situglu')
+    # Down uses matmul order and up uses output-channel order.
+    return matrix(hidden_size, 1536), matrix(hidden_size, 1536), shared
 
 
 def local_rows(rank, size, pattern):
@@ -90,10 +94,10 @@ def local_rows(rank, size, pattern):
     return 0 if rank == 0 and pattern in ('zero', 'zero_hot') else size
 
 
-def inputs(rank, size, seed, pattern):
+def inputs(rank, size, seed, pattern, hidden_size=3072):
     m = local_rows(rank, size, pattern)
     gen = torch.Generator().manual_seed(983 * rank + 31 * seed + m)
-    x = torch.randn(m, 3072, generator=gen, dtype=torch.bfloat16)
+    x = torch.randn(m, hidden_size, generator=gen, dtype=torch.bfloat16)
     ids = torch.rand(m, 512, generator=gen).topk(12).indices
     gates = torch.randn(m, 13, generator=gen).softmax(-1)
     if pattern in ('hot', 'zero_hot'):
@@ -112,19 +116,40 @@ def align():
     torch.npu.synchronize()
 
 
-def check(actual, ref, label, limit, stats=None, expected=None):
+def check(actual, ref, label, limit, stats=None, expected=None, expected_shape=None):
     # Decide failure collectively, including ranks with zero output rows.
     a, b = actual.float().cpu(), ref.float().cpu()
     finite = torch.isfinite(a).all() and torch.isfinite(b).all()
-    err = (a - b).square().sum(1) / (a.square() + b.square()).sum(1).clamp_min(1e-30)
+    bad_output = (actual.dtype != torch.bfloat16 or a.shape != b.shape or
+                  (expected_shape is not None and a.shape != expected_shape))
+    worst = 0.
+    if not bad_output and finite and len(a):
+        err = (a - b).square().sum(1) / (a.square() + b.square()).sum(1).clamp_min(1e-30)
+        worst = err.max().item()
     metrics = torch.tensor([float(not finite), float(stats is not None and not torch.equal(stats, expected)),
-                            err.max().item() if finite and len(err) else 0., float(not torch.equal(a, b))],
+                            worst, float(not torch.equal(a, b)), float(bad_output)],
                            device='npu')
     dist.all_reduce(metrics, op=dist.ReduceOp.MAX)
-    nonfinite, wrong_counts, worst, differs = metrics.tolist()
-    if nonfinite or wrong_counts or worst > limit or (limit == 0 and differs):
-        raise AssertionError(f'{label}: {nonfinite=} {wrong_counts=} {worst=} {differs=}')
+    nonfinite, wrong_counts, worst, differs, bad_output = metrics.tolist()
+    if nonfinite or wrong_counts or bad_output or worst > limit or (limit == 0 and differs):
+        raise AssertionError(f'{label}: {nonfinite=} {wrong_counts=} {worst=} {differs=} {bad_output=}')
     return dict(exact=not differs, max_row_error=worst)
+
+
+def check_projection(x, down, up, gates):
+    # All precision controls share the output kernel. Independently exercise
+    # every output strip against a BF16 matmul and separate FP32 weighting.
+    routed = x @ down
+    projected = torch.nn.functional.linear(routed, up)
+    checks = {}
+    for dtype in (torch.float32, torch.bfloat16):
+        gate = gates.to(dtype)[:, 12]
+        actual = dg._C._m2_project_and_add_shared(routed, up, x, gate)
+        if actual is None:
+            raise AssertionError('Expected a native projection for contiguous EP8 inputs')
+        ref = (projected.float() + x.float() * gate[:, None].float()).bfloat16()
+        checks[str(dtype)] = check(actual, ref, 'projection ' + str(dtype), 0., expected_shape=x.shape)
+    return checks
 
 
 def clear_routes(buf, m):
@@ -230,25 +255,27 @@ def run(args):
     warmup(torch, dist, rank)
     # All three projected layouts have the same scratch requirements. Operations
     # run sequentially, refill all inputs and produce independent BF16 outputs.
-    w8 = make_buffer(dg, dist.group.WORLD, args.capacity, W8, transport=args.transport)
+    options = dict(transport=args.transport, model_hidden=args.hidden_size)
+    w8 = make_buffer(dg, dist.group.WORLD, args.capacity, W8, **options)
     buffers = {'w8': w8}
     if args.compare_w4:
-        buffers['w4'] = make_buffer(dg, dist.group.WORLD, args.capacity, W4, base=w8, transport=args.transport)
-    buffers['w2'] = make_buffer(dg, dist.group.WORLD, args.capacity, W2[args.weight_format], base=w8,
-                                transport=args.transport)
+        buffers['w4'] = make_buffer(dg, dist.group.WORLD, args.capacity, W4, base=w8, **options)
+    buffers['w2'] = make_buffer(dg, dist.group.WORLD, args.capacity, W2[args.weight_format], base=w8, **options)
     routed = routed_weights(rank, args.weight_format, args.compare_w4)
-    down, up, shared = shared_weights()
+    down, up, shared = shared_weights(args.hidden_size)
     records = []
     for seed in args.seeds:
         for size in args.sizes:
             for pattern in args.patterns:
                 if rank == 0:
-                    print(f'M2_W2A8 begin {args.weight_format=} {size=} {seed=} {pattern=}', flush=True)
-                x, ids, gates, counts = inputs(rank, size, seed, pattern)
+                    print(f'M2_W2A8 begin H={args.hidden_size} {args.weight_format=} {size=} {seed=} {pattern=}', flush=True)
+                x, ids, gates, counts = inputs(rank, size, seed, pattern, args.hidden_size)
                 expected = counts.chunk(8)[rank]
                 row = dict(size=size, seed=seed, pattern=pattern, counts=counts.tolist(),
                            max_expert_rows=counts.max().item(), idle_experts=(counts == 0).sum().item(),
                            precision={})
+                if args.task == 'precision' and args.hidden_size == 5120 and pattern == 'uniform':
+                    row['projection'] = check_projection(x, down, up, gates)
                 if 'auto' in args.variants:
                     from deep_gemm.mega.inference import _select_w2_variant
                     row['auto_by_rank'] = [
@@ -281,6 +308,8 @@ def run(args):
                         ops[label] = op
                         stats = torch.zeros_like(expected)
                         clear_routes(buffers[name], x.size(0))
+                        if rank == 0 and args.hidden_size == 5120:
+                            print(f'M2_EP8 eager {label} M={size} seed={seed} pattern={pattern}', flush=True)
                         out = op(stats)
                         align()
                         if name == 'w8':
@@ -288,7 +317,7 @@ def run(args):
                             if reference is None:
                                 reference = gold
                         row['precision'][label] = check(out, reference if name == 'w8' else gold,
-                                                        label, args.max_error, stats, expected)
+                                                        label, args.max_error, stats, expected, expected_shape=x.shape)
                 if args.task == 'perf':
                     row['graph'] = benchmark(ops, x, ids, gates, args, buffers)
                 elif args.task == 'phases':
@@ -313,6 +342,7 @@ def run(args):
                     device=torch.npu.get_device_name(0), jit_cache=os.environ.get('DG_JIT_CACHE_DIR'),
                     hccl_desc=os.environ.get('DG_HCCL_DESC', 'full'), shared_buffer=True,
                     low_latency=True, a8='MXFP8', ep=8, weight_format=args.weight_format,
+                    dimensions=decode_dimensions(args.hidden_size),
                     mma_type=W2[args.weight_format],
                     w2=('custom_mxfp2_ue8m0_k32' if args.weight_format == 'mxfp2'
                         else 'int2_twos_complement_ue8m0_k32'),
@@ -326,7 +356,7 @@ def run(args):
         if args.share:
             # Keep full numeric samples but omit machine, path and JIT location.
             public = {k: meta[k] for k in ('revision', 'source_id', 'extension_sha256', 'low_latency',
-                                           'a8', 'ep', 'weight_format', 'mma_type')}
+                                           'a8', 'ep', 'weight_format', 'mma_type', 'dimensions')}
             if args.compare_w4:
                 public.update({k: meta[k] for k in ('codebook', 'w4_mma_type', 'w4_e2m1_codes')})
             public['args'] = {k: v for k, v in vars(args).items() if k != 'output'}
@@ -354,6 +384,8 @@ def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=['precision', 'perf', 'phases'], default='precision')
+    parser.add_argument('--hidden-size', type=int, choices=(3072, 5120), default=3072,
+                        help='BF16 input/output and shared expert width. Routed experts use 1536 channels.')
     parser.add_argument('--weight-format', choices=['mxfp2', 'int2'], default='mxfp2',
                         help='Routed weights: custom MXFP2 (+0.5, +2, -0.5, -2) or signed INT2')
     parser.add_argument('--sizes', nargs='+', type=int, default=[1, 64])

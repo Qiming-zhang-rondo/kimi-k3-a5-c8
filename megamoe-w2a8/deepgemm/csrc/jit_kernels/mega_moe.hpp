@@ -77,7 +77,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}u, {}, {}u>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}u, {}, {}u, {}u>);
 }}
 
 )",
@@ -86,7 +86,7 @@ static void __instantiate() {{
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected, balance_decode_rows, peer_return,
-        config.w2_lut, args.w2_return_burst, args.w2_variant);
+        config.w2_lut, args.w2_return_burst, args.w2_variant, config.model_hidden);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

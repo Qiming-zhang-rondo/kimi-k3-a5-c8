@@ -37,11 +37,10 @@ __simd_vf__ inline void vf_m2_shared_sum(__ubuf__ bfloat16_t* routed, __ubuf__ b
         add_weighted_shared(routed + i, shared + i, weight, mask);
 }
 
-template <typename gate_t, uint32_t kFixedCols>
+template <typename gate_t, uint32_t kFixedCols, uint32_t kWidth>
 __aicore__ __forceinline__ void m2_shared_sum_tiles(__gm__ bfloat16_t* routed, __gm__ bfloat16_t* shared,
                                                  __gm__ gate_t* gates, uint64_t gate_stride, uint32_t rows,
                                                  uint32_t num_cores, uint32_t tiles_per_row) {
-    constexpr uint32_t kWidth = 3072;
     constexpr uint32_t kBufferCols = kFixedCols ? kFixedCols : kWidth;
     const uint32_t cols = kFixedCols ? kFixedCols : kWidth / tiles_per_row;
     const ub_ptr<bfloat16_t> routed_ub(1, kBufferCols), shared_ub(1, kBufferCols, routed_ub.offset(1));
@@ -63,11 +62,11 @@ __aicore__ __forceinline__ void m2_shared_sum_tiles(__gm__ bfloat16_t* routed, _
 }
 
 // Stream whole rows through independent UB slots so the next load can overlap the preceding store.
-template <typename gate_t>
+template <typename gate_t, uint32_t kWidth>
 __aicore__ inline void m2_shared_sum_rows(__gm__ bfloat16_t* routed, __gm__ bfloat16_t* shared,
                                           __gm__ gate_t* gates, uint64_t gate_stride, uint32_t rows,
                                           uint32_t num_cores) {
-    constexpr uint32_t kWidth = 3072, kStages = 8;
+    constexpr uint32_t kStages = 8;
     constexpr ub_ptr<bfloat16_t> a(1, kWidth), b(1, kWidth, a.offset(kStages));
     constexpr ub_ptr<gate_t> gate(1, 32 / sizeof(gate_t), b.offset(kStages));
     static_assert(gate.offset(kStages) <= UBSizeBytes);
@@ -91,10 +90,10 @@ __aicore__ inline void m2_shared_sum_rows(__gm__ bfloat16_t* routed, __gm__ bflo
     wait_flags<PIPE_MTE3, PIPE_MTE2, kStages>();
 }
 
-template <typename gate_t>
+template <typename gate_t, uint32_t kWidth>
 __simd_vf__ inline void vf_m2_weighted_rows(__ubuf__ bfloat16_t* projected, __ubuf__ bfloat16_t* shared,
                                             __ubuf__ gate_t* gates, uint32_t stride, uint32_t count) {
-    constexpr uint32_t kWidth = 3072, kLanes = sizeof(vector_float) / sizeof(float);
+    constexpr uint32_t kLanes = sizeof(vector_float) / sizeof(float);
     const auto mask = asc_create_mask_b32(PAT_ALL);
     for (uint32_t row = 0; row < count; ++row) {
         vector_float weight;
@@ -104,10 +103,10 @@ __simd_vf__ inline void vf_m2_weighted_rows(__ubuf__ bfloat16_t* projected, __ub
     }
 }
 
-template <typename gate_t, uint32_t kRows>
+template <typename gate_t, uint32_t kRows, uint32_t kWidth>
 __aicore__ inline void m2_shared_sum_groups(__gm__ bfloat16_t* projected, __gm__ bfloat16_t* shared,
                                             __gm__ gate_t* gates, uint32_t stride, uint32_t rows, uint32_t cores) {
-    constexpr uint32_t kWidth = 3072, kStages = 2;
+    constexpr uint32_t kStages = 2;
     constexpr ub_ptr<bfloat16_t> a(1, kRows * kWidth), b(1, kRows * kWidth, a.offset(kStages));
     constexpr ub_ptr<gate_t> g(1, aligned(kRows * 13 * sizeof(gate_t), 32U) / sizeof(gate_t), b.offset(kStages));
     static_assert(g.offset(kStages) <= UBSizeBytes);
@@ -123,7 +122,7 @@ __aicore__ inline void m2_shared_sum_groups(__gm__ bfloat16_t* projected, __gm__
         copy_gm_to_ub(g[slot], gates + first * stride, ((count - 1) * stride + 1) * sizeof(gate_t));
         asc_sync_notify(PIPE_MTE2, PIPE_V, event);
         asc_sync_wait(PIPE_MTE2, PIPE_V, event);
-        vf_m2_weighted_rows(a[slot].ptr(), b[slot].ptr(), g[slot].ptr(), stride, count);
+        vf_m2_weighted_rows<gate_t, kWidth>(a[slot].ptr(), b[slot].ptr(), g[slot].ptr(), stride, count);
         asc_sync_notify(PIPE_V, PIPE_MTE3, event);
         asc_sync_wait(PIPE_V, PIPE_MTE3, event);
         copy_ub_to_gm(projected + first * kWidth, a[slot], 1, elements, elements * sizeof(bfloat16_t));
@@ -132,27 +131,29 @@ __aicore__ inline void m2_shared_sum_groups(__gm__ bfloat16_t* projected, __gm__
     wait_flags<PIPE_MTE3, PIPE_MTE2, kStages>();
 }
 
-template <typename gate_t>
+template <typename gate_t, uint32_t kWidth = 3072>
 __global__ __vector__ void m2_shared_sum(__gm__ bfloat16_t* routed, __gm__ bfloat16_t* shared,
                                         __gm__ gate_t* gates, uint64_t gate_stride, uint32_t rows, uint32_t num_cores) {
     asc_init();
+    static_assert(kWidth == 3072 || kWidth == 5120);
     if (rows > 128 and rows < 1024 and (gate_stride == 1 or gate_stride == 13)) {
-        m2_shared_sum_groups<gate_t, 4>(routed, shared, gates, gate_stride, rows, num_cores);
+        m2_shared_sum_groups<gate_t, 4, kWidth>(routed, shared, gates, gate_stride, rows, num_cores);
         return;
     }
     if (rows >= 4096) {
-        m2_shared_sum_rows(routed, shared, gates, gate_stride, rows, num_cores);
+        m2_shared_sum_rows<gate_t, kWidth>(routed, shared, gates, gate_stride, rows, num_cores);
         return;
     }
     if (rows <= 8) {
-        m2_shared_sum_tiles<gate_t, 256>(routed, shared, gates, gate_stride, rows, num_cores, 12);
+        m2_shared_sum_tiles<gate_t, 256, kWidth>(routed, shared, gates, gate_stride, rows, num_cores, kWidth / 256);
         return;
     }
-    // Choose a divisor of 3072 so each active core handles a contiguous strip.
+    // Each strip must be a multiple of the 64-lane FP32 vector length.
     const uint32_t max_tiles = num_cores / rows;
-    const uint32_t tiles_per_row = max_tiles >= 12 ? 12 : max_tiles >= 6 ? 6 :
-                                   max_tiles >= 4 ? 4 : max_tiles >= 3 ? 3 : max_tiles >= 2 ? 2 : 1;
-    m2_shared_sum_tiles<gate_t, 0>(routed, shared, gates, gate_stride, rows, num_cores, tiles_per_row);
+    const uint32_t tiles_per_row = kWidth == 5120 ?
+        (max_tiles >= 5 ? 5 : max_tiles >= 4 ? 4 : max_tiles >= 2 ? 2 : 1) :
+        (max_tiles >= 12 ? 12 : max_tiles >= 6 ? 6 : max_tiles >= 4 ? 4 : max_tiles >= 3 ? 3 : max_tiles >= 2 ? 2 : 1);
+    m2_shared_sum_tiles<gate_t, 0, kWidth>(routed, shared, gates, gate_stride, rows, num_cores, tiles_per_row);
 }
 
 } // namespace deep_gemm::mega_moe

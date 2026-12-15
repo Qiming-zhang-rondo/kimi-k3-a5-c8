@@ -12,8 +12,8 @@ if (( $# )); then shift; fi
 case "$task" in
   compile) exec bash tests/compile_probe.sh "$root/deepgemm" "$root/.run/offline" ;;
   cpu) export TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"; exec "$py" -m unittest discover -s tests -v "$@" ;;
-  build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|phases) ;;
-  *) echo 'Usage: bash run.sh [cpu|compile|build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|phases] [test flags]' >&2; exit 2 ;;
+  build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -112,6 +112,8 @@ case "$task" in
   cube) args=(--task perf --sizes 8 32 64 65 128 129 256 --patterns uniform --seeds 127 542 --modes fused stream --variants ahead overlap double compact scales combo peer --repeats 8 --samples 15 --share) ;;
   comm) args=(--task perf --compare-w4 --sizes 8 32 64 65 128 129 256 --patterns uniform --seeds 127 542 --modes fused stream --variants combo peer fix dispatch reduce send early comm --repeats 8 --samples 15 --share) ;;
   vector) args=(--task perf --compare-w4 --sizes 8 32 64 65 128 129 256 --patterns uniform --seeds 127 542 --modes fused --variants unroll2 unroll4 bits fifo pipe arith --repeats 8 --samples 15 --share) ;;
+  check5120) args=(--task precision --hidden-size 5120 --compare-w4 --variants auto --sizes 1 2 3 4 8 10 11 16 17 32 48 63 64 65 128 129 256 257 512 513 1024 --patterns uniform hot sparse zero zero_hot mixed --seeds 983 --modes fused stream --share) ;;
+  decode5120) args=(--task perf --hidden-size 5120 --compare-w4 --variants auto --sizes 1 2 3 4 8 12 16 24 32 48 63 64 65 --patterns uniform --seeds 127 542 983 --modes fused stream --samples 31 --repeats 8 --share) ;;
   speed) args=(--task perf --compare-w4 --sizes 1 8 32 64 65 128 129 256 384 512 768 1024 --patterns uniform --seeds 127 542 --modes fused stream --variants auto --repeats 8 --samples 31 --share) ;;
   phases) args=(--task phases --sizes 8 32 256 --patterns uniform --seeds 127 --modes serial stream fused --variants auto --repeats 4 --samples 15 --share) ;;
   perf) args=(--task perf --variants auto --sizes 1 8 32 64 65 128 129 256 --patterns uniform --seeds 127 542 --repeats 8 --samples 31) ;;

@@ -35,6 +35,18 @@ def fixture(compare_w4=False):
 
 
 class TestCompare(unittest.TestCase):
+    def test_distinct_model_and_routed_widths(self):
+        data = fixture(True)
+        data['meta']['args']['hidden_size'] = 5120
+        dims = data['meta']['dimensions'] = tool.decode_dimensions(5120)
+        self.assertEqual(dims['shared_hidden'], 5120)
+        self.assertEqual(dims['routed_hidden'], 1536)
+        tool.compare(data)
+        for key in ('model_hidden', 'shared_hidden', 'routed_hidden', 'shared_intermediate_hidden'):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'dimensions'):
+                data['meta']['dimensions'] = dict(dims, **{key: 3072})
+                tool.compare(data)
+
     def test_paired_ratios_and_thresholds(self):
         result = tool.compare(fixture())
         graph = result['cases'][0]['graph']
