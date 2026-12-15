@@ -19,16 +19,39 @@ class TestNative(unittest.TestCase):
         kernel = (INCLUDE / 'deep_gemm/mega_moe.hpp').read_text()
         # Compile the exact producer rather than rewriting its scheduling logic.
         body = kernel[kernel.index('// The two routed projections'):kernel.index('// AIV0: FP4 weights')]
+        self.run_model('host_pipeline.cpp', {'producer.inc': body})
+
+    def test_direct8(self):
+        kernel = (INCLUDE / 'deep_gemm/mega_moe.hpp').read_text()
+        host = (ROOT / 'tests/host_pipeline.cpp').read_text()
+
+        def part(start, stop):
+            i = kernel.index(start)
+            return kernel[i:kernel.index(stop, i)]
+
+        self.run_model('host_direct.cpp', {
+            'simd.inc': host[:host.index('constexpr int kL1BEmpty')],
+            'aiv0.inc': part('// AIV1 FIX uses intra flags', '// The two routed projections'),
+            'ub.inc': part('    constexpr bool kAiv1Split', '    static_assert(not kCanLookup or ub_table'),
+            'init.inc': part('    struct DirectState {', '    // Process Linear1 rows'),
+            'stage.inc': part('        // Submit the current six half-tiles', '        // Keep this check even'),
+            'retire.inc': part('        if constexpr (kAiv1Split)\n            if (not is_shared)', '        ++ epi.num_completed_gemms;'),
+            'drain.inc': part('    // Final reduction aliases this UB. Consume', '    if constexpr (kLowLatency) {')
+        })
+
+    @staticmethod
+    def run_model(source, snippets):
         with tempfile.TemporaryDirectory() as work:
             tmp = Path(work)
             for name in ('deep_gemm/ascend.hpp', 'c_api/asc_simd.h'):
                 header = tmp / name
                 header.parent.mkdir()
                 header.touch()
-            (tmp / 'producer.inc').write_text(body)
+            for name, body in snippets.items():
+                (tmp / name).write_text(body)
             exe = tmp / 'check'
             subprocess.run([os.getenv('CXX', 'c++'), '-std=c++20', '-O2', '-fno-strict-aliasing',
-                            '-I', work, '-I', str(INCLUDE), str(ROOT / 'tests/host_pipeline.cpp'),
+                            '-I', work, '-I', str(INCLUDE), str(ROOT / 'tests' / source),
                             '-o', str(exe)], check=True)
             subprocess.run([str(exe)], check=True, timeout=90)
 

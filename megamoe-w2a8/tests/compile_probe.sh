@@ -120,10 +120,10 @@ def verify_elf(path):
 
 failed = 0
 luts = {"mxfp2": 0xc0b04030, "int2": 0xb8c03800}
-# IDs 31..37 share the M<=64 JIT predicates. Use an admissible runtime
+# IDs 31..39 share the M<=64 JIT predicates. Use an admissible runtime
 # size for each label, including M=5..8 for the two balanced mul variants.
 small_5120 = {"balance": 8, "mul4": 64, "twice4": 64, "mul4_balance": 8, "twice4_balance": 8,
-              "front2": 2, "front3": 2}
+              "front2": 2, "front3": 2, "push8": 2, "direct8": 2}
 variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "compact", "scales", "combo", "peer",
             "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith",
             "mask", "flow", "table", "wide", "paired", "hybrid", "mask3", "hybrid8", *small_5120)

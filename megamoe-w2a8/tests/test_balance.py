@@ -66,14 +66,16 @@ static_assert(check_shared_hints());
 
 template<unsigned V> constexpr bool check_policy() {
     using P = W2Policy<V>;
-    static_assert(P::front_waves == (V == 36 ? 2 : V == 37 ? 3 : 0));
+    static_assert(P::front_waves == (V == 36 || V >= 38 ? 2 : V == 37 ? 3 : 0));
     static_assert(P::balance_tail == (V == 31 || V == 34 || V == 35));
     if constexpr (V >= 32 && V <= 35) static_assert(P::producer == 16 + V%2);
     if constexpr (V >= 36) static_assert(P::producer == Control::producer);
     if constexpr (V > 0) return check_policy<V-1>();
     return true;
 }
-static_assert(check_policy<37>());
+static_assert(check_policy<39>());
+static_assert(W2Policy<38>::push8 && W2Policy<39>::push8 && !W2Policy<36>::push8);
+static_assert(!W2Policy<38>::split && W2Policy<39>::split);
 
 // AIC fetches routed counts after draining its shared Linear1 work. AIV1 can
 // see that metadata earlier. AIV0 starts with both shared phases skipped.
@@ -252,6 +254,8 @@ int main() {
         for (unsigned m : {0,1,2,3,5,8,64}) {
             check_front<36>(m,blocks);
             check_front<37>(m,blocks);
+            check_front<38>(m,blocks);
+            check_front<39>(m,blocks);
         }
     }
 }

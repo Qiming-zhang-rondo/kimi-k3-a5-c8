@@ -271,7 +271,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const bool w2 = workspace.config.w2_lut != 0;
     const bool m2_w4 = m2_projected and not (workspace.config.routed_w8a8 or w2);
     DJ_HOST_ASSERT(not w2_return_burst or w2);
-    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 37 and !w2_return_burst));
+    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 39 and !w2_return_burst));
     DJ_HOST_ASSERT(w2_variant < 28 or workspace.config.w2_lut == layout::kMxFp2Lut,
                    "hybrid, hybrid8, mask3, balance, mul and front variants require MXFP2 weights");
     DJ_HOST_ASSERT(w2_variant < 32 or w2_variant > 35 or (model_hidden == 5120 and num_tokens <= 64),
@@ -279,7 +279,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(w2_variant < 34 or w2_variant > 35 or (num_tokens >= 5 and num_tokens <= 8),
                    "balanced mul decoding requires M=5..8");
     DJ_HOST_ASSERT(w2_variant < 36 or (model_hidden == 5120 and num_tokens <= 2),
-                   "front2 and front3 require H=5120 and M<=2");
+                   "front2, front3, push8 and direct8 require H=5120 and M<=2");
     DJ_HOST_ASSERT(w2_variant != 31 or (model_hidden == 5120 and num_tokens <= 8),
                    "balance requires H=5120 and M<=8");
     if (w2 or m2_w4) {

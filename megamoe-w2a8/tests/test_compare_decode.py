@@ -67,11 +67,21 @@ class TestCompare(unittest.TestCase):
                           'w2_paired_fused': [9], 'w2_front3_fused': [8.5]})
         self.assertEqual(t['w2_auto_fused']['vs_w2_paired_fused']['p50_speedup'], 9 / 8)
         self.assertEqual(t['w2_front3_fused']['vs_w2_auto_fused']['p50_speedup'], 8 / 8.5)
-        for variant in ('front2', 'front3'):
+        for variant in ('front2', 'front3', 'push8', 'direct8'):
             tool.validate_decode_variants([variant], 'mxfp2', 5120, [2])
             for fmt, h, sizes in [('int2', 5120, [2]), ('mxfp2', 5120, [2, 3]), ('mxfp2', 3072, [2])]:
                 with self.assertRaisesRegex(ValueError, 'front2'):
                     tool.validate_decode_variants([variant], fmt, h, sizes)
+
+    def test_direct_controls(self):
+        for mode in ('fused', 'stream', 'serial'):
+            labels = {'w8': 12, 'w4': 10, 'w2': 11, 'w2_auto': 9, 'w2_front2': 9, 'w2_push8': 8.5, 'w2_direct8': 8}
+            stats = tool.metrics({f'{k}_{mode}': [v] for k, v in labels.items()})
+            trial = stats[f'w2_direct8_{mode}']
+            for name in ('w2_auto', 'w2_front2', 'w2_push8', 'w4'):
+                self.assertEqual(trial[f'vs_{name}_{mode}']['p50_speedup'], labels[name] / 8)
+            self.assertEqual(trial[f'vs_w4_{mode}']['gap_us'], 0)
+            self.assertNotIn(f'vs_w2_direct8_{mode}', stats[f'w2_push8_{mode}'])
 
     def test_reject_bad_mul_configuration(self):
         for variant in ('mul4', 'twice4'):

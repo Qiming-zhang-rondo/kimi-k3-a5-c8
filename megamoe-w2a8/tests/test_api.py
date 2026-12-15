@@ -90,6 +90,24 @@ class TestForward(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'model_hidden'):
             self.dg.SymmBuffer(None, 512, 4096, 12, 1536, 1536, m2_projected=True, model_hidden=4096)
 
+    def test_push8_and_direct8_are_opt_in(self):
+        self.buf.model_hidden = 5120
+        self.buf.shared_l1_acts = torch.empty(2, 5120)
+        self.buf.shared_l1_acts_sf = torch.empty(2, 80)
+        striped = (torch.empty(1, 1, 256, 64, dtype=torch.uint8), torch.empty(0))
+        mul = (striped[0].view(1, 1, 1, 64, 256), striped[1])
+        for m in (0, 1, 2):
+            for variant, expected in (('push8', 38), ('direct8', 39), ('auto', (26, 23, 36)[m])):
+                y = self.call(m, (striped, striped), low_latency=True, w2_variant=variant)
+                self.assertEqual(tuple(y.shape), (m, 5120))
+                self.assertEqual(self.variant, expected)
+            for name in ('push8', 'direct8'):
+                self.events.clear()
+                for pair in ((mul, striped), (striped, mul)):
+                    with self.assertRaisesRegex(ValueError, 'layout'):
+                        self.call(m, pair, low_latency=True, w2_variant=name)
+                self.assertFalse(self.events)
+
     def test_local_ipc_reuse_and_close_order(self):
         group = SimpleNamespace(rank=lambda: 3, size=lambda: 8)
         keys = [[i + 1] + [0] * 64 for i in range(8)]
@@ -293,9 +311,10 @@ class TestForward(unittest.TestCase):
     def test_auto_specialization(self):
         select = self.dg._select_w2_variant
         self.assertEqual(self.dg._W2_VARIANTS.index('balance'), 31)
-        for i, name in enumerate(('front2', 'front3'), start=36):
+        for i, name in enumerate(('front2', 'front3', 'push8', 'direct8'), start=36):
             self.assertEqual(self.dg._W2_VARIANTS.index(name), i)
-            self.assertEqual(select(self.dg.MXFP2_W2A8, 2, name, False, 5120), name)
+            for m in (0, 1, 2):
+                self.assertEqual(select(self.dg.MXFP2_W2A8, m, name, False, 5120), name)
             for fmt, m, burst, h in ((self.dg.MXFP2_W2A8, 2, False, 3072), (self.dg.MXFP2_W2A8, 3, False, 5120),
                                      (self.dg.MXFP2_W2A8, 2, True, 5120), (self.dg.W2A8, 2, False, 5120)):
                 with self.assertRaisesRegex(ValueError, 'MXFP2'):

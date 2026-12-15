@@ -11,7 +11,7 @@ from .w2 import transform_w2a8_weights
 W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
-_FRONT_VARIANTS = ('front2', 'front3')
+_FRONT_VARIANTS = ('front2', 'front3', 'push8', 'direct8')
 _MUL_VARIANTS = ('mul4', 'twice4', 'mul4_balance', 'twice4_balance')
 _W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
                 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance',
@@ -27,7 +27,7 @@ def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     # retirement handshake are identical across all automatic choices.
     if variant in _FRONT_VARIANTS and (mma_type != MXFP2_W2A8 or model_hidden != 5120 or
                                        not 0 <= rows <= 2 or burst):
-        raise ValueError('front2 and front3 require MXFP2, H=5120, M=0..2 and no burst')
+        raise ValueError('front2, front3, push8 and direct8 require MXFP2, H=5120, M=0..2 and no burst')
     if variant in _MUL_VARIANTS:
         if mma_type != MXFP2_W2A8 or burst or model_hidden != 5120 or not 0 <= rows <= 64:
             raise ValueError('mul decoding requires MXFP2, H=5120, M=0..64 and no burst')
@@ -425,7 +425,11 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     For MXFP2 at H=5120, 'auto' selects 'front2' at M=2, 'paired' at M=3..4
     and 'balance' at M=5..8. 'front2' and 'front3' give the first two or
     three routed waves to cores with one shared first-layer task each,
-    keeping the paired decoder. The remaining nonempty MXFP2 cases use
+    keeping the paired decoder. Explicit MXFP2 variants for H=5120 and
+    M=0..2 also use front2 scheduling. 'push8' reserves eight return slots.
+    'direct8' additionally decodes half of each routed tile on each AIV
+    with independent L1B credits. Both require the default striped layout.
+    The remaining nonempty MXFP2 cases use
     'mask' at M=1..64, 'table' at 65..511 and 'wide' at 512..1024.
     An empty source also runs 'wide' to return other ranks' rows.
     Larger batches keep the original path. 'mask' folds the bit shifts

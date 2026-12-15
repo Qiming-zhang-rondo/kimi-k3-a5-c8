@@ -102,6 +102,15 @@ bash run.sh perf "${opts[@]}" --patterns local24 spread24 ring24 local12 spread1
 
 `--measure-edges` 分别回放输入准备和输出投影。独立回放会改变缓存和图间开销，不能将三段相加推算整层。整层结论以 `perf` 为准。路由对照中每卡固定 24 条路由，后缀为每卡活跃专家数。同后缀同种子的 512 个专家接收计数逐项相同。`local` 全本地，`spread` 每个目的卡分到 3 条，`ring` 全部发到下一张卡。三组均保留通信协议和完成握手。
 
+### 可选双 AIV 解码
+
+H=5120、MXFP2、每卡 M=2 可显式指定 `push8` 和 `direct8`，仍使用默认 `striped` 权重。两者沿用 `front2` 分核，允许本地 M=0 或 1 的卡参加混合路由。`push8` 仅将回传缓冲限制为 8 行。`direct8` 另外让两条 AIV 各展开 K=128，AIC 在读取完整 K=256 前等待两条独立的就绪事件。AIV1 用 3 个 8 KiB 压缩块和 2 个 32 KiB 展开块，占 88 KiB。两者均需显式选择，`auto` 仍沿用原策略。
+
+```bash
+bash run.sh perf "${opts[@]}" --variants front2 push8 direct8 --output results/m2-direct-a.json
+bash run.sh perf "${opts[@]}" --variants direct8 push8 front2 --output results/m2-direct-b.json
+```
+
 ### 可选 MXFP2 乘法解码
 
 在加载时对两层路由权重调用 `dg.transform_w2a8_weights(l1, l2, weight_format="mxfp2", layout="mul")`，推理时显式选择 `w2_variant="mul4"` 或 `"twice4"`。两者分别在 UB 扫描一次和两次，仍只从全局内存读取一次。仅支持 H=5120、本卡 M=0～64。两者共用连续的五维权重 [E,N/256,K/256,64,256]，原始 checkpoint 与 K32 scale 不变。默认 `layout="striped"` 和 `auto` 继续使用四维权重。两种预排布字节数相同，不能通过 reshape 互换。

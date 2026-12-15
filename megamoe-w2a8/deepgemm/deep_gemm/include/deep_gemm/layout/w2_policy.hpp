@@ -10,13 +10,15 @@ namespace deep_gemm::mega_moe {
 // All communication candidates keep the same Cube and weight producer.
 template<unsigned Variant>
 struct W2Policy {
-    static_assert(Variant <= 37);
+    static_assert(Variant <= 39);
     // 31 keeps paired decoding and changes only the shared L2 assignment.
     // 32/33 decode the alternate MXFP2 layout. 34/35 add the same tail
     // assignment for M=5..8 while retaining the one/two-pass decoder.
     static constexpr bool balance_tail = Variant == 31 || Variant == 34 || Variant == 35;
     // 36/37 keep paired decoding and narrow only the first routed L1 waves.
-    static constexpr unsigned front_waves = Variant == 36 ? 2u : Variant == 37 ? 3u : 0u;
+    static constexpr bool split = Variant == 39;
+    static constexpr bool push8 = Variant == 38 || split;
+    static constexpr unsigned front_waves = (Variant == 36 || push8) ? 2u : Variant == 37 ? 3u : 0u;
     // 23 mask, 24 flow, 25 table, 26 wide use the same packed NZ format.
     // 27 paired, 28 hybrid, 29 mask3 and 30 hybrid8 only change AIV0.
     static constexpr bool flow = Variant >= 24 && Variant <= 26;

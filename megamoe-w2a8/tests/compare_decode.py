@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 from statistics import median
 
-FRONT_VARIANTS = ('front2', 'front3')
+FRONT_VARIANTS = ('front2', 'front3', 'push8', 'direct8')
 MUL_VARIANTS = ('mul4', 'twice4')
 # The redacted-result CLI runs standalone with python -I -S.
 ROUTE_CONTROLS = tuple(f'{p}{n}' for n in (24, 12) for p in ('local', 'spread', 'ring'))
@@ -40,7 +40,7 @@ def decode_dimensions(hidden_size):
 def validate_decode_variants(variants, weight_format, hidden_size, sizes):
     if set(variants).intersection(FRONT_VARIANTS):
         require(weight_format == 'mxfp2' and hidden_size == 5120 and sizes == [2],
-                'front2 and front3 require MXFP2, H=5120 and --sizes 2')
+                'front2, front3, push8 and direct8 require MXFP2, H=5120 and --sizes 2')
     # Sizes are the requested nonempty batch sizes. An individual rank can
     # still be empty in a zero, zero_hot or mixed routing case.
     if any(v in MUL_VARIANTS for v in variants):
@@ -49,6 +49,10 @@ def validate_decode_variants(variants, weight_format, hidden_size, sizes):
 
 
 def decode_controls(label, mode):
+    if label == f'w2_direct8_{mode}':
+        return [f'w2_push8_{mode}', f'w2_front2_{mode}', f'w2_auto_{mode}']
+    if label == f'w2_push8_{mode}':
+        return [f'w2_front2_{mode}', f'w2_auto_{mode}']
     if label in (f'w2_front2_{mode}', f'w2_front3_{mode}'):
         return [f'w2_auto_{mode}', f'w2_paired_{mode}']
     if label == f'w2_auto_{mode}':
