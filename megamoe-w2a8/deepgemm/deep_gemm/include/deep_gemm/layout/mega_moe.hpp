@@ -288,6 +288,11 @@ public:
     Buffer<uint32_t> token_dst_metadata{
         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
 
+    // Per-core routed tile credits relayed from AIV0 to AIV1 by the split W2 pipeline.
+    Buffer<uint32_t, kL2SectorBytes> w2_aiv1_credit{next_offset, kNumAICores};
+    // Per-core count of AIV1-completed half tiles, forwarded by AIV0 to the AIC.
+    Buffer<uint32_t, kL2SectorBytes> w2_aiv1_done{next_offset, kNumAICores};
+
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 
     constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0):

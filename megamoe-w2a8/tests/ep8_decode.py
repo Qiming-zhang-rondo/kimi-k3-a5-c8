@@ -399,7 +399,7 @@ if __name__ == '__main__':
     parser.add_argument('--modes', nargs='+', choices=['serial', 'stream', 'fused'], default=['serial', 'stream', 'fused'])
     parser.add_argument('--variants', nargs='+', default=[],
                         choices=['lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales',
-                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance', 'auto', 'empty_mask', 'empty_table'],
+                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance', 'split', 'splitb', 'auto', 'empty_mask', 'empty_table'],
                         help='Also measure these W2 variants alongside the unmodified controls')
     parser.add_argument('--compare-w4', action='store_true',
                         help='Also run packed E2M1 W4A8 on the same inputs, routed values and K32 scales')
@@ -413,9 +413,9 @@ if __name__ == '__main__':
     parser.add_argument('--share', action='store_true', help='Also emit a path-free compressed numeric report')
     parser.add_argument('--output', default='w2-decode.json')
     args = parser.parse_args()
-    if 'balance' in args.variants and (
+    if any(v in args.variants for v in ('balance', 'split', 'splitb')) and (
             args.weight_format != 'mxfp2' or args.hidden_size != 5120 or max(args.sizes) > 8):
-        parser.error('balance requires MXFP2, H=5120 and M<=8')
+        parser.error('balance/split/splitb require MXFP2, H=5120 and M<=8')
     if args.measure_core and args.task != 'phases':
         parser.error('--measure-core needs --task phases')
     if not (1 <= min(args.sizes) <= max(args.sizes) <= min(4096, args.capacity)):

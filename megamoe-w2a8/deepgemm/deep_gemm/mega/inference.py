@@ -12,7 +12,7 @@ W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
 _W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
-                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance')
+                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance', 'split', 'splitb')
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 _W4_FORMATS = ('fp8xfp4', 'fp8xfp4+fp8xfp4')
 
@@ -22,10 +22,10 @@ BLOCK_N = _C._mega_moe_block_n
 def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     # A local choice only. The collective template, route metadata and final
     # retirement handshake are identical across all automatic choices.
-    if variant in ('hybrid', 'mask3', 'hybrid8', 'balance') and mma_type != MXFP2_W2A8:
-        raise ValueError('hybrid, hybrid8, mask3 and balance require MXFP2 weights')
-    if variant == 'balance' and (model_hidden != 5120 or rows > 8):
-        raise ValueError('balance requires H=5120 and M<=8')
+    if variant in ('hybrid', 'mask3', 'hybrid8', 'balance', 'split', 'splitb') and mma_type != MXFP2_W2A8:
+        raise ValueError('hybrid, hybrid8, mask3, balance, split and splitb require MXFP2 weights')
+    if variant in ('balance', 'split', 'splitb') and (model_hidden != 5120 or rows > 8):
+        raise ValueError('balance, split and splitb require H=5120 and M<=8')
     if variant != 'auto':
         return variant
     if mma_type != MXFP2_W2A8 or burst or rows > 1024:
@@ -485,7 +485,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     # MegaMoE entry, after both branches have finished writing their views.
     async_routes = packed_decode and caller_stream is not None
     routes = None
-    fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance')
+    fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance', 'split', 'splitb')
     if fused_input_prepare and 1 <= m <= (1024 if fused_routes else 8):
         routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
     elif not async_routes:

@@ -14,8 +14,10 @@ using std::min;
 using std::max;
 using deep_gemm::mega_moe::layout::ceil_div;
 template<class T> T asc_load_dev(const T* p) { return *p; }
-constexpr int DSB_DDR = 0;
+constexpr int DSB_DDR = 0, DSB_UB = 1;
 void asc_sync_data_barrier(int) {}
+void asc_set_atomic_add_int32() {}
+void asc_set_atomic_none() {}
 #define __ubuf__
 #define __simd_vf__
 using vector_int8_t = std::array<int8_t,256>;
@@ -192,6 +194,10 @@ template<Pipe,int> void wait_intra_block(int e,uint32_t slot) {
     assert(e==kL1BEmpty && slot==stores%3 && l1_state==0);
     l1_state=1;
 }
+void copy_ub_to_gm(uint32_t* dst, uint32_t* src, int m, int n, int stride, asc_store_l2_cache_mode) {
+    assert(m==1 && n==8 && stride==32);
+    for(int i=0;i<n;++i) dst[i]+=src[i];
+}
 void asc_copy_ub2l1(uint8_t* out, uint8_t* in, int k, int n, int ds, int ss) {
     assert(k==8 && n==256 && !ds && !ss && out==l1+(3+stores%3)*65536);
     assert(l1_state==1 && stores<loads && reads==(stores+1)*tile_bytes && writes==4*reads);
@@ -292,9 +298,12 @@ constexpr bool projected_layout(uint32_t h, uint32_t capacity, uint64_t mib) {
         const uint64_t l2=align_buffer(sf1+uint64_t{capacity}*pairs*2);
         const uint64_t sf2=align_buffer(l2+padded*h);
         const uint64_t metadata=align_buffer(sf2+padded*pairs*2);
+        // The split-W2 credit relay is 128-byte aligned per core.
+        const uint64_t credit=((uint64_t{capacity}*12*4+127)/128)*128;
         if (ws.shared_l1_acts.data.offset!=l1 || ws.shared_l1_acts.sf.offset!=sf1 ||
             ws.shared_l2_acts.data.offset!=l2 || ws.shared_l2_acts.sf.offset!=sf2 ||
-            ws.token_dst_metadata.offset!=metadata || ws.next_offset!=metadata+capacity*12*4 ||
+            ws.token_dst_metadata.offset!=metadata ||
+            ws.next_offset!=metadata+credit+2*kNumAICores*kL2SectorBytes ||
             ws.num_aligned_bytes!=mib*1024*1024)
             return false;
     }

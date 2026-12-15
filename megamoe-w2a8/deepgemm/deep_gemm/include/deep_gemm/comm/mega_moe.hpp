@@ -83,7 +83,13 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
             return true;
         backoff();
         return false;
-    }, [&]() __aicore__ { print_local_timeout(rank_idx); });
+    }, [&]() __aicore__ {
+        const uint32_t seen = asc_load_dev(kWorkspace.progress.blocks.template get_ptr<uint8_t>(buffer,
+            kWorkspace.config.get_progress_idx(stage, progress_slot_idx, 0, kWorkspace.num_max_progress_blocks)));
+        __asc_aicore::printf("MegaMoE block timeout: rank=%u block=%u stage=%u slot=%u expected=%u seen=%u\n",
+                             rank_idx, block_idx, static_cast<uint32_t>(stage), progress_slot_idx, num_expected_completions, seen);
+        print_local_timeout(rank_idx);
+    });
 }
 
 // Work around SIMT lambda instantiation crashes in CANN 9.2 template VFs

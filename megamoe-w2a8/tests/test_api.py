@@ -267,6 +267,11 @@ class TestForward(unittest.TestCase):
         self.assertEqual(self.dg._W2_VARIANTS.index('balance'), 31)
         for m in (0, 1, 2, 8):
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'balance', False, 5120), 'balance')
+        self.assertEqual(self.dg._W2_VARIANTS.index('split'), 32)
+        self.assertEqual(self.dg._W2_VARIANTS.index('splitb'), 33)
+        for m in (0, 2, 8):
+            for name in ('split', 'splitb'):
+                self.assertEqual(select(self.dg.MXFP2_W2A8, m, name, False, 5120), name)
         for m, h in ((2, 3072), (9, 5120)):
             with self.assertRaisesRegex(ValueError, 'H=5120'):
                 select(self.dg.MXFP2_W2A8, m, 'balance', False, h)

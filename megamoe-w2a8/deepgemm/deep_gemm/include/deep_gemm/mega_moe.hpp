@@ -56,6 +56,7 @@ constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kL1AEmpty{0}, kSFEmpty{kNumL1AStages};
 // AIC/AIV0 L1B: MTE3 -> MTE1 full, MTE1 -> MTE3 empty, flags 0–2
 constexpr IntraBlockEvent<0> kL1BFull{0}, kL1BEmpty{0};
 
+
 // AIV0: FP4 0–3, full-tile NZ 0–1
 constexpr uint32_t kNumFP4Stages = 4;
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPackedFull{0};
@@ -504,10 +505,13 @@ template <const auto& kWorkspace, bool kBalanceDecodeRows, uint32_t kVariant = 0
 __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens,
                                                uint32_t num_routed_m_blocks, const layout::Weights& weights,
                                                uint32_t core_idx) {
-    static_assert(kVariant <= 15);
+    static_assert(kVariant <= 16);
     constexpr bool kGrouped = kVariant >= 2 and kVariant <= 4;
     constexpr bool kLookahead = kVariant >= 3 and kGrouped;
     constexpr bool kFIFO = kVariant >= 8 and kVariant <= 10;
+    // 16 splits every K tile into two 128-column halves: this pipeline stages
+    // the first half while the companion AIV1 loop stages the second half.
+    constexpr bool kSplit = kVariant == 16;
     constexpr auto& cfg = kWorkspace.config;
     constexpr uint32_t kK = cfg.hidden;
     constexpr uint32_t kTiles = kK / BLOCK_K, kPackedStages = kFIFO ? 4 : 3;
@@ -515,11 +519,14 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     // three-slot packed path uses this layout (48 + 192 KiB per AIV0).
     constexpr uint32_t kNZStages = kVariant == 14 ? 3 : 2;
     constexpr uint32_t kPackedBytes = BLOCK_N * BLOCK_K / 4;
+    constexpr uint32_t kPackedSlotBytes = kSplit ? kPackedBytes / 2 : kPackedBytes;
+    constexpr uint32_t kNZBytes = kSplit ? BLOCK_N * BLOCK_K / 2 : BLOCK_N * BLOCK_K;
     static_assert(cfg.w2_lut != 0 and cfg.intermediate_hidden == kK and kK % BLOCK_K == 0);
     static_assert(kTiles == 6 and (kFIFO or kTiles % kPackedStages == 0) and kTiles % kNZStages == 0);
     static_assert(kTiles % kNumL1BStages == 0);
-    constexpr ub_ptr<uint8_t> packed(1, kPackedBytes);
-    constexpr ub_ptr<uint8_t> nz(1, BLOCK_N * BLOCK_K, packed.offset(kGrouped ? kTiles : kPackedStages));
+    static_assert(not kSplit or (cfg.w2_lut == layout::kMxFp2Lut and not kGrouped and not kFIFO));
+    constexpr ub_ptr<uint8_t> packed(1, kPackedSlotBytes);
+    constexpr ub_ptr<uint8_t> nz(1, kNZBytes, packed.offset(kGrouped ? kTiles : kPackedStages));
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
     static_assert(nz.offset(kNZStages) <= UBSizeBytes, "W2 decode staging exceeds UB");
 
@@ -555,6 +562,59 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     };
 
     auto src = next_stripe();
+    if constexpr (kSplit) {
+        // AIV0 stages K columns [0, 128) of every routed B tile and relays
+        // each released L1B slot to AIV1 with an MTE3 atomic increment.
+        const auto credit_ptr = kWorkspace.w2_aiv1_credit.get_ptr(buffer, core_idx);
+        const auto done_ptr = kWorkspace.w2_aiv1_done.get_ptr(buffer, core_idx);
+        constexpr uint32_t kCreditWords = kDataBlockBytes / sizeof(uint32_t);
+        constexpr ub_ptr<uint32_t> ub_one(1, kCreditWords, nz.offset(kNZStages));
+        static_assert(ub_one.offset(1) <= UBSizeBytes);
+        for (uint32_t i = 0; i < kCreditWords; ++ i)
+            ub_one.ptr()[i] = i == 0 ? 1u : 0u;
+        asc_sync_data_barrier(DSB_UB);
+        uint32_t tile_total = 0;
+        while (src != nullptr) {
+            const auto prefetch = [&](uint32_t tile) __aicore__ {
+                const uint32_t slot = tile % kPackedStages;
+                wait<PIPE_V, PIPE_MTE2>(packed_empty, slot);
+                copy_gm_to_ub(packed[slot], src + tile * kPackedBytes, kPackedSlotBytes, hint);
+                notify<PIPE_MTE2, PIPE_V>(packed_full, slot);
+            };
+            for (uint32_t tile = 0; tile < kPackedStages; ++ tile)
+                prefetch(tile);
+            for (uint32_t tile = 0; tile < kTiles; ++ tile) {
+                const uint32_t p = tile % kPackedStages, z = tile % kNZStages, b = tile % kNumL1BStages;
+                wait<PIPE_MTE2, PIPE_V>(packed_full, p);
+                wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+                vf_unpack_mxfp2_fast2<kNZBytes>(packed[p].ptr(), nz[z].ptr());
+                notify<PIPE_V, PIPE_MTE2>(packed_empty, p);
+                notify<PIPE_V, PIPE_MTE3>(kNZFull, z);
+                if (tile + kPackedStages < kTiles)
+                    prefetch(tile + kPackedStages);
+                wait<PIPE_V, PIPE_MTE3>(kNZFull, z);
+                wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, b);
+                // Relay the slot credit behind the same wait; the atomic add
+                // is ordered on MTE3 and cannot pass the wait.
+                asc_set_atomic_add_int32();
+                copy_ub_to_gm(credit_ptr, ub_one.ptr(), 1, kCreditWords, kDataBlockBytes,
+                              asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
+                asc_set_atomic_none();
+                asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz[z].ptr(),
+                               (BLOCK_K / 2) / get_frac_k<uint8_t>(), BLOCK_N, 0, 0);
+                // The AIC waits only on this subblock, so hold the flag until
+                // AIV1's half tile is also in L1B and visible.
+                while (asc_load_dev(done_ptr) <= tile_total) {}
+                notify_intra_block<PIPE_MTE3, 0>(kL1BFull, b);
+                notify<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+                ++ tile_total;
+            }
+            src = next_stripe();
+        }
+        wait<PIPE_MTE3, PIPE_V, kNZStages>(kNZEmpty);
+        wait<PIPE_V, PIPE_MTE2, kPackedStages>(packed_empty);
+        return;
+    }
     if constexpr (!kGrouped) {
         uint32_t fifo_slot = 0;
         while (src != nullptr) {
@@ -806,6 +866,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     // Two stages fit 64 scale pairs each. This covers the shared expert's
     // entire K=3072 (48 pairs) with one load per operand instead of two.
     using Policy = W2Policy<kW2Variant>;
+    constexpr bool kSplitL1B = Policy::split;
     constexpr uint32_t kNumSFStages = (Policy::two_sf or kSplitM2Epilogue<kWorkspace, kLowLatency>) ? 2 : 4;
     static_assert(kNumL1AStages + kNumSFStages <= 8);
     constexpr uint32_t kNumSFPairsPerChunk = (L1SizeBytes - l1b.offset(kNumL1BStages)) / (kNumSFStages * (BLOCK_M + BLOCK_N) * sizeof(int16_t));
@@ -849,6 +910,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
     bool metadata_ready = false;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
+
 
     while (true) {
         sched::BlockPhase block_phase;
@@ -996,6 +1058,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 if (!compact_a or k_idx == 0)
                     wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, a_slot);
                 if (!direct_weights and !overlap_b)
+                    // Split W2: AIV0 raises this flag only after AIV1's half
+                    // tile is also in L1B, so the AIC waits on one subblock.
                     wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
 
                 // Rotate A and B through their respective L0 slots across K.
@@ -1141,7 +1205,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 // In split mode AIV0 pulls tokens, AIV1 returns results, and both process Linear1.
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kSiTUGLU,
           bool kBalanceDecodeRows, bool kPeerReturn, bool kAiv0 = false, bool kW2ReturnBurst = false, uint32_t kW2Variant = 0, typename rmsnorm_type>
-__aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
+__aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::Weights& weights, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
                                           float activation_clamp, float gate_beta, float up_beta, uint32_t core_idx, const layout::SymBuffer& sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
@@ -1208,6 +1272,17 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     static_assert(not kEarlyM2 or ub_early.offset(1) <= UBSizeBytes);
     static_assert(num_push_stages <= kNumPushStages and num_push_stages <= num_push_stages_in_ub);
     static_assert(not kCanLookup or ub_table.offset(1) <= ub_ready_sentinel.addr, "SiTUGLU tables overlap the ready sentinel");
+    // Split W2: AIV1 stages the second K half of every routed B tile in the
+    // table region, unused because kCanLookup and kEarlyM2 are false here.
+    constexpr bool kAiv1Split = W2Policy<kW2Variant>::split and kLowLatency and not kAiv0;
+    static_assert(not kAiv1Split or (not kCanLookup and not kEarlyM2));
+    constexpr uint32_t kSplitPackBytes = BLOCK_N * BLOCK_K / 8;
+    constexpr uint32_t kSplitNZBytes = BLOCK_N * BLOCK_K / 2;
+    constexpr uint32_t kSplitDoneWords = kNumUBAlignmentBytes / sizeof(uint32_t);
+    constexpr ub_ptr<uint8_t> ub_split_packed(1, kSplitPackBytes, aligned(kTableStart, 256));
+    constexpr ub_ptr<uint8_t> ub_split_nz(1, kSplitNZBytes, ub_split_packed.offset(1));
+    constexpr ub_ptr<uint32_t> ub_split_done_one(1, kSplitDoneWords, ub_split_nz.offset(2));
+    static_assert(not kAiv1Split or ub_split_done_one.offset(1) <= ub_ready_sentinel.addr, "split W2 UB overflow");
 
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
@@ -1232,6 +1307,107 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
     bool metadata_ready = false;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
+
+    // Split W2: AIV1 stages the second K half of every routed B tile. The
+    // producer is scalar-paced: V only runs the decode VF, MTE2 only reads
+    // packed halves and MTE3 only copies NZ halves. No blocking pipe wait from
+    // the producer sits in the V/MTE2/MTE3 queues shared with the epilogue,
+    // which would otherwise deadlock against the FIX-credit MTE3 path.
+    struct W2SplitWeightState {
+        sched::LinearTaskState schedule{{0, 0, ~0u, ~0u}};
+        sched::ExpertCursor<kWorkspace, true, kBalanceDecodeRows> cursors[2]{};
+        __gm__ uint8_t* src = nullptr;
+        uint32_t next_read = 0, next_decode = 0, next_write = 0, write_done = 0;
+        bool started = false, exhausted = false;
+    } w2_weight{};
+    constexpr l1_ptr<float8_e4m3_t, Major::K> w2_l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
+    constexpr PipeEvent<PIPE_MTE2, PIPE_S> kSplitReadDone{1};
+    constexpr PipeEvent<PIPE_V, PIPE_S> kSplitDecodeDone{1};
+    constexpr PipeEvent<PIPE_MTE3, PIPE_S> kSplitWriteDone{1};
+    const auto w2_next_stripe = [&]() __aicore__ -> __gm__ uint8_t* {
+        if constexpr (not kAiv1Split) {
+            return nullptr;
+        } else {
+            sched::BlockPhase phase;
+            const auto task = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows,
+                                                      W2Policy<kW2Variant>::balance_tail>(
+                num_tokens, num_routed_m_blocks, w2_weight.schedule, core_idx, phase);
+            if (phase == sched::BlockPhase::kDone)
+                return nullptr;
+            const bool first = phase == sched::BlockPhase::kLinear1;
+            const uint32_t n_blocks = first ? kConfig.get_num_linear1_n_blocks() : kConfig.get_num_linear2_n_blocks();
+            const uint32_t block = task / n_blocks;
+            auto& cursor = w2_weight.cursors[first ? 0 : 1];
+            cursor.advance_to(buffer, block);
+            const uint64_t stripe = static_cast<uint64_t>(cursor.local_expert_idx) * n_blocks + task % n_blocks;
+            constexpr uint32_t kStripePackedBytes = (kConfig.hidden / BLOCK_K) * (BLOCK_N * BLOCK_K / 4);
+            return const_cast<__gm__ uint8_t*>((first ? weights.l1.data : weights.l2.data) + stripe * kStripePackedBytes);
+        }
+    };
+    const auto w2_split_step = [&]() __aicore__ -> bool {
+        if constexpr (not kAiv1Split) {
+            return false;
+        } else {
+            if (not metadata_ready)
+                return false;
+            if (not w2_weight.started) {
+                w2_weight.started = true;
+                w2_weight.src = w2_next_stripe();
+                w2_weight.exhausted = w2_weight.src == nullptr;
+                for (uint32_t i = 0; i < kSplitDoneWords; ++ i)
+                    ub_split_done_one.ptr()[i] = i == 0 ? 1u : 0u;
+                asc_sync_data_barrier(DSB_UB);
+            }
+            bool progressed = false;
+            // Copy one decoded half tile to L1B once AIV0 relays its slot credit.
+            if (w2_weight.next_write < w2_weight.next_decode and
+                asc_load_dev(kWorkspace.w2_aiv1_credit.get_ptr(buffer, core_idx)) > w2_weight.next_write) {
+                const uint32_t z = w2_weight.next_write % 2, b = w2_weight.next_write % 3;
+                asc_copy_ub2l1(w2_l1b[b].template ptr<uint8_t>() + kSplitNZBytes, ub_split_nz[z].ptr(),
+                               (BLOCK_K / 2) / get_frac_k<uint8_t>(), BLOCK_N, 0, 0);
+                // Tell AIV0 that this half tile reached L1B. The increment is
+                // ordered after the copy on MTE3; AIV0 forwards it to the AIC.
+                asc_set_atomic_add_int32();
+                copy_ub_to_gm(kWorkspace.w2_aiv1_done.get_ptr(buffer, core_idx), ub_split_done_one.ptr(), 1,
+                              kSplitDoneWords, kNumUBAlignmentBytes, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
+                asc_set_atomic_none();
+                notify<PIPE_MTE3, PIPE_S>(kSplitWriteDone, z);
+                ++ w2_weight.next_write;
+                progressed = true;
+            }
+            // Decode the next tile once its read is in flight and its NZ slot is free.
+            if (w2_weight.next_decode < w2_weight.next_read and w2_weight.next_decode <= w2_weight.next_write + 1) {
+                while (w2_weight.write_done + 1 < w2_weight.next_decode) {
+                    wait<PIPE_MTE3, PIPE_S>(kSplitWriteDone, w2_weight.write_done % 2);
+                    ++ w2_weight.write_done;
+                }
+                wait<PIPE_MTE2, PIPE_S>(kSplitReadDone);
+                const uint32_t z = w2_weight.next_decode % 2;
+                vf_unpack_mxfp2_fast2<kSplitNZBytes>(ub_split_packed.ptr(), ub_split_nz[z].ptr());
+                notify<PIPE_V, PIPE_S>(kSplitDecodeDone);
+                wait<PIPE_V, PIPE_S>(kSplitDecodeDone);
+                ++ w2_weight.next_decode;
+                progressed = true;
+            }
+            // Read the next packed half once the single packed slot is free.
+            if (w2_weight.next_read == w2_weight.next_decode and not w2_weight.exhausted) {
+                if (w2_weight.next_read % 6 == 0 and w2_weight.next_read != 0) {
+                    w2_weight.src = w2_next_stripe();
+                    w2_weight.exhausted = w2_weight.src == nullptr;
+                }
+                if (not w2_weight.exhausted) {
+                    constexpr uint32_t kTilePackedBytes = BLOCK_N * BLOCK_K / 4;
+                    const uint32_t tile = w2_weight.next_read % 6;
+                    copy_gm_to_ub(ub_split_packed, w2_weight.src + tile * kTilePackedBytes + kSplitPackBytes,
+                                  kSplitPackBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                    notify<PIPE_MTE2, PIPE_S>(kSplitReadDone);
+                    ++ w2_weight.next_read;
+                    progressed = true;
+                }
+            }
+            return progressed;
+        }
+    };
 
     for (uint32_t i = 0; i < ub_progress_delta.shape_n; ++ i)
         ub_progress_delta.ptr()[i] = i == 0;
@@ -1493,7 +1669,12 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
             }
             if constexpr (kAiv0)
                 wait_intra_block<PIPE_V, 0>(kLinear1Full0, stage_idx);
-            else
+            else if constexpr (kAiv1Split) {
+                // The split producer shares AIV1's V/MTE3 pipes. Waiting for
+                // FIX on V would let a pending weight write block the FIX
+                // credit that this wait depends on; the scalar wait breaks it.
+                wait_intra_block<PIPE_S, 1>(kLinear1Full, stage_idx);
+            } else
                 wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);
             if (not is_shared)
                 wait<PIPE_MTE2, PIPE_V>(kTopkFull);
@@ -1548,8 +1729,6 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                           kNumOutputSFPairs, stage_valid_m, BLOCK_M * sizeof(int16_t), kWriteThroughShare);
             if constexpr (kAiv0)
                 notify_intra_block<PIPE_MTE3, 0>(kLinear1Empty0, stage_idx);
-            else
-                notify_intra_block<PIPE_MTE3, 1>(kLinear1Empty, stage_idx);
 
             if (epi.m_idx_in_block != epi.valid_m)
                 return;
@@ -1800,9 +1979,13 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         advance_epilogue(not kDeferSharedLinear2);
 
         const bool pull_finished = metadata_ready and (kSplitEpilogue or pull.pool_block_idx == num_routed_m_blocks);
+        const bool w2_finished = not kAiv1Split or
+            (w2_weight.exhausted and w2_weight.next_write == w2_weight.next_read and
+             w2_weight.next_decode == w2_weight.next_read);
         if (pull_finished and (epi.phase == sched::BlockPhase::kDone or
                                (kDeferSharedLinear2 and epi.phase == sched::BlockPhase::kSharedLinear2)) and
-            (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks)
+            (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks and
+            w2_finished)
             return true;
 
         // Advance pull and push independently of epilogue readiness
@@ -1843,16 +2026,36 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kSplitEpilogue and not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, kOverlapSharedDispatch ? 1 : 2);
+        // Advance AIV1's half-tile weight staging in the same turn.
+        const bool w2_progress = w2_split_step();
         if constexpr (kLowLatency) {
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
-                (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m);
+                (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m) or w2_progress;
             if (not progressed) {
                 comm::backoff();
             }
         }
         return false;
-    }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    }, [&]() __aicore__ {
+        if constexpr (kAiv1Split) {
+            __asc_aicore::printf("MegaMoE w2split timeout: rank=%u core=%u meta=%d ex=%d pf=%u dec=%u wr=%u cr=%u ph=%u cmp=%u iss=%u pull=%u/%u push=%u/%u\n",
+                                 rank_idx, core_idx, int(metadata_ready), int(w2_weight.exhausted),
+                                 w2_weight.next_read, w2_weight.next_decode, w2_weight.next_write,
+                                 asc_load_dev(kWorkspace.w2_aiv1_credit.get_ptr(buffer, core_idx)),
+                                 static_cast<uint32_t>(epi.phase), epi.num_completed_gemms,
+                                 asc_load_dev(num_issued_gemms_ptr), pull.pool_block_idx, num_routed_m_blocks,
+                                 push.pool_block_idx, num_routed_m_blocks);
+        }
+        comm::print_local_timeout(rank_idx);
+    });
+    if constexpr (kAiv1Split) {
+        // Retire the last asynchronous weight copies before UB reuse.
+        if (w2_weight.started) {
+            for (; w2_weight.write_done < w2_weight.next_write; ++ w2_weight.write_done)
+                wait<PIPE_MTE3, PIPE_S>(kSplitWriteDone, w2_weight.write_done % 2);
+        }
+    }
     if constexpr (kLowLatency) {
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
@@ -1889,7 +2092,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr bool kRoutedW2A8 = kW2Lut != 0;
     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
-    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 31));
+    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 33));
     static_assert(not kRoutedW2A8 or (kM2Projected and kLowLatency and kNumRanks == 8 and kNumExperts == 512 and
                   kNumTopk == 12 and kNumSharedExperts == 1 and kHidden == 1536 and kIntermediateHidden == 1536 and
                   not kRMSNorm and not kRoutedW8A8 and not kLinear1FP4 and not kLinear2FP4 and not kSharedW8A8));
@@ -1932,6 +2135,12 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     // Launch metadata before initializing the later reduction state.
     alignas(32) __ubuf__ int64_t ub_offsets[kNumRanks];
     if (subblock_idx == 0) {
+        if constexpr (W2Policy<kW2Variant>::split) {
+            // Reset the split-weight relay state before metadata can wake AIV1.
+            asc_store_dev(kWorkspace.w2_aiv1_credit.get_ptr(buffer, core_idx), uint32_t{0});
+            asc_store_dev(kWorkspace.w2_aiv1_done.get_ptr(buffer, core_idx), uint32_t{0});
+            asc_sync_data_barrier(DSB_DDR);
+        }
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
@@ -1963,7 +2172,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         if constexpr (kSplitM2Epilogue<kWorkspace, kLowLatency> or
                       kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>)
             aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, true>(
-                buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
+                buffer, weights, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
         if constexpr (kRoutedW2A8)
             aiv0_w2_decode_pipeline<kWorkspace, kBalanceDecodeRows, W2Policy<kW2Variant>::producer>(buffer, num_tokens, num_routed_m_blocks, weights, core_idx);
         else if constexpr (not kDirectRoutedFP4 and not kRoutedW8A8)
@@ -1979,7 +2188,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     } else {
         // AIV1: epilogue, communication, and early reduction
         aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, false, kW2ReturnBurst, kW2Variant>(
-            buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
+            buffer, weights, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
     }
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
