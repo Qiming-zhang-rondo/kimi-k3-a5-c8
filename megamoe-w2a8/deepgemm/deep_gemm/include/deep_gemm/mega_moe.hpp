@@ -504,13 +504,16 @@ template <const auto& kWorkspace, bool kBalanceDecodeRows, uint32_t kVariant = 0
 __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens,
                                                uint32_t num_routed_m_blocks, const layout::Weights& weights,
                                                uint32_t core_idx) {
-    static_assert(kVariant <= 12);
+    static_assert(kVariant <= 15);
     constexpr bool kGrouped = kVariant >= 2 and kVariant <= 4;
     constexpr bool kLookahead = kVariant >= 3 and kGrouped;
     constexpr bool kFIFO = kVariant >= 8 and kVariant <= 10;
     constexpr auto& cfg = kWorkspace.config;
     constexpr uint32_t kK = cfg.hidden;
-    constexpr uint32_t kTiles = kK / BLOCK_K, kPackedStages = kFIFO ? 4 : 3, kNZStages = 2;
+    constexpr uint32_t kTiles = kK / BLOCK_K, kPackedStages = kFIFO ? 4 : 3;
+    // One extra expanded tile can absorb a late L1B credit. Only the
+    // three-slot packed path uses this layout (48 + 192 KiB per AIV0).
+    constexpr uint32_t kNZStages = kVariant == 14 ? 3 : 2;
     constexpr uint32_t kPackedBytes = BLOCK_N * BLOCK_K / 4;
     static_assert(cfg.w2_lut != 0 and cfg.intermediate_hidden == kK and kK % BLOCK_K == 0);
     static_assert(kTiles == 6 and (kFIFO or kTiles % kPackedStages == 0) and kTiles % kNZStages == 0);
@@ -575,9 +578,11 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
                 wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
                 if constexpr (kVariant == 5 or kVariant == 6 or kVariant == 9)
                     vf_unpack_w2_unroll<BLOCK_N * BLOCK_K, cfg.w2_lut, kVariant == 5 ? 2 : 4>(packed[p].ptr(), nz[z].ptr());
+                else if constexpr ((kVariant == 13 or kVariant == 15) and cfg.w2_lut == layout::kMxFp2Lut)
+                    vf_unpack_mxfp2_hybrid<BLOCK_N * BLOCK_K, kVariant == 15 ? 8 : 1>(packed[p].ptr(), nz[z].ptr());
                 else if constexpr (kVariant == 12 and cfg.w2_lut == layout::kMxFp2Lut)
                     vf_unpack_mxfp2_fast2<BLOCK_N * BLOCK_K>(packed[p].ptr(), nz[z].ptr());
-                else if constexpr (kVariant == 11 and cfg.w2_lut == layout::kMxFp2Lut)
+                else if constexpr ((kVariant == 11 or kVariant == 14) and cfg.w2_lut == layout::kMxFp2Lut)
                     vf_unpack_mxfp2_mask<BLOCK_N * BLOCK_K>(packed[p].ptr(), nz[z].ptr());
                 else if constexpr ((kVariant == 7 or kVariant == 10) and cfg.w2_lut == layout::kMxFp2Lut)
                     vf_unpack_w2_bits<BLOCK_N * BLOCK_K>(packed[p].ptr(), nz[z].ptr());
@@ -1882,7 +1887,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr bool kRoutedW2A8 = kW2Lut != 0;
     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
-    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 27));
+    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 30));
     static_assert(not kRoutedW2A8 or (kM2Projected and kLowLatency and kNumRanks == 8 and kNumExperts == 512 and
                   kNumTopk == 12 and kNumSharedExperts == 1 and kHidden == 1536 and kIntermediateHidden == 1536 and
                   not kRMSNorm and not kRoutedW8A8 and not kLinear1FP4 and not kLinear2FP4 and not kSharedW8A8));

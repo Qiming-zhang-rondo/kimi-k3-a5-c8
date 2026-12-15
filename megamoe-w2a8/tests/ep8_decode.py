@@ -279,7 +279,7 @@ def run(args):
                 if 'auto' in args.variants:
                     from deep_gemm.mega.inference import _select_w2_variant
                     row['auto_by_rank'] = [
-                        _select_w2_variant(W2[args.weight_format], local_rows(i, size, pattern), 'auto', False)
+                        _select_w2_variant(W2[args.weight_format], local_rows(i, size, pattern), 'auto', False, args.hidden_size)
                         for i in range(8)]
                 ops = {}
                 reference = None
@@ -399,7 +399,7 @@ if __name__ == '__main__':
     parser.add_argument('--modes', nargs='+', choices=['serial', 'stream', 'fused'], default=['serial', 'stream', 'fused'])
     parser.add_argument('--variants', nargs='+', default=[],
                         choices=['lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales',
-                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'auto', 'empty_mask', 'empty_table'],
+                                 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'auto', 'empty_mask', 'empty_table'],
                         help='Also measure these W2 variants alongside the unmodified controls')
     parser.add_argument('--compare-w4', action='store_true',
                         help='Also run packed E2M1 W4A8 on the same inputs, routed values and K32 scales')

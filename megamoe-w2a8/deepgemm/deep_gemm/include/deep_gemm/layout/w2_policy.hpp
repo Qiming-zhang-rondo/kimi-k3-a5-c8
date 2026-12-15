@@ -10,14 +10,15 @@ namespace deep_gemm::mega_moe {
 // All communication candidates keep the same Cube and weight producer.
 template<unsigned Variant>
 struct W2Policy {
-    static_assert(Variant <= 27);
+    static_assert(Variant <= 30);
     // 23 mask, 24 flow, 25 table, 26 wide use the same packed NZ format.
-    // 27 uses the small-M mask schedule with paired nibble expansion.
+    // 27 paired, 28 hybrid, 29 mask3 and 30 hybrid8 only change AIV0.
     static constexpr bool flow = Variant >= 24 && Variant <= 26;
     static constexpr bool activation_table = flow && Variant >= 25;
     static constexpr unsigned send_rows = Variant == 26 ? 8u : (flow ? 4u : 2u);
     static constexpr unsigned producer = Variant < 5 ? Variant :
-        (Variant <= 16 ? 3 : (Variant <= 22 ? Variant - 12 : (Variant == 27 ? 12 : 11)));
+        Variant <= 16 ? 3 : Variant <= 22 ? Variant - 12 :
+        Variant <= 26 ? 11 : Variant - 15;
     static constexpr bool overlap = Variant >= 5 && Variant <= 16;
     static constexpr bool double_b = Variant == 6 || (Variant >= 9 && Variant <= 16);
     static constexpr bool compact = Variant == 7 || (Variant >= 9 && Variant <= 16);

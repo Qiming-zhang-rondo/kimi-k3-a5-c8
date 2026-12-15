@@ -121,11 +121,13 @@ def verify_elf(path):
 failed = 0
 luts = {"mxfp2": 0xc0b04030, "int2": 0xb8c03800}
 variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "compact", "scales", "combo", "peer",
-            "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith", "mask", "flow", "table", "wide", "paired")
+            "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith", "mask", "flow", "table", "wide", "paired", "hybrid", "mask3", "hybrid8")
 selected = os.getenv("W2_PROBE_VARIANTS", ",".join((*variants, "burst", "w4", "w8"))).split(",")
 if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst", "w4", "w8"}:
     sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")
 for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), selected):
+    if name in ("hybrid", "mask3", "hybrid8") and fmt != "mxfp2":
+        continue
     burst = name == "burst"
     # W4 uses E2M1 weights with both activations kept at MXFP8.
     if name in ("w4", "w8"):

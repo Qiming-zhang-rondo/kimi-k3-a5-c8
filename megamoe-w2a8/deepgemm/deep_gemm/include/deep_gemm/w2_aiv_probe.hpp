@@ -5,7 +5,7 @@
 namespace deep_gemm::mega_moe {
 
 // 32 independent AIV0 lanes. The GM order is stripe, core, K tile, byte.
-// AIC returns three slot credits in the last test only. No MMAD or AIV1.
+// AIC returns three slot credits only for the credits tests. No MMAD or AIV1.
 template <uint32_t Decoder, uint32_t Stage>
 __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ uint8_t* output,
                                                 uint32_t count) {
@@ -13,10 +13,14 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
     constexpr bool read = Stage == 0 or Stage == 3 or Stage >= 5;
     constexpr bool decode = Stage != 0 and Stage != 2;
     constexpr bool write = Stage == 2 or Stage >= 4;
-    constexpr bool credits = Stage == 6;
+    constexpr bool credits = Stage >= 6;
+    // Vary only the number of decoded FP8 tiles held in UB. AIC still
+    // returns three L1 credits. W4 cannot fit three NZ + four packed slots.
+    constexpr uint32_t nz_slots = Stage == 7 ? 1 : Stage == 8 ? 3 : 2;
+    static_assert(6 % nz_slots == 0);
     constexpr uint32_t elems = BLOCK_N * BLOCK_K, bytes = elems / (fp4 ? 2 : 4);
     constexpr uint32_t slots = fp4 ? kNumFP4Stages : 3;
-    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 5 and Stage <= 6);
+    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 7 and Stage <= 8);
     asc_init();
     if ASCEND_IS_AIC {
         if constexpr (credits) {
@@ -35,7 +39,7 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
     constexpr ub_ptr<uint8_t> packed(1, bytes);
     constexpr ub_ptr<uint8_t> nz(1, elems, packed.offset(slots));
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
-    static_assert(nz.offset(2) <= UBSizeBytes);
+    static_assert(nz.offset(nz_slots) <= UBSizeBytes);
     const uint32_t lane = static_cast<uint32_t>(block_idx);
     auto src = input + lane * 6 * bytes;
     auto out = output + lane * elems;
@@ -83,7 +87,7 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
             wait<PIPE_MTE2, PIPE_V>(kFP4Full);
         }
         if constexpr (write)
-            notify<PIPE_MTE3, PIPE_V, 2>(kNZEmpty);
+            notify<PIPE_MTE3, PIPE_V, nz_slots>(kNZEmpty);
         for (uint32_t i = 0; i < count; i += 6, src += 32 * 6 * bytes) {
             const auto prefetch = [&](uint32_t t) __aicore__ {
                 const uint32_t p = (i+t) % slots;
@@ -95,7 +99,7 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
                 for (uint32_t t = 0; t < slots; ++t)
                     prefetch(t);
             for (uint32_t t = 0; t < 6; ++t) {
-                const uint32_t p = read ? (i+t) % slots : 0, z = t % 2;
+                const uint32_t p = read ? (i+t) % slots : 0, z = t % nz_slots;
                 if constexpr (read and fp4)
                     prefetch(t);
                 if constexpr (read)
@@ -104,6 +108,10 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
                     wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
                 if constexpr (fp4)
                     vf_cast_fp4_to_fp8_scaled<elems>(packed[p].ptr(), nz[z].ptr());
+                else if constexpr (Decoder == 7)
+                    vf_unpack_mxfp2_hybrid<elems, 8>(packed[p].ptr(), nz[z].ptr());
+                else if constexpr (Decoder == 6)
+                    vf_unpack_mxfp2_hybrid<elems>(packed[p].ptr(), nz[z].ptr());
                 else if constexpr (Decoder == 1)
                     vf_unpack_mxfp2_mask<elems>(packed[p].ptr(), nz[z].ptr());
                 else if constexpr (Decoder == 2)
@@ -129,7 +137,7 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
             }
         }
         if constexpr (write)
-            wait<PIPE_MTE3, PIPE_V, 2>(kNZEmpty);
+            wait<PIPE_MTE3, PIPE_V, nz_slots>(kNZEmpty);
         if constexpr (read)
             wait<PIPE_V, PIPE_MTE2, slots>(kFP4Empty);
         if constexpr (credits)
@@ -138,7 +146,7 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
         // One final UB sample per lane is outside the repeated loop.
         notify<PIPE_V, PIPE_MTE3>(kNZFull);
         wait<PIPE_V, PIPE_MTE3>(kNZFull);
-        copy_ub_to_gm(out, nz[1].ptr(), 1, elems, elems);
+        copy_ub_to_gm(out, nz[nz_slots-1].ptr(), 1, elems, elems);
     }
     if constexpr (not credits)
         notify_intra_block<PIPE_MTE3, 0>(kL1BFull, 0);

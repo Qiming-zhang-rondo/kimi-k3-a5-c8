@@ -141,6 +141,7 @@ size_t loads, reads, writes, stores, transfers, max_read_ahead;
 unsigned variant, l1_state;
 bool grouped() { return variant>=2 && variant<=4; }
 bool fifo() { return variant>=8 && variant<=10; }
+size_t nz_slots() { return variant==14 ? 3 : 2; }
 size_t packed_slots() { return grouped() ? 6 : fifo() ? 4 : 3; }
 constexpr uint8_t int2_bytes[] = {0,0x38,0xc0,0xb8};
 constexpr uint8_t mxfp2_bytes[] = {0x30,0x40,0xb0,0xc0};
@@ -184,7 +185,7 @@ void check_vf_read(uint8_t* p, int n) {
 }
 void check_vf_write(uint8_t* p, int n) {
     const auto base=ub+packed_slots()*tile_bytes;
-    assert(n==256 && p==base+writes%(2*65536) && writes+n<=4*reads);
+    assert(n==256 && p==base+writes%(nz_slots()*65536) && writes+n<=4*reads);
     writes+=n;
 }
 template<Pipe,int> void wait_intra_block(int e,uint32_t slot) {
@@ -194,7 +195,7 @@ template<Pipe,int> void wait_intra_block(int e,uint32_t slot) {
 void asc_copy_ub2l1(uint8_t* out, uint8_t* in, int k, int n, int ds, int ss) {
     assert(k==8 && n==256 && !ds && !ss && out==l1+(3+stores%3)*65536);
     assert(l1_state==1 && stores<loads && reads==(stores+1)*tile_bytes && writes==4*reads);
-    assert(in==ub+packed_slots()*tile_bytes+(stores%2)*65536);
+    assert(in==ub+packed_slots()*tile_bytes+(stores%nz_slots())*65536);
     l1_state=2;
     // Sample every tile, with exhaustive lane checks for the first task.
     for(uint32_t i=0;i<tile_bytes;i+=(stores<6?1:257))
@@ -235,6 +236,8 @@ void check_decode_vfs() {
         verify(vf_unpack_w2_unroll<elements,layout::kInt2Lut,2>,int2_bytes);
         verify(vf_unpack_w2_unroll<elements,layout::kInt2Lut,4>,int2_bytes);
         verify(vf_unpack_w2_bits<elements>,mxfp2_bytes);
+        verify(vf_unpack_mxfp2_hybrid<elements>,mxfp2_bytes);
+        verify(vf_unpack_mxfp2_hybrid<elements,8>,mxfp2_bytes);
         verify(vf_unpack_int2_bits<elements>,int2_bytes);
         auto verify_mask=[&](auto decode,unsigned shift_count,unsigned and_count,
                              unsigned mul_count,unsigned bias_count) {
@@ -339,18 +342,20 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
         assert(loads==expected.size() && stores==loads && !l1_state);
         constexpr bool tables=(Variant>=1 && Variant<=6) || Variant==9;
         constexpr bool int2_bits=Variant==7 && Lut==layout::kInt2Lut;
-        constexpr bool bits=int2_bits || ((Variant==7 || Variant==10 || Variant==11 || Variant==12) && Lut==layout::kMxFp2Lut);
+        constexpr bool bits=int2_bits || ((Variant==7 || Variant==10 || Variant==11 || Variant==12 || Variant==14) && Lut==layout::kMxFp2Lut);
         constexpr unsigned unroll=Variant==5 ? 2 : (Variant==6 || Variant==9) ? 4 : 1;
-        assert(aranges==(tables ? loads : 0) && shifts==loads*(tables ? 3 : (Variant==11 && bits ? 64 : 3*64)));
+        constexpr bool hybrid=(Variant==13 || Variant==15) && Lut==layout::kMxFp2Lut;
+        assert(aranges==((tables || hybrid) ? loads : 0));
+        assert(shifts==loads*(hybrid ? 1+2*64 : tables ? 3 : ((Variant==11 || Variant==14) && bits ? 64 : 3*64)));
         assert(word_loads==(bits ? loads*64 : 0));
-        assert(gathers==(bits ? 0 : loads*(256+(tables ? 3 : 0))));
-        assert(word_ands==word_loads*(int2_bits ? 12 : (Variant==12 ? 6 : 8)));
-        assert(word_muls==word_loads*(int2_bits ? 8 : (Variant==12 ? 2 : 4)));
+        assert(gathers==(hybrid ? loads*64 : bits ? 0 : loads*(256+(tables ? 3 : 0))));
+        assert(word_ands==(hybrid ? loads*(2+4*64) : word_loads*(int2_bits ? 12 : (Variant==12 ? 6 : 8))));
+        assert(word_muls==(hybrid ? loads*(1+64) : word_loads*(int2_bits ? 8 : (Variant==12 ? 2 : 4))));
         assert(word_adds==(int2_bits ? word_loads*4 : 0));
-        assert(max_read_ahead==(loads ? unroll*256 : 0));
+        assert(max_read_ahead==(loads ? (hybrid && Variant==15 ? 8 : unroll)*256 : 0));
         assert(transfers==(grouped() ? loads/2 : loads));
         assert(signals[PIPE_MTE2][PIPE_V]==transfers && signals[PIPE_V][PIPE_MTE2]==transfers+(fifo()?4:3));
-        assert(signals[PIPE_V][PIPE_MTE3]==stores && signals[PIPE_MTE3][PIPE_V]==stores+2);
+        assert(signals[PIPE_V][PIPE_MTE3]==stores && signals[PIPE_MTE3][PIPE_V]==stores+nz_slots());
         for(auto& a:credits) for(auto& b:a) for(bool full:b) assert(!full);
         count+=stores;
     }
@@ -394,5 +399,5 @@ int main() {
     layout::Weights weights{{raw.data(),nullptr},{raw.data()+64*12*256*384,nullptr},{},{}};
     run<0>(weights); run<1>(weights); run<2>(weights); run<3>(weights); run<4>(weights);
     run<5>(weights); run<6>(weights); run<7>(weights);
-    run<8>(weights); run<9>(weights); run<10>(weights); run<11>(weights); run<12>(weights);
+    run<8>(weights); run<9>(weights); run<10>(weights); run<11>(weights); run<12>(weights); run<13>(weights); run<14>(weights); run<15>(weights);
 }

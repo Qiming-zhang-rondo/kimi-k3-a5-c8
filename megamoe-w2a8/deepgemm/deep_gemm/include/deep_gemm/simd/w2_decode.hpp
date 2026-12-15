@@ -267,4 +267,72 @@ __simd_vf__ inline void vf_unpack_mxfp2_fast2(__ubuf__ uint8_t* src, __ubuf__ ui
     }
 }
 
+// Use a single gather for q3:q1. The independent q2:q0 chain needs
+// no shift and can run while the odd pair is being looked up.
+template <uint32_t kElements, uint32_t kUnroll = 1>
+__simd_vf__ inline void vf_unpack_mxfp2_hybrid(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t lanes = sizeof(vector_uint8_t);
+    static_assert(lanes == 256 and kElements % (4 * lanes * kUnroll) == 0);
+    static_assert(kUnroll == 1 or kUnroll == 8);
+    const auto b8 = asc_create_mask_b8(PAT_ALL);
+    const auto b16 = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t codes, fields, high, t1;
+    asc_duplicate_scalar(codes, uint16_t{0x3333});
+    asc_duplicate_scalar(fields, uint16_t{0x9999});
+    asc_duplicate_scalar(high, uint16_t{0xf0f0});
+    // T[x] contains the high nibbles of E4M3(q3) and E4M3(q1).
+    // The per-nibble 0x3 mask removes the adjacent byte after the b16
+    // shift. 5*q <= 15 and (5*q & 9) + 3 <= 12, so no carry crosses.
+    vector_int8_t lane;
+    asc_arange(lane, int8_t{0});
+    asc_shiftright_scalar(t1, reinterpret_cast<vector_uint16_t&>(lane), 2, b16);
+    asc_and(t1, t1, codes, b16);
+    asc_mul_scalar(t1, t1, uint16_t{5}, b16);
+    asc_and(t1, t1, fields, b16);
+    asc_add_scalar(t1, t1, uint16_t{0x3333}, b16);
+    // Group independent loads, lookups and arithmetic, then retire the
+    // four NZ vectors for each input in their original order.
+    for (uint32_t i = 0; i < kElements / (4 * lanes); i += kUnroll) {
+        vector_uint8_t x[kUnroll], odd[kUnroll], a[kUnroll], b[kUnroll];
+        vector_uint16_t even[kUnroll], c[kUnroll], d[kUnroll];
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_loadalign_postupdate(x[j], src, lanes);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_gather(odd[j], reinterpret_cast<vector_uint8_t&>(t1), x[j]);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_and(even[j], reinterpret_cast<vector_uint16_t&>(x[j]), codes, b16);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_mul_scalar(even[j], even[j], uint16_t{5}, b16);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_and(even[j], even[j], fields, b16);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_add_scalar(even[j], even[j], uint16_t{0x3333}, b16);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_shiftleft_scalar(b[j], odd[j], uint8_t{4}, b8);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_and(d[j], reinterpret_cast<vector_uint16_t&>(odd[j]), high, b16);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_shiftleft_scalar(a[j], reinterpret_cast<vector_uint8_t&>(even[j]), uint8_t{4}, b8);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j)
+            asc_and(c[j], even[j], high, b16);
+        #pragma unroll
+        for (uint32_t j = 0; j < kUnroll; ++j) {
+            asc_storealign_postupdate(dst, a[j], lanes, b8);
+            asc_storealign_postupdate(dst, b[j], lanes, b8);
+            asc_storealign_postupdate(dst, reinterpret_cast<vector_uint8_t&>(c[j]), lanes, b8);
+            asc_storealign_postupdate(dst, reinterpret_cast<vector_uint8_t&>(d[j]), lanes, b8);
+        }
+    }
+}
+
 } // namespace deep_gemm::mega_moe

@@ -1,8 +1,10 @@
+from contextlib import redirect_stderr
+from io import StringIO
 import unittest
 
 import torch
 
-from aiv_probe import CORES, TILE, reference, summary
+from aiv_probe import CORES, TILE, parse_args, reference, summary
 
 
 class TestAivProbe(unittest.TestCase):
@@ -13,6 +15,17 @@ class TestAivProbe(unittest.TestCase):
         self.assertEqual(reference(x, 'mask', 'credits')[3, :1024:256].tolist(), [192, 176, 64, 48])
         self.assertTrue(torch.equal(reference(x, 'mask', 'read'), x[-1, :, -1]))
         self.assertTrue(torch.equal(reference(x, 'mask', 'write'), x[0, :, :4].reshape(CORES, -1)))
+
+    def test_credits(self):
+        self.assertEqual(parse_args([]).stages[-1], 'credits')
+        with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+            parse_args(['--stages', 'credits3', '--decoders', 'w4'])
+        stages = ['credits1', 'credits', 'credits3']
+        self.assertEqual(parse_args(['--decoders', 'hybrid', '--stages', *stages]).stages, stages)
+        x = torch.full((CORES, 6, TILE // 4), 0xe4, dtype=torch.uint8)
+        x[:, -1].fill_(0x1b)
+        for stage in stages:
+            self.assertEqual(reference(x, 'hybrid', stage)[0, :1024:256].tolist(), [192, 176, 64, 48])
 
     def test_w4_low_first(self):
         x = torch.full((CORES, 6, TILE // 2), 0xc1, dtype=torch.uint8)

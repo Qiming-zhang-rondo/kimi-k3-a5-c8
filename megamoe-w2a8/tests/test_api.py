@@ -83,6 +83,7 @@ class TestForward(unittest.TestCase):
             self.events.clear()
             y = self.call(m, low_latency=True, shared_input_stream=self.side)
             self.assertEqual(tuple(y.shape), (m, 5120))
+            self.assertEqual(self.variant, (26, 23, 27)[m])
             if m:
                 self.assertIn(('side', 'quant', 5120), self.events)
                 self.assertIn(('main', 'quant', 1536), self.events)
@@ -246,7 +247,7 @@ class TestForward(unittest.TestCase):
 
     def test_variant_and_stage_boundaries(self):
         for index, name in enumerate(('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact',
-                                      'scales', 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired')):
+                                      'scales', 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8')):
             self.events.clear()
             def phase(label, live):
                 self.assertIsInstance(live[0], torch.Tensor)
@@ -263,6 +264,16 @@ class TestForward(unittest.TestCase):
 
     def test_auto_specialization(self):
         select = self.dg._select_w2_variant
+        for candidate in ('hybrid', 'mask3', 'hybrid8'):
+            with self.assertRaisesRegex(ValueError, 'MXFP2'):
+                select(self.dg.W2A8, 8, candidate, False)
+        for m in range(1, 65):
+            choice = 'paired' if 2 <= m <= 8 else 'mask'
+            self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False, 5120), choice)
+            self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'mask', False, 5120), 'mask')
+            self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False, 3072), 'mask')
+            self.assertEqual(select(self.dg.W2A8, m, 'auto', False, 5120), 'base')
+            self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', True, 5120), 'base')
         for m, expected in ((0, 'wide'), (1, 'mask'), (64, 'mask'), (65, 'table'),
                             (511, 'table'), (512, 'wide'), (1024, 'wide'), (1025, 'base'), (4096, 'base')):
             self.assertEqual(select(self.dg.MXFP2_W2A8, m, 'auto', False), expected)

@@ -7,16 +7,16 @@ import statistics
 from pathlib import Path
 
 # The order matches the w2_aiv_probe_impl template specializations.
-DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut')
-STAGES = ('read', 'decode', 'write', 'read_decode', 'decode_write', 'pipe', 'credits')
+DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut', 'hybrid', 'hybrid8')
+STAGES = ('read', 'decode', 'write', 'read_decode', 'decode_write', 'pipe', 'credits', 'credits1', 'credits3')
 CORES, TILE = 32, 65536
 
 
-def parse_args():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--device', type=int, default=0)
     p.add_argument('--decoders', choices=DECODERS, nargs='+', default=['w4', 'mask', 'paired'])
-    p.add_argument('--stages', choices=STAGES, nargs='+', default=list(STAGES))
+    p.add_argument('--stages', choices=STAGES, nargs='+', default=list(STAGES[:7]))
     p.add_argument('--short', type=int, default=108)
     p.add_argument('--long', type=int, default=216)
     p.add_argument('--banks', type=int, default=4, help='distinct input regions per replay')
@@ -24,11 +24,13 @@ def parse_args():
     p.add_argument('--repeats', type=int, default=4)
     p.add_argument('--output', type=Path, default=Path('results/aiv.json'))
     p.add_argument('--profile', action='store_true', help='one eager call for msprof op')
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if not (6 <= args.short < args.long <= 1020 and args.short % 6 == args.long % 6 == 0):
         p.error('choose 6 <= short < long <= 1020, both multiples of six')
     if not 1 <= args.banks <= 8 or min(args.samples, args.repeats) < 1:
         p.error('choose 1..8 banks and positive repeats and samples')
+    if 'credits3' in args.stages and 'w4' in args.decoders:
+        p.error('W4 needs 128 KiB of packed slots. Three decoded slots exceed UB capacity.')
     if args.profile and (len(args.decoders) != 1 or len(args.stages) != 1):
         p.error('--profile requires one decoder and one stage')
     return args

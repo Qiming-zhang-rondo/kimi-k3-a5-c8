@@ -27,7 +27,7 @@ def fixture(args):
         row = dict(size=m, seed=seed, pattern=pattern, counts=[m * 8] * 12 + [0] * 500,
                    max_expert_rows=m * 8, idle_experts=500, precision=dict.fromkeys(labels, exact))
         if 'auto' in args['variants']:
-            row['auto_by_rank'] = ['mask' if m <= 64 else 'table' if m < 512 else 'wide'] * 8
+            row['auto_by_rank'] = ['paired' if 2 <= m <= 8 else 'mask' if m <= 64 else 'table' if m < 512 else 'wide'] * 8
         if args['task'] == 'precision':
             row['projection'] = dict.fromkeys(('torch.float32', 'torch.bfloat16'), exact)
         elif args['measure_core']:
