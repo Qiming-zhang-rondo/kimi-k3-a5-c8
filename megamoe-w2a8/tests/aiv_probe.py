@@ -1,0 +1,145 @@
+"""Single-device AIV0 microbenchmark. See README for timing and scope."""
+import argparse
+import json
+import math
+import os
+import statistics
+from pathlib import Path
+
+# The order matches the w2_aiv_probe_impl template specializations.
+DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut')
+STAGES = ('read', 'decode', 'write', 'read_decode', 'decode_write', 'pipe', 'credits')
+CORES, TILE = 32, 65536
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--device', type=int, default=0)
+    p.add_argument('--decoders', choices=DECODERS, nargs='+', default=['w4', 'mask', 'paired'])
+    p.add_argument('--stages', choices=STAGES, nargs='+', default=list(STAGES))
+    p.add_argument('--short', type=int, default=108)
+    p.add_argument('--long', type=int, default=216)
+    p.add_argument('--banks', type=int, default=4, help='distinct input regions per replay')
+    p.add_argument('--samples', type=int, default=31)
+    p.add_argument('--repeats', type=int, default=4)
+    p.add_argument('--output', type=Path, default=Path('results/aiv.json'))
+    p.add_argument('--profile', action='store_true', help='one eager call for msprof op')
+    args = p.parse_args()
+    if not (6 <= args.short < args.long <= 1020 and args.short % 6 == args.long % 6 == 0):
+        p.error('choose 6 <= short < long <= 1020, both multiples of six')
+    if not 1 <= args.banks <= 8 or min(args.samples, args.repeats) < 1:
+        p.error('choose 1..8 banks and positive repeats and samples')
+    if args.profile and (len(args.decoders) != 1 or len(args.stages) != 1):
+        p.error('--profile requires one decoder and one stage')
+    return args
+
+
+def reference(src, d, stage):
+    # Independent E4M3 bytes from the packed NZ stream, before Cube applies SF.
+    import torch
+    size = TILE // (2 if d == 'w4' else 4)
+    stripes = src.view(-1, CORES, 6, size)
+    if stage == 'write':
+        return stripes[0].reshape(CORES, -1)[:, :TILE]
+    x = stripes[0, :, 0] if stage in ('decode', 'decode_write') else stripes[-1, :, -1]
+    if stage == 'read':
+        return x
+    if d == 'w4':
+        values = torch.stack([x & 15, x >> 4], dim=-1)
+        return (((values & 7) << 2) | ((values & 8) << 4)).reshape(CORES, TILE)
+    lut = torch.tensor([0x30, 0x40, 0xb0, 0xc0], dtype=torch.uint8)
+    codes = torch.stack([(x.reshape(CORES, -1, 256) >> shift) & 3 for shift in (0, 2, 4, 6)], dim=2)
+    return lut[codes.long()].reshape(CORES, TILE)
+
+
+def summary(short_us, long_us, delta):
+    if not short_us or len(short_us) != len(long_us) or delta <= 0:
+        raise ValueError('expected paired nonempty measurements')
+    slopes = [(b-a)*1000/delta for a, b in zip(short_us, long_us)]
+    def stats(values):
+        return {'p50': statistics.median(values), 'p95': sorted(values)[math.ceil(len(values)*.95)-1]}
+    return {'short_us': stats(short_us), 'long_us': stats(long_us), 'ns_per_tile': stats(slopes),
+            'raw_short_us': short_us, 'raw_long_us': long_us}
+
+
+def main():
+    args = parse_args()
+    import torch
+    import torch_npu  # noqa: F401
+    import deep_gemm as dg
+    torch.npu.set_device(args.device)
+    if dg.get_num_sms() != CORES:
+        raise RuntimeError('expected 32 AIC blocks')
+    gen = torch.Generator().manual_seed(5120)
+    out = torch.empty((CORES, TILE), dtype=torch.uint8, device='npu')
+    banks = 1 if args.profile else args.banks
+    width = TILE // (2 if 'w4' in args.decoders else 4)
+    # All decoders of the same width share the exact same allocation.
+    host = [torch.randint(256, (CORES * args.long * width,), dtype=torch.uint8, generator=gen)
+            for _ in range(banks)]
+    device = [x.to('npu') for x in host]
+    result = {'revision': os.getenv('W2_REVISION'), 'source_id': os.getenv('W2_SOURCE_ID'),
+              'cores': CORES, 'tile': TILE, 'short': args.short, 'long': args.long,
+              'banks': banks, 'repeats': args.repeats, 'samples': args.samples, 'records': {}}
+    graphs = {}
+    timings = {}
+    for d in dict.fromkeys(args.decoders):
+        size = TILE // (2 if d == 'w4' else 4)
+        for stage in dict.fromkeys(args.stages):
+            for count in ([args.long] if args.profile else [args.short, args.long]):
+                key = (d, stage, count)
+                n = CORES * count * size
+                inputs = [x[:n].view(CORES, count, size) for x in device]
+                def launch(x):
+                    dg._C._w2_aiv_probe(x, out, DECODERS.index(d), STAGES.index(stage))
+                if not args.profile:
+                    out.fill_(0x55)
+                launch(inputs[0])
+                torch.npu.synchronize()
+                def check(bank):
+                    gold = reference(host[bank][:n], d, stage)
+                    actual = out.cpu()[:, :gold.size(1)]
+                    if not torch.equal(actual, gold):
+                        raise AssertionError(f'{key} bank {bank}: {(actual != gold).sum().item()} mismatched UB bytes')
+                check(0)
+                if args.profile:
+                    print(f'{d}/{stage} x {count} eager UB sample exact')
+                    return
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    for x in inputs:
+                        launch(x)
+                out.fill_(0xaa)
+                graph.replay()
+                torch.npu.synchronize()
+                check(-1)
+                graphs[key] = graph
+                timings[key] = []
+            print(f'{d}/{stage} eager and replay UB samples exact', flush=True)
+
+    for graph in graphs.values():
+        for _ in range(3):
+            graph.replay()
+    torch.npu.synchronize()
+    for i in range(args.samples):
+        for key in (graphs if i % 2 == 0 else reversed(graphs)):
+            start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+            start.record()
+            for _ in range(args.repeats):
+                graphs[key].replay()
+            end.record()
+            end.synchronize()
+            timings[key].append(start.elapsed_time(end)*1000/(args.repeats*banks))
+    for d, stage, count in graphs:
+        if count != args.long:
+            continue
+        row = summary(timings[d, stage, args.short], timings[d, stage, args.long], args.long - args.short)
+        row['ub_sample_exact'] = True
+        result['records'].setdefault(d, {})[stage] = row
+        print(f"{d:6} {stage:13} {row['ns_per_tile']['p50']:7.2f} ns/tile   {row['long_us']['p50']:7.2f} us/launch")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    main()

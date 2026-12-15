@@ -121,7 +121,7 @@ def verify_elf(path):
 failed = 0
 luts = {"mxfp2": 0xc0b04030, "int2": 0xb8c03800}
 variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "compact", "scales", "combo", "peer",
-            "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith", "mask", "flow", "table", "wide")
+            "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith", "mask", "flow", "table", "wide", "paired")
 selected = os.getenv("W2_PROBE_VARIANTS", ",".join((*variants, "burst", "w4", "w8"))).split(",")
 if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst", "w4", "w8"}:
     sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")

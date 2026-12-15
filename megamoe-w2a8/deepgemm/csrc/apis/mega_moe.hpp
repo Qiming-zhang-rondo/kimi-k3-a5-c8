@@ -264,7 +264,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const bool w2 = workspace.config.w2_lut != 0;
     const bool m2_w4 = m2_projected and not (workspace.config.routed_w8a8 or w2);
     DJ_HOST_ASSERT(not w2_return_burst or w2);
-    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 26 and !w2_return_burst));
+    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 27 and !w2_return_burst));
     if (w2 or m2_w4) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,
                        "M2 W2A8/W4A8 requires explicit low_latency=True on every rank and M <= 4096");
@@ -522,7 +522,35 @@ static void __instantiate() {{
         launch(route_args);
 }
 
+// Internal single-rank AIV0 benchmark. No expert routing or HCCL resources.
+static void w2_aiv_probe(const torch::Tensor& input, const torch::Tensor& output,
+                         uint32_t decoder, uint32_t stage) {
+    constexpr uint32_t cores = 32, tile = 65536;
+    DJ_HOST_ASSERT(decoder <= 5 and stage <= 6);
+    const uint32_t packed = decoder == 0 ? tile / 2 : tile / 4;
+    DJ_HOST_ASSERT(input.device().type() == c10::DeviceType::PrivateUse1 and input.device() == output.device());
+    DJ_HOST_ASSERT(input.scalar_type() == torch::kUInt8 and output.scalar_type() == torch::kUInt8 and
+                   input.is_contiguous() and output.is_contiguous() and not input.is_alias_of(output));
+    DJ_HOST_ASSERT(input.dim() == 3 and input.size(0) == cores and input.size(2) == packed and
+                   input.size(1) >= 6 and input.size(1) <= 1024 and input.size(1) % 6 == 0);
+    DJ_HOST_ASSERT(output.dim() == 2 and output.size(0) == cores and output.size(1) == tile);
+    DJ_HOST_ASSERT((reinterpret_cast<uintptr_t>(input.data_ptr()) | reinterpret_cast<uintptr_t>(output.data_ptr())) % 32 == 0);
+    const c10::DeviceGuard guard(input.device());
+    DJ_HOST_ASSERT(runtime->get_num_sms() == cores);
+    const auto code = std::format(R"(
+#include <deep_gemm/w2_aiv_probe.hpp>
+namespace deep_gemm::mega_moe {{
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&w2_aiv_probe_impl<{}, {}>);
+}}
+}}
+)", decoder, stage);
+    const auto kernel = jit->compile("w2_aiv_probe", code);
+    jit->launch(kernel, {.num_blocks = cores}, input.data_ptr(), output.data_ptr(), static_cast<uint32_t>(input.size(1)));
+}
+
 static void register_apis(py::module_& m) {
+    m.def("_w2_aiv_probe", &w2_aiv_probe);
     m.def("_m2_prepare_inputs", &m2_prepare_inputs, py::arg("x"), py::arg("down"), py::arg("routed"),
           py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none(),
           py::arg("routes") = py::none(), py::arg("decode") = false);

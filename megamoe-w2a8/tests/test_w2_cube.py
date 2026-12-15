@@ -16,20 +16,20 @@ using namespace deep_gemm::mega_moe;
 
 template<unsigned V> void check() {
     using P = W2Policy<V>;
-    static_assert(P::producer == (V < 5 ? V : (V <= 16 ? 3 : (V >= 23 ? 11 : V - 12))));
+    static_assert(P::producer == (V < 5 ? V : (V <= 16 ? 3 : (V == 27 ? 12 : V >= 23 ? 11 : V - 12))));
     static_assert(P::overlap == (V >= 5 && V <= 16));
     static_assert(P::double_b == (V == 6 || (V >= 9 && V <= 16)));
     static_assert(P::compact == (V == 7 || (V >= 9 && V <= 16)));
     static_assert(P::two_sf == (V >= 8 && V <= 16));
-    static_assert(P::rotate_fix == (V == 11 || V == 16 || V >= 24));
-    static_assert(P::sparse_dispatch == (V == 12 || V == 16 || V >= 24));
-    static_assert(P::batch_reduce == (V == 13 || V == 16 || V >= 24));
-    static_assert(P::batch_send == (V == 14 || V == 16 || V >= 24));
-    static_assert(P::activation_table == (V >= 25));
+    static_assert(P::rotate_fix == (V == 11 || V == 16 || (V >= 24 && V <= 26)));
+    static_assert(P::sparse_dispatch == (V == 12 || V == 16 || (V >= 24 && V <= 26)));
+    static_assert(P::batch_reduce == (V == 13 || V == 16 || (V >= 24 && V <= 26)));
+    static_assert(P::batch_send == (V == 14 || V == 16 || (V >= 24 && V <= 26)));
+    static_assert(P::activation_table == (V >= 25 && V <= 26));
     static_assert(P::early_prefix == (V == 15 || V == 16));
     for (unsigned m = 0; m <= 4096; ++m) {
         assert(P::peer_return(m, true));
-        assert(P::peer_return(m, false) == ((V == 10 || V == 14 || V == 16 || V >= 24) && m >= 129 && m <= (V >= 24 ? 1024 : 256)));
+        assert(P::peer_return(m, false) == ((V == 10 || V == 14 || V == 16 || (V >= 24 && V <= 26)) && m >= 129 && m <= ((V >= 24 && V <= 26) ? 1024 : 256)));
     }
     constexpr unsigned tile = 256 * 256;
     constexpr unsigned sf_slots = P::two_sf ? 2 : 4;
@@ -83,7 +83,7 @@ int main() {
     check<0>(); check<1>(); check<2>(); check<3>(); check<4>(); check<5>();
     check<6>(); check<7>(); check<8>(); check<9>(); check<10>();
     check<11>(); check<12>(); check<13>(); check<14>(); check<15>(); check<16>();
-    check<17>(); check<18>(); check<19>(); check<20>(); check<21>(); check<22>(); check<23>(); check<24>(); check<25>(); check<26>();
+    check<17>(); check<18>(); check<19>(); check<20>(); check<21>(); check<22>(); check<23>(); check<24>(); check<25>(); check<26>(); check<27>();
 }
 '''
 

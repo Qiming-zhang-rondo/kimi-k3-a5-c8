@@ -84,7 +84,7 @@ def metrics(times):
                   'double': 'overlap', 'compact': 'overlap', 'scales': 'overlap',
                   'combo': 'overlap', 'peer': 'combo', 'fix': 'combo', 'dispatch': 'combo',
                   'reduce': 'combo', 'send': 'peer', 'early': 'combo', 'comm': 'peer',
-                  'pipe': 'unroll4', 'arith': 'bits', 'mask': 'bits', 'flow': 'mask', 'table': 'flow', 'wide': 'table'}.get(label.rsplit('_', 1)[0][3:])
+                  'pipe': 'unroll4', 'arith': 'bits', 'mask': 'bits', 'flow': 'mask', 'table': 'flow', 'wide': 'table', 'paired': 'mask'}.get(label.rsplit('_', 1)[0][3:])
         if parent and f'w2_{parent}_{mode}' in times:
             controls.append(f'w2_{parent}_{mode}')
         for base in controls:

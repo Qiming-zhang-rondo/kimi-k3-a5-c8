@@ -12,7 +12,7 @@ W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
 _W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
-                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide')
+                'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired')
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 _W4_FORMATS = ('fp8xfp4', 'fp8xfp4+fp8xfp4')
 
@@ -388,7 +388,9 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     'auto' selects 'mask' at M=1..64, 'table' at 65..511 and 'wide' at 512..1024 for
     MXFP2. An empty source also runs 'wide' to return other ranks' rows.
     Larger batches keep the original path. 'mask' folds the bit shifts
-    into integer coefficients. 'flow' also distributes sparse pulls,
+    into integer coefficients. 'paired' has the mask schedule and decodes
+    two MXFP2 codes per nibble pair before expanding to four FP8 vectors.
+    'flow' also distributes sparse pulls,
     rotates FIX buffers, and batches returns. 'table' adds a SiTUGLU
     activation lookup only for betas (10, 10). 'wide' batches up to eight
     return rows instead of four. 'base' preserves the
@@ -469,7 +471,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     # MegaMoE entry, after both branches have finished writing their views.
     async_routes = packed_decode and caller_stream is not None
     routes = None
-    fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide')
+    fused_routes = w2_variant in ('mask', 'flow', 'table', 'wide', 'paired')
     if fused_input_prepare and 1 <= m <= (1024 if fused_routes else 8):
         routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
     elif not async_routes:

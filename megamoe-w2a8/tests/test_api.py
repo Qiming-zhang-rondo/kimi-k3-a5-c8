@@ -246,7 +246,7 @@ class TestForward(unittest.TestCase):
 
     def test_variant_and_stage_boundaries(self):
         for index, name in enumerate(('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact',
-                                      'scales', 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide')):
+                                      'scales', 'combo', 'peer', 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired')):
             self.events.clear()
             def phase(label, live):
                 self.assertIsInstance(live[0], torch.Tensor)

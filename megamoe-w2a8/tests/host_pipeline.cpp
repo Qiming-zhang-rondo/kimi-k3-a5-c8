@@ -25,7 +25,7 @@ using vector_uint32_t = std::array<uint32_t,64>;
 constexpr int PAT_ALL = 1;
 int asc_create_mask_b8(int m) { return m; }
 int asc_create_mask_b16(int m) { assert(m==PAT_ALL); return 16; }
-static size_t aranges, shifts, word_loads, word_ands, word_muls, word_adds, gathers;
+static size_t aranges, shifts, word_loads, word_ands, word_muls, word_adds, word_scalar_adds, gathers;
 void asc_arange(vector_int8_t& v, int8_t start) {
     ++aranges;
     for (int i=0;i<256;++i) v[i]=static_cast<int8_t>(start+i);
@@ -63,6 +63,16 @@ void asc_shiftright_scalar(vector_uint16_t& d, const vector_uint16_t& v, int n, 
     ++shifts;
     for (int i=0;i<128;++i) d[i]=v[i]>>n;
 }
+void asc_shiftleft_scalar(vector_uint16_t& d, const vector_uint16_t& v, uint16_t n, int m) {
+    assert(m==16 && n<16);
+    ++shifts;
+    for (int i=0;i<128;++i) d[i]=unsigned(v[i])<<n;
+}
+void asc_shiftleft_scalar(vector_uint8_t& d, const vector_uint8_t& v, uint8_t n, int m) {
+    assert(m==PAT_ALL && n<8);
+    ++shifts;
+    for (int i=0;i<256;++i) d[i]=v[i]<<n;
+}
 void asc_and(vector_uint16_t& d, const vector_uint16_t& v, const vector_uint16_t& w, int m) {
     assert(m==16);
     ++word_ands;
@@ -80,6 +90,7 @@ void asc_add(vector_uint16_t& d, const vector_uint16_t& a, const vector_uint16_t
 }
 void asc_add_scalar(vector_uint16_t& d, const vector_uint16_t& v, uint16_t c, int m) {
     assert(m==16);
+    ++word_scalar_adds;
     for (int i=0;i<128;++i) d[i]=v[i]+c;
 }
 void asc_storealign_postupdate(uint16_t*& p, const vector_uint16_t& v, int n, int m) {
@@ -225,7 +236,17 @@ void check_decode_vfs() {
         verify(vf_unpack_w2_unroll<elements,layout::kInt2Lut,4>,int2_bytes);
         verify(vf_unpack_w2_bits<elements>,mxfp2_bytes);
         verify(vf_unpack_int2_bits<elements>,int2_bytes);
-        verify(vf_unpack_mxfp2_mask<elements>,mxfp2_bytes);
+        auto verify_mask=[&](auto decode,unsigned shift_count,unsigned and_count,
+                             unsigned mul_count,unsigned bias_count) {
+            word_loads=shifts=word_ands=word_muls=word_scalar_adds=word_adds=gathers=0;
+            verify(decode,mxfp2_bytes);
+            assert(word_loads==tile_bytes/256 && !word_adds && !gathers);
+            assert(shifts==word_loads*shift_count && word_ands==word_loads*and_count);
+            assert(word_muls==word_loads*mul_count && word_scalar_adds==word_loads*bias_count);
+        };
+        verify_mask(vf_unpack_mxfp2_mask<elements>,1,8,4,4);
+        verify_mask(vf_unpack_mxfp2_fast<elements>,3,6,2,4);
+        verify_mask(vf_unpack_mxfp2_fast2<elements>,3,6,2,2);
     }
 }
 
@@ -318,13 +339,13 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
         assert(loads==expected.size() && stores==loads && !l1_state);
         constexpr bool tables=(Variant>=1 && Variant<=6) || Variant==9;
         constexpr bool int2_bits=Variant==7 && Lut==layout::kInt2Lut;
-        constexpr bool bits=int2_bits || ((Variant==7 || Variant==10 || Variant==11) && Lut==layout::kMxFp2Lut);
+        constexpr bool bits=int2_bits || ((Variant==7 || Variant==10 || Variant==11 || Variant==12) && Lut==layout::kMxFp2Lut);
         constexpr unsigned unroll=Variant==5 ? 2 : (Variant==6 || Variant==9) ? 4 : 1;
         assert(aranges==(tables ? loads : 0) && shifts==loads*(tables ? 3 : (Variant==11 && bits ? 64 : 3*64)));
         assert(word_loads==(bits ? loads*64 : 0));
         assert(gathers==(bits ? 0 : loads*(256+(tables ? 3 : 0))));
-        assert(word_ands==word_loads*(int2_bits ? 12 : 8));
-        assert(word_muls==word_loads*(int2_bits ? 8 : 4));
+        assert(word_ands==word_loads*(int2_bits ? 12 : (Variant==12 ? 6 : 8)));
+        assert(word_muls==word_loads*(int2_bits ? 8 : (Variant==12 ? 2 : 4)));
         assert(word_adds==(int2_bits ? word_loads*4 : 0));
         assert(max_read_ahead==(loads ? unroll*256 : 0));
         assert(transfers==(grouped() ? loads/2 : loads));
@@ -373,5 +394,5 @@ int main() {
     layout::Weights weights{{raw.data(),nullptr},{raw.data()+64*12*256*384,nullptr},{},{}};
     run<0>(weights); run<1>(weights); run<2>(weights); run<3>(weights); run<4>(weights);
     run<5>(weights); run<6>(weights); run<7>(weights);
-    run<8>(weights); run<9>(weights); run<10>(weights); run<11>(weights);
+    run<8>(weights); run<9>(weights); run<10>(weights); run<11>(weights); run<12>(weights);
 }

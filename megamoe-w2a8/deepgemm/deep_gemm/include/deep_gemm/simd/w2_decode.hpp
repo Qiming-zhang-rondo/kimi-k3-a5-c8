@@ -192,4 +192,79 @@ __simd_vf__ inline void vf_unpack_mxfp2_mask(__ubuf__ uint8_t* src, __ubuf__ uin
     }
 }
 
+// Decode q0/q2 and q1/q3 in pairs. Each selected nibble holds a code c
+// in [0,3], so c * 5 duplicates its two bits without a carry. Bits 3
+// and 0 then contain exactly the sign and magnitude needed by E4M3.
+template <uint32_t kElements>
+__simd_vf__ inline void vf_unpack_mxfp2_fast(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t lanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    static_assert(lanes == 128 and kElements % (8 * lanes) == 0);
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t codes, low, high;
+    asc_duplicate_scalar(codes, uint16_t{0x3333});
+    asc_duplicate_scalar(low, uint16_t{0x0909});
+    asc_duplicate_scalar(high, uint16_t{0x9090});
+    auto sp = reinterpret_cast<__ubuf__ uint16_t*>(src);
+    auto dp = reinterpret_cast<__ubuf__ uint16_t*>(dst);
+    for (uint32_t i = 0; i < kElements / (8 * lanes); ++i) {
+        vector_uint16_t word, even, odd, v[4];
+        asc_loadalign_postupdate(word, sp, lanes);
+        asc_shiftright_scalar(odd, word, 2, mask);
+        asc_and(even, word, codes, mask);
+        asc_and(odd, odd, codes, mask);
+        asc_mul_scalar(even, even, uint16_t{5}, mask);
+        asc_mul_scalar(odd, odd, uint16_t{5}, mask);
+        asc_and(v[0], even, low, mask);
+        asc_and(v[1], odd, low, mask);
+        asc_and(v[2], even, high, mask);
+        asc_and(v[3], odd, high, mask);
+        asc_shiftleft_scalar(v[0], v[0], uint16_t{4}, mask);
+        asc_shiftleft_scalar(v[1], v[1], uint16_t{4}, mask);
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j)
+            asc_add_scalar(v[j], v[j], uint16_t{0x3030}, mask);
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j)
+            asc_storealign_postupdate(dp, v[j], lanes, mask);
+    }
+}
+
+// Apply the bias before splitting the pair. Each nibble is at most
+// 9 + 3 = 12. A byte-wide shift discards the partner nibble for free.
+template <uint32_t kElements>
+__simd_vf__ inline void vf_unpack_mxfp2_fast2(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t lanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    static_assert(lanes == 128 and kElements % (8 * lanes) == 0);
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    const auto bytes = asc_create_mask_b8(PAT_ALL);
+    vector_uint16_t codes, fields, high;
+    asc_duplicate_scalar(codes, uint16_t{0x3333});
+    asc_duplicate_scalar(fields, uint16_t{0x9999});
+    asc_duplicate_scalar(high, uint16_t{0xf0f0});
+    auto sp = reinterpret_cast<__ubuf__ uint16_t*>(src);
+    auto dp = reinterpret_cast<__ubuf__ uint16_t*>(dst);
+    for (uint32_t i = 0; i < kElements / (8 * lanes); ++i) {
+        vector_uint16_t word, even, odd, v[4];
+        asc_loadalign_postupdate(word, sp, lanes);
+        asc_shiftright_scalar(odd, word, 2, mask);
+        asc_and(even, word, codes, mask);
+        asc_and(odd, odd, codes, mask);
+        asc_mul_scalar(even, even, uint16_t{5}, mask);
+        asc_mul_scalar(odd, odd, uint16_t{5}, mask);
+        asc_and(even, even, fields, mask);
+        asc_and(odd, odd, fields, mask);
+        asc_add_scalar(even, even, uint16_t{0x3333}, mask);
+        asc_add_scalar(odd, odd, uint16_t{0x3333}, mask);
+        asc_shiftleft_scalar(reinterpret_cast<vector_uint8_t&>(v[0]),
+                             reinterpret_cast<vector_uint8_t&>(even), uint8_t{4}, bytes);
+        asc_shiftleft_scalar(reinterpret_cast<vector_uint8_t&>(v[1]),
+                             reinterpret_cast<vector_uint8_t&>(odd), uint8_t{4}, bytes);
+        asc_and(v[2], even, high, mask);
+        asc_and(v[3], odd, high, mask);
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j)
+            asc_storealign_postupdate(dp, v[j], lanes, mask);
+    }
+}
+
 } // namespace deep_gemm::mega_moe

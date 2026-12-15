@@ -13,8 +13,8 @@ case "$task" in
   int2_5120) exec "$py" tests/int2_5120.py "$@" ;;
   compile) exec bash tests/compile_probe.sh "$root/deepgemm" "$root/.run/offline" ;;
   cpu) export TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"; exec "$py" -m unittest discover -s tests -v "$@" ;;
-  build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
-  *) echo 'Usage: bash run.sh [cpu|compile|build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
+  aiv|aivprof|build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|aiv|aivprof|build|hccl|smoke|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -76,6 +76,19 @@ fi
 if [[ "$task" == build ]]; then
     echo "Host extension built. JIT compilation takes place on the first EP8 call."
     exit 0
+fi
+if [[ "$task" == aivprof ]]; then
+    umask 077
+    out="results/aivprof-$(date +%Y%m%d-%H%M%S)-$$"
+    mkdir "$out"
+    msprof op --aic-metrics=PipeUtilization,MemoryUB,Memory,ResourceConflictRatio,L2Cache \
+        --output="$out" --launch-count=1 "$py" tests/aiv_probe.py --profile "$@"
+    "$py" tests/aiv_counters.py "$out" --output "$out/summary.json"
+    echo "Local profiles in $out. Share only the reviewed summary.json."
+    exit 0
+fi
+if [[ "$task" == aiv ]]; then
+    exec "$py" tests/aiv_probe.py "$@"
 fi
 # Configure the device NIC before the first torch_npu import. All torchrun
 # workers inherit one policy. Preserve an explicit site-assigned port range.
