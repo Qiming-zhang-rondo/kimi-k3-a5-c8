@@ -28,9 +28,9 @@ def trace_spec():
     return dict(slots=slots, mode=mode)
 
 
-def validate(cores, variant):
-    if len(cores) != 8 or any(len(rank) != 32 for rank in cores):
-        raise ValueError('Expected eight ranks with 32 cores each')
+def validate(cores, variant, *, ranks=8):
+    if ranks not in (1, 8) or len(cores) != ranks or any(len(rank) != 32 for rank in cores):
+        raise ValueError(f'Expected {ranks} ranks with 32 cores each')
     for rank, block in enumerate(cores):
         for core, row in enumerate(block):
             if len(row) != 32 or row[31] != MAGIC:
@@ -195,7 +195,7 @@ def run(args):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--w2-variant', choices=('paired', 'mul4', 'twice4', 'zip4'), default=VARIANT['w2'])
+    parser.add_argument('--w2-variant', choices=('paired', 'mul4', 'twice4', 'zip4', 'zipi', 'zipflow'), default=VARIANT['w2'])
     parser.add_argument('--sizes', type=int, nargs='+', default=[2, 4, 8])
     parser.add_argument('--patterns', nargs='+', choices=('uniform', 'hot', 'sparse', 'zero'), default=['uniform'])
     parser.add_argument('--seeds', type=int, nargs='+', default=[127])

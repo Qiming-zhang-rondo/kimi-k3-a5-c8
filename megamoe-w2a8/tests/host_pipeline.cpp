@@ -104,9 +104,11 @@ void asc_add_scalar(vector_uint16_t& d, const vector_uint16_t& v, uint16_t c, in
     for (int i=0;i<128;++i) d[i]=v[i]+c;
 }
 void asc_storealign_postupdate(uint16_t*& p, const vector_uint16_t& v, int n, int m) {
-    assert(m==16 && n==128);
-    deep_gemm::mega_moe::check_vf_write(reinterpret_cast<uint8_t*>(p),2*n);
-    memcpy(p,v.data(),2*n); p+=n;
+    // The mask always stores one 256-byte vector. n is the pointer
+    // increment in uint16_t elements, including a possible NZ slot gap.
+    assert(m==16 && (n==128 || n==256));
+    deep_gemm::mega_moe::check_vf_write(reinterpret_cast<uint8_t*>(p),sizeof(v));
+    memcpy(p,v.data(),sizeof(v)); p+=n;
 }
 #include <deep_gemm/simd/w2_decode.hpp>
 #include <deep_gemm/scheduler/mega_moe.hpp>
@@ -152,7 +154,8 @@ size_t loads, reads, writes, stores, transfers, max_read_ahead;
 unsigned variant, l1_state;
 bool grouped() { return variant>=2 && variant<=4; }
 bool fifo() { return variant>=8 && variant<=10; }
-bool mul_decode() { return variant==16 || variant==17 || variant==18; }
+bool zip_decode() { return variant==18 || variant==19; }
+bool mul_decode() { return variant==16 || variant==17 || zip_decode(); }
 size_t nz_slots() { return variant==14 ? 3 : 2; }
 size_t packed_slots() { return grouped() ? 6 : fifo() ? 4 : 3; }
 constexpr uint8_t int2_bytes[] = {0,0x38,0xc0,0xb8};
@@ -162,10 +165,10 @@ constexpr uint32_t tile_bytes=BLOCK_N*BLOCK_K/4;
 // Independent bit selectors for the multiply encoding. Two pairs from a
 // byte land in opposite tile halves for mul, or adjacent vectors for zip4.
 void check_mul_tile(const uint8_t* src, const uint8_t* dst) {
-    const unsigned stride=variant==18 ? 256 : 2*tile_bytes;
+    const unsigned stride=zip_decode() ? 256 : 2*tile_bytes;
     for(unsigned i=0;i<tile_bytes;++i) {
         const unsigned x=src[i], y=x+(x<<2);
-        const unsigned pos=variant==18 ? 512*(i/128)+2*(i%128) : 2*i;
+        const unsigned pos=zip_decode() ? 512*(i/128)+2*(i%128) : 2*i;
         assert(dst[pos]          == mxfp2_bytes[((x>>2)&1)|((x>>4)&2)]);
         assert(dst[pos+1]        == mxfp2_bytes[(x&1)|((x>>2)&2)]);
         assert(dst[pos+stride]   == mxfp2_bytes[((x>>4)&1)|((x>>6)&2)]);
@@ -207,7 +210,7 @@ void check_vf_read(uint8_t* p, int n) {
         const auto slot=stores%slots;
         assert(n==128 && upsample_loads/per_tile==stores && stores<loads);
         assert(p==ub+slot*tile_bytes+(upsample_loads*128)%scan_bytes);
-        if (variant==18) assert(writes==upsample_loads/4*2048);
+        if (zip_decode()) assert(writes==upsample_loads/4*2048);
         assert(!credits[PIPE_MTE2][PIPE_V][slot] && !credits[PIPE_V][PIPE_MTE2][slot]);
         if ((upsample_loads+1)%per_tile==0) reads+=tile_bytes;
         return;
@@ -227,14 +230,15 @@ void check_vf_write(uint8_t* p, int n) {
         const auto slot=stores%nz_slots();
         const auto within=writes%(4*tile_bytes);
         const auto half=2*tile_bytes*refresh_quarters/4;
-        const auto offset=variant==18 ? within : variant==17 ? (within/half)*2*tile_bytes+within%half :
+        const auto offset=zip_decode() ? within : variant==17 ? (within/half)*2*tile_bytes+within%half :
                              (within/512)*256+(within/256%2)*2*tile_bytes;
         assert(n==256 && writes/(4*tile_bytes)==stores);
         // zip4 loads four registers and emits eight consecutive vectors.
-        if (variant==18) assert(upsample_loads==(writes/2048+1)*4);
+        if (zip_decode()) assert(upsample_loads==(writes/2048+1)*4);
         else assert(upsample_loads==writes/(variant==17 ? 256 : 512)+1);
         assert(!credits[PIPE_MTE3][PIPE_V][slot] && !credits[PIPE_V][PIPE_MTE3][slot]);
-        assert(p==base+slot*4*tile_bytes+offset);
+        const auto addr=variant==19 ? slot*256+2*offset : slot*4*tile_bytes+offset;
+        assert(p==base+addr);
         writes+=n;
         return;
     }
@@ -245,11 +249,21 @@ template<Pipe,int> void wait_intra_block(int e,uint32_t slot) {
     assert(e==kL1BEmpty && slot==stores%3 && l1_state==0);
     l1_state=1;
 }
-void asc_copy_ub2l1(uint8_t* out, uint8_t* in, int k, int n, int ds, int ss) {
-    assert(k==8 && n==256 && !ds && !ss && out==l1+(3+stores%3)*65536);
+void asc_copy_ub2l1(uint8_t* out, uint8_t* in, int k, int n, int src_gap, int dst_gap) {
+    assert(out==l1+(3+stores%3)*65536);
     assert(l1_state==1 && stores<loads && reads==(stores+1)*tile_bytes && writes==4*reads);
-    assert(in==ub+packed_slots()*tile_bytes+(stores%nz_slots())*65536);
     l1_state=2;
+    if(variant==19) {
+        // Both burst length and gaps are in units of 32 bytes.
+        assert(k==256 && n==8 && src_gap==8 && dst_gap==0);
+        assert(in==ub+3*tile_bytes+(stores%2)*256);
+        for(int row=0;row<k;++row)
+            memcpy(out+row*(n+dst_gap)*32,in+row*(n+src_gap)*32,n*32);
+        check_mul_tile(expected.at(stores),out);
+        return;
+    }
+    assert(k==8 && n==256 && !src_gap && !dst_gap);
+    assert(in==ub+packed_slots()*tile_bytes+(stores%nz_slots())*65536);
     if(mul_decode()) {
         check_mul_tile(expected[stores],in);
         return;
@@ -265,6 +279,34 @@ template<Pipe,int> void notify_intra_block(int e,uint32_t slot) {
     ++stores;
 }
 #include "producer.inc"
+
+// Exercise both interleaved slots together. Use distinct packed bytes and
+// verify that writing slot 1 preserves every previously written slot 0 byte.
+void check_interleaved_zip() {
+    constexpr unsigned elements=4*tile_bytes;
+    auto dst=ub+3*tile_bytes;
+    variant=19;
+    loads=2;
+    stores=reads=writes=upsample_loads=0;
+    for(unsigned i=0;i<tile_bytes;++i) ub[tile_bytes+i]=ub[i]^0xff;
+    memset(dst-256,0xa5,2*elements+512);
+    std::array<uint8_t,elements> dense{};
+    for(unsigned z=0;z<2;++z) {
+        vf_unpack_mxfp2_zip4<elements,true>(ub+z*tile_bytes,dst+z*256);
+        assert(upsample_loads==(z+1)*128 && reads==(z+1)*tile_bytes && writes==(z+1)*elements);
+        for(int i=0;i<256;++i)
+            assert(dst[i-256]==0xa5 && dst[2*elements+i]==0xa5);
+        for(unsigned slot=0;slot<2;++slot) {
+            for(unsigned i=0;i<elements;++i)
+                dense[i]=dst[(i/256*2+slot)*256+i%256];
+            if(slot<=z) check_mul_tile(ub+slot*tile_bytes,dense.data());
+            else for(auto b:dense) assert(b==0xa5);
+        }
+        ++stores;
+    }
+    loads=1;
+    stores=0;
+}
 
 // Exercise the standalone SIMD functions independently of the producer.
 // An odd multiplier permutes all 65536 adjacent byte pairs across eight tiles.
@@ -337,6 +379,7 @@ void check_decode_vfs() {
         partial.template operator()<2>();
         partial.template operator()<3>();
         refresh_quarters=4;
+        check_interleaved_zip();
         variant=0;
     }
 }
@@ -396,6 +439,7 @@ static_assert(projected_layout(5120,257,142));
 // GLM uses ordinary SwiGLU, with one FP8 shared expert on the original
 // input. Its ninth BF16 return slot is reduced by the kernel itself.
 constexpr layout::Workspace glm{{8,160,1,4096,8,5120,1536,false,false,false,false,false,layout::kMxFp2Lut}};
+constexpr layout::Workspace glm_local{{1,20,1,4096,8,5120,1536,false,false,false,false,false,layout::kMxFp2Lut}};
 constexpr bool regular_layout(bool w8_mode, uint32_t lut) {
     const layout::Workspace ws{{8,160,1,4096,8,5120,1536,false,false,false,w8_mode,false,lut}};
     const auto& c=ws.config;
@@ -413,13 +457,18 @@ constexpr bool regular_layout(bool w8_mode, uint32_t lut) {
 static_assert(regular_layout(false,layout::kMxFp2Lut) && regular_layout(false,0) && regular_layout(true,0));
 static_assert(W2Policy<41>::producer==18 && !W2Policy<41>::balance_tail && !W2Policy<41>::front_waves);
 static_assert(!W2Policy<41>::split && !W2Policy<41>::overlap && !W2Policy<41>::rotate_fix);
+static_assert(W2Policy<42>::producer==19 && !W2Policy<42>::balance_tail && !W2Policy<42>::front_waves);
+static_assert(!W2Policy<42>::split && !W2Policy<42>::overlap && !W2Policy<42>::rotate_fix);
+static_assert(!W2Policy<42>::sparse_regular && W2Policy<43>::sparse_regular && W2Policy<43>::sparse_dispatch);
+static_assert(W2Policy<43>::producer==19 && !W2Policy<43>::balance_tail && !W2Policy<43>::front_waves);
 
-template<bool Balance, uint32_t Lut, uint32_t Variant, uint32_t FrontWaves=0, bool Regular=false>
+template<bool Balance, uint32_t Lut, uint32_t Variant, uint32_t FrontWaves=0, bool Regular=false, bool Local=false>
 void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights& weights) {
-    constexpr bool mul=Variant==16 || Variant==17 || Variant==18;
+    constexpr bool mul=Variant==16 || Variant==17 || Variant==18 || Variant==19;
     static_assert(!mul || Lut==layout::kMxFp2Lut);
     static constexpr layout::Workspace wide{{8,512,1,4096,12,1536,1536,false,false,false,false,true,Lut,5120}};
-    constexpr auto& ws = Regular ? glm : (mul || FrontWaves) ? wide : w2<Lut>;
+    static_assert(!Local || Regular);
+    constexpr auto& ws = Local ? glm_local : Regular ? glm : (mul || FrontWaves) ? wide : w2<Lut>;
     constexpr unsigned experts=Regular ? 20 : 64;
     assert(rows.size()==experts);
     variant=Variant;
@@ -428,7 +477,7 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
     std::vector<uint32_t> owners;
     for(uint32_t e=0;e<experts;++e) {
         const uint32_t count=rows[e];
-        *ws.expert_src_m_end.get_ptr(metadata.data(), e*ws.config.src_m_end_gm_stride+7)=count;
+        *ws.expert_src_m_end.get_ptr(metadata.data(), e*ws.config.src_m_end_gm_stride+ws.config.num_ranks-1)=count;
         owners.insert(owners.end(), (count+255)/256, e);
     }
     size_t count=0;
@@ -559,5 +608,12 @@ int main() {
         check<false,layout::kMxFp2Lut,W2Policy<32>::producer,0,true>(m,rows,regular);
         check<false,layout::kMxFp2Lut,W2Policy<33>::producer,0,true>(m,rows,regular);
         check<false,layout::kMxFp2Lut,W2Policy<41>::producer,0,true>(m,rows,regular);
+        check<false,layout::kMxFp2Lut,W2Policy<42>::producer,0,true>(m,rows,regular);
+        // zipflow uses the same producer. Exercise its single-rank metadata
+        // stride with eight unique routes per token across 20 local experts.
+        if(m==8) {
+            for(unsigned e=0;e<20;++e) rows[e]=3+(e<4);
+            check<false,layout::kMxFp2Lut,W2Policy<43>::producer,0,true,true>(m,rows,regular);
+        }
     }
 }

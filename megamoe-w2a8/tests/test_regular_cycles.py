@@ -122,6 +122,11 @@ class TestRegularCycles(unittest.TestCase):
 
     def test_all_ranks_and_cores_checked(self):
         cycles.validate(trace(), 'w2')
+        cycles.validate(trace()[:1], 'zipi', ranks=1)
+        with self.assertRaises(ValueError):
+            cycles.validate(trace(), 'zipi', ranks=1)
+        with self.assertRaises(ValueError):
+            cycles.validate(trace()[:1], 'zipi')
         for index, bad in ((31, 0), (20, 57), (6, 0), (7, 0)):
             data = trace()
             data[-1][-1][index] = bad

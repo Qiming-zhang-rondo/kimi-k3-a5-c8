@@ -13,9 +13,10 @@ MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
 _FRONT_VARIANTS = ('front2', 'front3', 'push8', 'direct8', 'frontpipe256')
 _MUL_VARIANTS = ('mul4', 'twice4', 'mul4_balance', 'twice4_balance')
+_ZIP_VARIANTS = ('zip4', 'zipi', 'zipflow')
 _W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
                 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance',
-                *_MUL_VARIANTS, *_FRONT_VARIANTS, 'zip4')
+                *_MUL_VARIANTS, *_FRONT_VARIANTS, *_ZIP_VARIANTS)
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 _W4_FORMATS = ('fp8xfp4', 'fp8xfp4+fp8xfp4')
 
@@ -25,8 +26,8 @@ BLOCK_N = _C._mega_moe_block_n
 def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     # A local choice only. The collective template, route metadata and final
     # retirement handshake are identical across all automatic choices.
-    if variant == 'zip4':
-        raise ValueError('zip4 requires regular MXFP2 without M2 projection')
+    if variant in _ZIP_VARIANTS:
+        raise ValueError(f'{variant} requires regular MXFP2 without M2 projection')
     if variant in _FRONT_VARIANTS:
         limit = 8 if variant in ('front2', 'front3', 'frontpipe256') else 2
         if mma_type != MXFP2_W2A8 or model_hidden != 5120 or not 0 <= rows <= limit or burst:
@@ -64,11 +65,11 @@ def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
 def _check_w2_layout(variant, l1, l2):
     # All layouts have equal byte counts and scales. Disambiguate the tiles
     # before enqueueing projections. The native boundary checks exact sizes.
-    tile = (128, 128) if variant == 'zip4' else (64, 256) if variant in _MUL_VARIANTS else None
+    tile = (128, 128) if variant in _ZIP_VARIANTS else (64, 256) if variant in _MUL_VARIANTS else None
     for pair in (l1, l2):
         if tile is not None:
             if not pair or pair[0].ndim != 5 or pair[0].shape[-2:] != tile:
-                layout = 'zip4' if variant == 'zip4' else 'mul'
+                layout = 'zip4' if variant in _ZIP_VARIANTS else 'mul'
                 raise ValueError(f"{variant} requires both weights packed with layout='{layout}'")
         elif pair and pair[0].ndim == 5:
             raise ValueError(f"{variant} requires both weights packed with layout='striped'")
@@ -134,7 +135,7 @@ class SymmBuffer:
     K32 UE8M0 scales, E4M3 inputs, one W8A8 shared expert and EP8 with
     explicit low_latency=True. Packed uint8 does not identify its codebook.
     In addition to projected M2, MXFP2 supports regular 5120/1536 SwiGLU
-    with 160 experts, Top-8, one shared expert and paired, mul4, twice4 or zip4 decoding.
+    with 160 experts, Top-8, one shared expert and paired, mul4, twice4, zip4, zipi or zipflow decoding.
     Set hidden=5120 and leave the M2-only model_hidden at its default.
     The M2 projected layer uses one shared expert and defaults to SiTUGLU.
     Other buffer configurations default to SwiGLU.
@@ -371,14 +372,14 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Regular MXFP2 defaults to paired decoding with striped weights. Pass
     `weight_format='mxfp2'` to `transform_w2a8_weights` for both routed layers.
-    Use `layout='mul'` for mul4 or twice4 and `layout='zip4'` for regular-only zip4.
+    Use `layout='mul'` for mul4 or twice4 and `layout='zip4'` for regular-only zip4, zipi and zipflow.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     if not sym_buffer.m2_projected and sym_buffer.mma_type in _W2_FORMATS:
-        if (sym_buffer.mma_type != MXFP2_W2A8 or w2_variant not in ('auto', 'paired', 'mul4', 'twice4', 'zip4') or
+        if (sym_buffer.mma_type != MXFP2_W2A8 or w2_variant not in ('auto', 'paired', 'mul4', 'twice4', *_ZIP_VARIANTS) or
                 w2_return_burst or low_latency is not True or y.size(0) > 4096 or
                 (activation or sym_buffer.activation) != 'swiglu'):
-            raise ValueError('Regular W2 requires MXFP2, paired/mul4/twice4/zip4, SwiGLU, M<=4096 and explicit low_latency=True')
+            raise ValueError('Regular W2 requires MXFP2, paired/mul4/twice4/zip4/zipi/zipflow, SwiGLU, M<=4096 and explicit low_latency=True')
         if w2_variant == 'auto':
             w2_variant = 'paired'
     else:

@@ -16,6 +16,7 @@ CHECK = r'''
 #include <cassert>
 #include <vector>
 #include <deep_gemm/layout/w2_stages.hpp>
+#include <deep_gemm/layout/w2_policy.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 using std::min;
 using deep_gemm::mega_moe::layout::ceil_div;
@@ -42,9 +43,9 @@ auto buffer=memory.data();
 template<bool kExpertPrefix> unsigned metadata(unsigned expert_idx) {
     return /* METADATA */;
 }
-template<bool kBalanceDecodeRows> void check(unsigned num_tokens, const Rows& rows) {
+template<bool kBalanceDecodeRows, unsigned kW2Variant=0> void check(unsigned num_tokens, const Rows& rows) {
     constexpr bool kLowLatency=true, kEarlyPrefix=true;
-    constexpr unsigned shards=kBalanceDecodeRows ? 1 : layout::kNumProgressShards;
+    constexpr unsigned shards=(kBalanceDecodeRows || kW2Variant==43) ? 1 : layout::kNumProgressShards;
     const unsigned num_shared_m_blocks=ceil_div(num_tokens,BLOCK_M);
     unsigned num_routed_m_blocks=0;
     Rows ends{};
@@ -54,7 +55,7 @@ template<bool kBalanceDecodeRows> void check(unsigned num_tokens, const Rows& ro
         ends[e]=num_routed_m_blocks;
     }
     // SPARSE
-    assert(sparse_return==(num_tokens<=3 && num_routed_m_blocks<=48));
+    assert(sparse_return==((kW2Variant==43 || (kBalanceDecodeRows && num_tokens<=3)) && num_routed_m_blocks<=48));
     const unsigned cut=Early::cut(num_routed_m_blocks,sparse_return);
     std::vector<std::array<unsigned,shards>> counts(num_routed_m_blocks+1);
     for (unsigned core_idx=0;core_idx<kNumAICores;++core_idx) {
@@ -125,6 +126,7 @@ void run() {
         std::fill_n(rows.begin(),blocks,1u);
         // An empty local input may still have work from other ranks.
         for (unsigned m:{0,1,2,3,4,64}) check<true>(m,rows);
+        for (unsigned m:{0,2,4,8,65,256}) { check<false,42>(m,rows); check<false,43>(m,rows); }
         for (unsigned m:{65,128,129,256,257,4096}) check<false>(m,rows);
     }
     Rows hot{};

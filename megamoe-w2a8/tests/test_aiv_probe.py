@@ -56,6 +56,29 @@ class TestAivProbe(unittest.TestCase):
                 expected = expected.reshape(TILE)
                 self.assertTrue(torch.equal(reference(src, d, stage), expected.expand(CORES, -1)), (d, stage))
 
+    def test_zipi_stage_selection_and_samples(self):
+        stages = ['decode', 'decode_write', 'credits', 'l0', 'l0_resident']
+        self.assertEqual(DECODERS[11], 'zipi')
+        self.assertEqual([STAGES.index(s) for s in stages], [1, 4, 6, 10, 11])
+        self.assertEqual(parse_args(['--decoders', 'zipi']).stages, stages)
+        parse_args(['--decoders', 'zip4', 'zipi', 'twice4', 'w4', '--stages', *stages])
+        for stage in set(STAGES) - set(stages):
+            with self.subTest(stage=stage), self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                parse_args(['--decoders', 'zipi', '--stages', 'l0', stage])
+
+        # A different sequence per core and tile catches lane, stripe and
+        # resident-slot mistakes. Every 16 KiB tile contains all byte values.
+        lanes = torch.arange(2 * CORES * 6).byte().reshape(2, CORES, 6, 1)
+        src = lanes + torch.arange(TILE // 4).byte()
+        for stage, tile in zip(stages, [src[0, :, 0], src[0, :, 0], src[-1, :, 5], src[-1, :, 5], src[0, :, 2]]):
+            x = tile.int().reshape(CORES, -1, 128) * 257
+            pairs = []
+            for factor in (0x0c04, 0x0901):
+                v = ((x * factor) & 0x9090) + 0x3030
+                pairs.append(torch.stack((v & 255, v >> 8), -1).byte())
+            expected = torch.stack(pairs, 2).reshape(CORES, TILE)
+            self.assertTrue(torch.equal(reference(src, 'zipi', stage), expected), stage)
+
     def test_dual_owners_and_last_ub_samples(self):
         for n in (6, 12, 90):
             credits = {(b % 2, b) for b in range(3)}

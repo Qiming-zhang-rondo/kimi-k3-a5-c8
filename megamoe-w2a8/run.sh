@@ -9,19 +9,19 @@ py="${PYTHON:-python3}"
 py="$("$py" -c 'import sys; print(sys.executable)')"
 task="${1:-smoke}"
 if (( $# )); then shift; fi
-if [[ -f regular_trace.json && ! "$task" =~ ^(cycles|build|compile|cpu)$ ]]; then
-    echo 'Diagnostic tree. Run cycles here and use a clean build for layer timing.' >&2
+if [[ -f regular_trace.json && ! "$task" =~ ^(cycles|localcycles|build|compile|cpu)$ ]]; then
+    echo 'Diagnostic tree. Run cycles or localcycles here and use a clean build for layer timing.' >&2
     exit 2
 fi
 case "$task" in
   int2_5120) exec "$py" tests/int2_5120.py "$@" ;;
   compile) exec bash tests/compile_probe.sh "$root/deepgemm" "$root/.run/offline" ;;
   cpu) export TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"; exec "$py" -m unittest discover -s tests -v "$@" ;;
-  cycles)
+  cycles|localcycles)
     [[ -f regular_trace.json ]] || { echo 'Run tests/regular_trace_build.py to create a separate diagnostic tree first.' >&2; exit 2; }
     ;;
-  prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
-  *) echo 'Usage: bash run.sh [cpu|compile|prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|cycles|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
+  prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|localmoe|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|localmoe|localcycles|cycles|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -105,6 +105,12 @@ if [[ "$task" == prepare ]]; then
 fi
 if [[ "$task" == regularprep ]]; then
     exec "$py" tests/regular_prepare_probe.py "$@"
+fi
+if [[ "$task" == localcycles ]]; then
+    exec "$py" tests/regular_local.py --cycles --repeats 1 --variants w4 zip4 zipi zipflow "$@"
+fi
+if [[ "$task" == localmoe ]]; then
+    exec "$py" tests/regular_local.py "$@"
 fi
 if [[ "$task" == aiv ]]; then
     exec "$py" tests/aiv_probe.py "$@"

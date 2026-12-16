@@ -403,7 +403,7 @@ __simd_vf__ inline void vf_unpack_mxfp2_mul(__ubuf__ uint8_t* src, __ubuf__ uint
 // The zip4 layout groups adjacent NZ vectors rather than opposite tile
 // halves. Keep four independent 128-byte loads live. Each register feeds
 // both products, then retires to two consecutive 256-byte stores.
-template <uint32_t kElements>
+template <uint32_t kElements, bool Interleave = false>
 __simd_vf__ inline void vf_unpack_mxfp2_zip4(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
     constexpr uint32_t n = sizeof(vector_int8_t) / 2, unroll = 4;
     static_assert(n == 128 and kElements % (4 * n * unroll) == 0);
@@ -424,7 +424,7 @@ __simd_vf__ inline void vf_unpack_mxfp2_zip4(__ubuf__ uint8_t* src, __ubuf__ uin
             asc_mul_scalar(v, reinterpret_cast<vector_uint16_t&>(x[j / 2]), factor, mask);
             asc_and(v, v, fields, mask);
             asc_add_scalar(v, v, uint16_t{0x3030}, mask);
-            asc_storealign_postupdate(out, v, n, mask);
+            asc_storealign_postupdate(out, v, Interleave ? 2 * n : n, mask);
         }
     }
 }

@@ -40,6 +40,9 @@ if arch.isdigit():
 if not re.fullmatch(r"dav-\d+", arch):
     sys.exit("W2_PROBE_ARCH must look like dav-3510.")
 regular = os.getenv("W2_PROBE_REGULAR") == "1"
+ep = int(os.getenv("W2_PROBE_EP", "8"))
+if ep not in (1, 8) or (ep == 1 and not regular):
+    sys.exit("Choose EP8 or regular EP1 with W2_PROBE_REGULAR=1")
 model_hidden = int(os.getenv("W2_PROBE_MODEL_HIDDEN", "3072"))
 if regular and model_hidden != 3072:
     sys.exit("Leave the M2-only model_hidden at its default for regular EP8.")
@@ -52,8 +55,8 @@ if capacity < 129 or 8 * capacity * 12 >= 1 << 24:
 def ceil_div(a, b):
     return (a + b - 1) // b
 topk, local_experts = (8, 20) if regular else (12, 64)
-normal = ceil_div(8 * capacity * topk, 256)
-ll = ceil_div(8 * min(capacity, 4096) * topk, 128)
+normal = ceil_div(ep * capacity * topk, 256)
+ll = ceil_div(ep * min(capacity, 4096) * topk, 128)
 progress = max(normal, ll) + local_experts + ceil_div(capacity, 256)
 emit = os.getenv("W2_PROBE_EMIT_ONLY") == "1"
 out.mkdir(parents=True, exist_ok=True)
@@ -132,13 +135,13 @@ variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "comp
             "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith",
             "mask", "flow", "table", "wide", "paired", "hybrid", "mask3", "hybrid8", *small_5120)
 if regular:
-    variants += ("zip4",)  # ID 41, only supported by the regular MXFP2 pipeline.
+    variants += ("zip4", "zipi", "zipflow")  # IDs 41..43, only supported by the regular MXFP2 pipeline.
 choices = ("paired", "w4", "w8") if regular else (*variants, "burst", "w4", "w8")
 selected = os.getenv("W2_PROBE_VARIANTS", ",".join(choices)).split(",")
 if regular:
-    meta.update(regular=True, hidden=5120, num_topk=8, num_experts=160, activation="swiglu")
-    if not set(selected) <= set(choices) | {"mul4", "twice4", "zip4"}:
-        sys.exit("Regular EP8 probes support paired, mul4, twice4, zip4, w4 and w8")
+    meta.update(regular=True, ep=ep, hidden=5120, num_topk=8, num_experts=ep * 20, activation="swiglu")
+    if not set(selected) <= set(choices) | {"mul4", "twice4", "zip4", "zipi", "zipflow"}:
+        sys.exit("Regular EP8 and EP1 probes support paired, mul4, twice4, zip4, zipi, zipflow, w4 and w8")
 if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst", "w4", "w8"}:
     sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")
 if not regular and model_hidden != 5120 and "W2_PROBE_VARIANTS" in os.environ:
@@ -170,7 +173,7 @@ for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), select
             m <= 64, 64 < m <= (1024 if name in ("flow", "table", "wide") else 256 if name in ("peer", "send", "comm") else 128), lut, burst, variant, model_hidden]
     if regular:
         # The regular templates have no M-dependent predicates.
-        args = [8, 160, 1, capacity, 8, 5120, 1536, True, progress, "bfloat16_t",
+        args = [ep, ep * 20, 1, capacity, 8, 5120, 1536, True, progress, "bfloat16_t",
                 False, False, False, False, False, False, False, name == "w8", False, False,
                 False, False, lut, False, variant, model_hidden]
     source = template.format(*(str(v).lower() for v in args))

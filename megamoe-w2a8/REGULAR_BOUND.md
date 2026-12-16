@@ -2,7 +2,50 @@
 
 适用于 GLM-4.5 专家形状，H=5120、I=1536、Top-8、160 个路由专家、1 个 W8 共享专家。这里只讨论常规路径，输入不经过 M2 投影。权重接入见 [REGULAR_AIV0.md](REGULAR_AIV0.md)。
 
-**现有整层基准保留 `twice4`。候选 `zip4`、融合输入准备和调度改动均需显式启用。** 上次 EP8 整层 P50 的 W2 相对 W4 降幅为 −0.90%，另 5 颗种子为 −0.83%。下面新增的设备测量均为单卡，尚未更新这两个数字。
+**现有整层基准保留 `twice4`。候选 `zip4`、`zipi`、`zipflow`、融合输入准备和调度改动均需显式启用。** 上次 EP8 整层 P50 的 W2 相对 W4 降幅为 −0.90%，另 5 颗种子为 −0.83%。下面新增的设备测量均为单卡，尚未更新这两个数字。
+
+## 单卡新增对照
+
+### 只改 UB 排布
+
+`zipi` 与 `zip4` 共用 `layout="zip4"` 和 K32 scale。两个 64 KiB 的 NZ 槽原先前后相接，现在每 256 字节交错一次。AIV0 每次写一条向量后跨过另一个槽。MTE3 读 256 字节、跳 256 字节，在 L1B 中还原连续的 64 KiB。三个 16 KiB 压缩槽、两个展开槽共占 176 KiB，L1 容量和事件协议不变。已经打包为 `zip4` 的模型只需改 `w2_variant="zipi"`。
+
+| 950DT 单卡筛选，P50 ns/块 | 解码并写 L1 | 完整 B 供给到 L0 |
+|---|---:|---:|
+| W4A8 | 387.84 | 388.84 |
+| W2 zip4 | 387.59 | 389.57 |
+| W2 只将搬运粒度改为 256 B | 387.62 | 388.95 |
+| W2 按 512 B 交错 | 387.44 | 389.08 |
+| W2 按 256 B 交错，zipi | 327.79 | 335.77 |
+
+单卡 32 个 AIV0，72/180 块，72 个样本，5 次回放。每块仍写完整 64 KiB。另一轮 36/90 块，48 个样本，zip4 和 zipi 分别为 389.79 和 335.01 ns。两次都能复现降幅。搬运粒度对照说明排布起关键作用。探针只覆盖权重生产、握手和 L0 读取，不含 MMAD、共享专家和 AIV1 工作，不能直接外推整层降幅。
+
+`zipflow` 在 `zipi` 上再调整 AIV1。每个路由块轮换首行所属核，仅持有有效行的核发布分发完成，AIC 按实际参与核数等待。回传使用相同的行归属，最多 64 个路由块且没有环形复用时，用位图跳过空块。进度计数改用单个分片。它是独立实验，默认路径没有切换。EP8 的空卡、热点和稀疏路由需要另测。
+
+### 单卡本地整层
+
+`localmoe` 只需一张已分配的空闲 NPU。在单卡可见环境中运行，默认设备号 0 指该进程的逻辑设备。它使用 20 个本地路由专家、Top-8、一个共享专家，包含 BF16 输入量化、路由复制、本地 Dispatch、两段 GEMM、SwiGLU 和 Combine。每组固定输入和等值权重，使用独立准备的 W8 路径核对 BF16 输出和路由计数。更新输入、还原输入后各回放检查，轮换捕图和计时顺序。无 HCCL 初始化，不能测跨卡等待、EP8 最慢卡或模型量化误差。
+
+```bash
+bash run.sh localmoe --variants w4 zip4 zipi zipflow --sizes 2 4 8 1 3 5 6 7 \
+  --patterns uniform --seeds 9013 1423 6301 --samples 36 --repeats 7 --output results/ep1.json
+bash run.sh aiv --decoders w4 zip4 zipi --stages decode decode_write credits l0 l0_resident \
+  --short 36 --long 90 --samples 60 --repeats 5 --banks 4 --output results/zipi.json
+bash run.sh aivprof --decoders zipi --stages l0 --short 36 --long 90
+```
+
+首次接入需先加载 CANN 环境。单卡打点另建临时目录，避免在正式计时版插入同步。每个模式只记录一次图回放内的事件，每个样本校验输出和各核处理的 tile 数。
+
+```bash
+work=$(mktemp -d)
+for mode in edges fc2; do
+  python3 tests/regular_trace_build.py "$work/$mode" --mode "$mode"
+  bash "$work/$mode/run.sh" localcycles --sizes 2 4 8 --patterns uniform \
+    --seeds 9013 1423 --samples 7 --output "$PWD/results/local-$mode.json"
+done
+```
+
+`edges` 采样路由 FC1，`fc2` 采样第二个路由 FC2 任务。用 `meta.trace.slots` 对照 `records[].runs[].cores` 的 32 个槽。只取 index 非零的样本，分别计算 `consumer_wait - consumer_control` 和 `producer_wait - producer_control`，单位为 SYS_CNT ticks。两个方向用不同核采样，保留负抖动，不可把差值直接累加为延迟。
 
 ## 谁在等谁
 
@@ -87,19 +130,19 @@ done
 bash tests/with_idle_ep8.sh bash tests/regular_bound_ep8.sh --schedules
 ```
 
-在独占容器中可直接用 `bash tests/regular_bound_ep8.sh --schedules`。只对比 `twice4` 和 `zip4` 及其输入融合收益时省略 `--schedules`。用 `--reverse` 替代 `--schedules` 可按相反顺序复测四组。脚本自行启动 8 个进程。不要外套 torchrun。
+在独占容器中可直接用 `bash tests/regular_bound_ep8.sh --schedules`。只对比 `twice4`、`zip4`、`zipi`、`zipflow` 及其输入融合收益时省略 `--schedules`。用 `--reverse` 替代 `--schedules` 可按相反顺序复测六组。脚本自行启动 8 个进程。不要外套 torchrun。
 
-1. 先测 default（twice4）和 zip4，再分别建立两个独立源码副本。两个副本只变更 W2 twice4 的前两轮路由 FC1 调度。`stable2` 保持每核任务量，优先让没有共享 FC1 的核推进连续任务。`front2` 前两轮每个域只用这 10 个核，然后恢复 16 核。两者均未切换主线默认值。
+1. 先测 default（twice4）、zip4、zipi 和 zipflow，再分别建立两个独立源码副本。两个副本只变更 W2 twice4 的前两轮路由 FC1 调度。`stable2` 保持每核任务量，优先让没有共享 FC1 的核推进连续任务。`front2` 前两轮每个域只用这 10 个核，然后恢复 16 核。两者均未切换主线默认值。
 2. 每版先做 32 组精度测试，覆盖 M=1～8 的均匀、热点、稀疏和空卡路由。然后在同一批输入上交替测试融合和原版。每个 M 随种子交换先测版本。W2/W4/W8 使用相同准备方式，独立参考始终使用原版输入准备和等值 W8。每档 5 颗种子，6 种捕图顺序，每组 36 个样本，每个样本取 7 次回放的平均值再取 EP8 最大值。
 3. 在 `results/regular-bound-*/` 查看 `*.summary.json`。M=1 单独保存在原始数据中，汇总为 M=2～8 的 35 组。先看 `overall.fused_vs_separate.w2.P50.saved_us` 判断融合真实收益，再看 `overall.P50_reduction_vs_W4_pct` 和 `overall.P95_reduction_vs_W4_pct` 判断相对收益。正数表示 W2 更快。`overall.separate` 给出同轮旧准备路径的结果。各调度独立构建计时，对照同轮 W4 并检查其漂移。
 4. 留存各版的 `*.share.json.gz` 和 `*.summary.json`，注明 Git、CANN、torch_npu 版本。任何精度异常、超时或缺样都不能作为性能结论。
 
 ### 单独复查 AIV0 和 Cube 的等待方向
 
-在空闲 EP8 上单独执行下列命令。脚本构建三个带打点的隔离副本，各跑 `twice4` 和 `zip4` 对 W4，M=2、4、8，3 颗种子，每组 9 次回放。
+在空闲 EP8 上单独执行下列命令。脚本构建三个带打点的隔离副本，各跑 `twice4`、`zip4`、`zipi`、`zipflow` 对 W4，M=2、4、8，3 颗种子，每组 9 次回放。
 
 ```bash
 bash tests/with_idle_ep8.sh bash tests/regular_bound_ep8.sh --cycles
 ```
 
-查看 `window` 的权重发射间隔和路由计算窗口，再看 `edges` 的 FC1 和 `fc2` 的 FC2 握手。AIC 等 B Full 表示等权重到位，AIV0 等 B Empty 表示等空槽。计数为 SYS_CNT ticks，不能直接与单卡 ns 或正式整层延迟相加。若两版等待与 W4 接近，继续对照最慢 rank 的 metadata、调度和收尾时长。
+查看 `window` 的权重发射间隔和路由计算窗口，再看 `edges` 的 FC1 和 `fc2` 的 FC2 握手。AIC 等 B Full 表示等权重到位，AIV0 等 B Empty 表示等空槽。计数为 SYS_CNT ticks，不能直接与单卡 ns 或正式整层延迟相加。若各版等待与 W4 接近，继续对照最慢 rank 的 metadata、调度和收尾时长。

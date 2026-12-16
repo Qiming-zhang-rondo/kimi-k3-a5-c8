@@ -7,7 +7,8 @@ import statistics
 from pathlib import Path
 
 # The order matches the w2_aiv_probe_impl template specializations.
-DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut', 'hybrid', 'hybrid8', 'mul4', 'twice4', 'zip4')
+DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut', 'hybrid', 'hybrid8', 'mul4', 'twice4', 'zip4', 'zipi')
+ZIPI_STAGES = ('decode', 'decode_write', 'credits', 'l0', 'l0_resident')
 SWEEP = ('vector25', 'vector50', 'vector75', 'copy25', 'copy50', 'copy75')
 STAGES = ('read', 'decode', 'write', 'read_decode', 'decode_write', 'pipe', 'credits', 'credits1', 'credits3',
           'credits_resident', 'l0', 'l0_resident', 'dual_credits', 'dual_l0', 'dual_small', 'half72', 'half80', 'half88', 'half88_credits') + SWEEP
@@ -18,7 +19,7 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--device', type=int, default=0)
     p.add_argument('--decoders', choices=DECODERS, nargs='+', default=['w4', 'mask', 'paired'])
-    p.add_argument('--stages', choices=STAGES, nargs='+', default=list(STAGES[:7]))
+    p.add_argument('--stages', choices=STAGES, nargs='+')
     p.add_argument('--short', type=int, default=108)
     p.add_argument('--long', type=int, default=216)
     p.add_argument('--banks', type=int, default=4, help='distinct input regions per replay')
@@ -27,6 +28,10 @@ def parse_args(argv=None):
     p.add_argument('--output', type=Path, default=Path('results/aiv.json'))
     p.add_argument('--profile', action='store_true', help='one eager call for msprof op')
     args = p.parse_args(argv)
+    if args.stages is None:
+        args.stages = list(ZIPI_STAGES if 'zipi' in args.decoders else STAGES[:7])
+    if 'zipi' in args.decoders and set(args.stages) - set(ZIPI_STAGES):
+        p.error('zipi supports only ' + ', '.join(ZIPI_STAGES))
     if not (6 <= args.short < args.long <= 1020 and args.short % 6 == args.long % 6 == 0):
         p.error('choose 6 <= short < long <= 1020, both multiples of six')
     if not 1 <= args.banks <= 8 or min(args.samples, args.repeats) < 1:
@@ -45,6 +50,11 @@ def parse_args(argv=None):
 def reference(src, d, stage):
     # Independent E4M3 bytes from the packed NZ stream, before Cube applies SF.
     import torch
+    if d == 'zipi':
+        if stage not in ZIPI_STAGES:
+            raise ValueError(f'Unsupported zipi stage {stage}')
+        # Only the UB ping-pong layout changes. GM and L1 are both dense.
+        d = 'zip4'
     size = TILE // (2 if d == 'w4' else 4)
     stripes = src.view(-1, CORES, 6, size)
     if stage.startswith('dual_'):

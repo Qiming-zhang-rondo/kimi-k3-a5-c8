@@ -256,7 +256,7 @@ def run(args):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=('precision', 'perf'), default='precision')
-    parser.add_argument('--w2-variant', choices=('paired', 'mul4', 'twice4', 'zip4'), default=VARIANT['w2'])
+    parser.add_argument('--w2-variant', choices=('paired', 'mul4', 'twice4', 'zip4', 'zipi', 'zipflow'), default=VARIANT['w2'])
     parser.add_argument('--prepare', choices=('separate', 'fused', 'compare'), default='separate',
                         help='Apply the same input path to W8/W4/W2. Compare times both paths on each input.')
     parser.add_argument('--sizes', type=int, nargs='+', default=[2, 8])

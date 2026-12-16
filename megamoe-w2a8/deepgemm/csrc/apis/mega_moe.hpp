@@ -62,11 +62,11 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     if (routed_w2a8) {
         // The regular EP8 path shares MXFP8 inputs and includes the shared
         // expert in Combine. model_hidden only controls projected M2.
-        const bool regular = w2_lut == layout::kMxFp2Lut and not shared_w8a8 and
-            num_experts == 160 and num_topk == 8 and num_shared_experts == 1 and
+        const bool regular = w2_lut == layout::kMxFp2Lut and not shared_w8a8 and not m2_projected and
+            num_experts == num_ranks * 20 and num_topk == 8 and num_shared_experts == 1 and
             hidden == 5120 and intermediate_hidden == 1536;
-        DJ_HOST_ASSERT(num_ranks == 8 and (m2_projected or regular),
-                       "W2A8 requires projected M2 or regular MXFP2 EP8 (160 experts, Top-8, 5120/1536)");
+        DJ_HOST_ASSERT((num_ranks == 8 and (m2_projected or regular)) or (num_ranks == 1 and regular),
+                       "W2A8 requires projected M2 EP8 or regular MXFP2 EP8/EP1 with 20 local experts");
     }
     DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or routed_w2a8 or routed_w4a8,
                    "Unsupported MegaMoE mma_type: {}", mma_type);
@@ -83,6 +83,19 @@ struct SymmBuffer {
     torch::Tensor buffer;
     torch::Tensor buffer_offsets;
     std::vector<int64_t> buffer_ptrs;
+
+    // Single-rank measurement uses the real dispatch, expert and return
+    // paths with one local address. It has no remote peers or HCCL lease.
+    explicit SymmBuffer(int64_t num_bytes) {
+        DJ_HOST_ASSERT(num_bytes > 0);
+        int32_t device_idx;
+        DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
+        const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
+        const auto opts = torch::TensorOptions().device(device);
+        buffer = torch::zeros({num_bytes}, opts.dtype(torch::kInt8));
+        buffer_offsets = torch::zeros({4}, opts.dtype(torch::kInt64));
+        buffer_ptrs = {reinterpret_cast<int64_t>(buffer.data_ptr())};
+    }
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
@@ -196,7 +209,7 @@ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch
     const int64_t sf_shape[]{num_experts_per_rank, num_n_blocks, num_k / MX_SF_DIVISOR, layout::BLOCK_N};
     if (tile_variant != 0) {
         DJ_HOST_ASSERT(packed_w2 and !is_shared and num_k % 256 == 0);
-        const bool zip = tile_variant == 41;
+        const bool zip = tile_variant >= 41;
         const int64_t mul_shape[]{num_experts_per_rank, num_n_blocks, num_k / 256, zip ? 128 : 64, zip ? 128 : 256};
         DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(mul_shape, 5));
     } else {
@@ -279,11 +292,11 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const bool w2 = workspace.config.w2_lut != 0;
     const bool m2_w4 = m2_projected and not (workspace.config.routed_w8a8 or w2);
     DJ_HOST_ASSERT(not w2_return_burst or w2);
-    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 41 and !w2_return_burst));
+    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 43 and !w2_return_burst));
     DJ_HOST_ASSERT(w2_variant < 28 or workspace.config.w2_lut == layout::kMxFp2Lut,
                    "hybrid, hybrid8, mask3, balance, mul and front variants require MXFP2 weights");
-    DJ_HOST_ASSERT(w2_variant != 41 or !m2_projected, "zip4 requires the regular MXFP2 kernel");
-    const bool regular_mul = not m2_projected and (w2_variant == 32 or w2_variant == 33 or w2_variant == 41);
+    DJ_HOST_ASSERT(w2_variant < 41 or !m2_projected, "zip4 requires the regular MXFP2 kernel");
+    const bool regular_mul = not m2_projected and (w2_variant == 32 or w2_variant == 33 or w2_variant >= 41);
     DJ_HOST_ASSERT(w2_variant < 32 or w2_variant > 35 or regular_mul or (model_hidden == 5120 and num_tokens <= 64),
                    "Projected mul decoding requires H=5120 and M<=64");
     DJ_HOST_ASSERT(w2_variant < 34 or w2_variant > 35 or (num_tokens >= 5 and num_tokens <= 8),
@@ -295,7 +308,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
                    "balance requires H=5120 and M<=8");
     if (w2 and not m2_projected) {
         DJ_HOST_ASSERT((w2_variant == 27 or regular_mul) and not situglu,
-                       "Regular MXFP2 requires paired, mul4, twice4 or zip4 decoding and SwiGLU");
+                       "Regular MXFP2 requires paired, mul4, twice4, zip4, zipi or zipflow decoding and SwiGLU");
     }
     if (w2 or m2_w4) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,
@@ -308,7 +321,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
                        same_device(*shared_l1_weights_tuple_opt) and same_device(*shared_l2_weights_tuple_opt));
     }
     // Check transformed weights and scales
-    const uint32_t tile_variant = ((w2_variant >= 32 and w2_variant <= 35) or w2_variant == 41) ? w2_variant : 0;
+    const uint32_t tile_variant = ((w2_variant >= 32 and w2_variant <= 35) or w2_variant >= 41) ? w2_variant : 0;
     const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, not (workspace.config.routed_w8a8 or w2), w2, tile_variant);
     const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, not (workspace.config.routed_w8a8 or w2), w2, tile_variant);
     layout::LinearWeights shared_l1{}, shared_l2{};
@@ -610,7 +623,8 @@ static void __instantiate() {{
 static void w2_aiv_probe(const torch::Tensor& input, const torch::Tensor& output,
                          uint32_t decoder, uint32_t stage) {
     constexpr uint32_t cores = 32, tile = 65536;
-    DJ_HOST_ASSERT(decoder <= 10 and stage <= 24 and !(stage == 8 and decoder == 0));
+    DJ_HOST_ASSERT(decoder <= 11 and stage <= 24 and !(stage == 8 and decoder == 0));
+    DJ_HOST_ASSERT(decoder != 11 or stage == 1 or stage == 4 or stage == 6 or stage == 10 or stage == 11);
     DJ_HOST_ASSERT(stage < 15 or (stage <= 18 ? (decoder > 0 and decoder < 8) : decoder == 0 or decoder == 9));
     const uint32_t packed = decoder == 0 ? tile / 2 : tile / 4;
     DJ_HOST_ASSERT(input.device().type() == c10::DeviceType::PrivateUse1 and input.device() == output.device());
@@ -660,6 +674,7 @@ static void register_apis(py::module_& m) {
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
+    m.def("_local_moe_buffer", [](int64_t bytes) { return std::make_unique<SymmBuffer>(bytes); });
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),

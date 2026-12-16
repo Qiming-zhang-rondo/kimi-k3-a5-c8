@@ -14,12 +14,32 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def emit(directory, **overrides):
     env = {k: v for k, v in os.environ.items() if not k.startswith('W2_PROBE_')}
-    env.update(W2_PROBE_REGULAR='1', W2_PROBE_EMIT_ONLY='1', **overrides)
+    env.update(W2_PROBE_REGULAR='1', W2_PROBE_EMIT_ONLY='1')
+    env.update(overrides)
     return subprocess.run(['bash', str(ROOT / 'tests/compile_probe.sh'), str(ROOT / 'deepgemm'), directory],
                           env=env, capture_output=True, text=True, timeout=30)
 
 
 class TestRegularProbe(unittest.TestCase):
+    def test_ep1_uses_local_capacity_and_experts(self):
+        with TemporaryDirectory() as directory:
+            run = emit(directory, W2_PROBE_EP='1', W2_PROBE_CAPACITY='256',
+                       W2_PROBE_VARIANTS='zip4,w4,w8')
+            self.assertEqual(run.returncode, 0, run.stderr)
+            summary, = Path(directory).glob('w2-probe-*/summary.json')
+            meta = json.loads(summary.read_text())
+            self.assertEqual((meta['ep'], meta['num_experts'], meta['max_progress_blocks']), (1, 20, 37))
+            self.assertEqual(len(meta['cases']), 3)
+            for case in meta['cases']:
+                args = case['template_args']
+                self.assertEqual(args[:9], [1, 20, 1, 256, 8, 5120, 1536, True, 37])
+                self.assertEqual(args[24], 41 if case['label'] == 'regular_zip4' else 0)
+        for ep, regular in [('4', '1'), ('1', '0')]:
+            with TemporaryDirectory() as directory:
+                run = emit(directory, W2_PROBE_EP=ep, W2_PROBE_REGULAR=regular)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn('EP1', run.stderr)
+
     def test_glm_ep8_templates(self):
         # Progress covers the maximum routed blocks, twenty local experts
         # and shared blocks. The second case exercises non-aligned capacity.
@@ -27,7 +47,7 @@ class TestRegularProbe(unittest.TestCase):
             with self.subTest(capacity=capacity), TemporaryDirectory() as directory:
                 variants = dict(paired=27, w4=0, w8=0)
                 if extra:
-                    variants.update(mul4=32, twice4=33, zip4=41)
+                    variants.update(mul4=32, twice4=33, zip4=41, zipi=42, zipflow=43)
                 opts = dict(W2_PROBE_VARIANTS=','.join(variants)) if extra else {}
                 result = emit(directory, W2_PROBE_CAPACITY=str(capacity), **opts)
                 self.assertEqual(result.returncode, 0, result.stderr)

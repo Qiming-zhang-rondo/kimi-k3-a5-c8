@@ -10,16 +10,16 @@ if [[ -e regular_trace.json || -e regular_schedule.json ]]; then
     exit 2
 fi
 case "${1:-}" in
-    '') modes=(default zip4) ;;
-    --schedules) modes=(default zip4 stable2 front2) ;;
-    --reverse) modes=(front2 stable2 zip4 default) ;;
+    '') modes=(default zip4 zipi zipflow) ;;
+    --schedules) modes=(default zip4 zipi zipflow stable2 front2) ;;
+    --reverse) modes=(front2 stable2 zipflow zipi zip4 default) ;;
     --cycles) modes=(window edges fc2) ;;
     *) echo 'Usage: bash tests/regular_bound_ep8.sh [--schedules|--reverse|--cycles]' >&2; exit 2 ;;
 esac
 mkdir -p results
 out=$(mktemp -d "$root/results/regular-bound-XXXXXXXX")
 echo "Output: $out"
-if (( ${#modes[@]} > 2 )); then
+if [[ -n ${1:-} ]]; then
     work=$(mktemp -d)
     work=$(cd "$work" && pwd -P)
     if [[ "$work/" == "$(pwd -P)/"* ]]; then
@@ -34,7 +34,7 @@ for mode in "${modes[@]}"; do
         src="$work/$mode"
         "$py" tests/regular_trace_build.py "$src" --mode "$mode"
         bash "$src/run.sh" build
-        for variant in twice4 zip4; do
+        for variant in twice4 zip4 zipi zipflow; do
             echo "Tracing $mode $variant"
             prefix="$out/$mode-$variant"
             timeout --kill-after=20s 900s bash "$src/run.sh" cycles --w2-variant "$variant" \
@@ -51,8 +51,8 @@ print(json.dumps(d["overall"], indent=2))' "$prefix.summary.json" "$mode" "$vari
     src=$root
     variant=twice4
     schedule=default
-    if [[ $mode == zip4 ]]; then
-        variant=zip4
+    if [[ $mode == zip* ]]; then
+        variant=$mode
     elif [[ $mode != default ]]; then
         schedule=$mode
         src="$work/$mode"

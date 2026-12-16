@@ -42,7 +42,7 @@ def _expert(dg, gen, shapes, tables, layout):
 
 def _make_weights(dg, rank, device, experts=LOCAL_EXPERTS, hidden=HIDDEN, intermediate=INTERMEDIATE,
                   w2_variant='paired'):
-    layouts = {'paired': 'striped', 'mul4': 'mul', 'twice4': 'mul', 'zip4': 'zip4'}
+    layouts = {'paired': 'striped', 'mul4': 'mul', 'twice4': 'mul', 'zip4': 'zip4', 'zipi': 'zip4', 'zipflow': 'zip4'}
     if w2_variant not in layouts:
         raise ValueError(f'Unsupported regular W2 variant {w2_variant!r}')
     layout = layouts[w2_variant]

@@ -10,7 +10,7 @@ namespace deep_gemm::mega_moe {
 // All communication candidates keep the same Cube and weight producer.
 template<unsigned Variant>
 struct W2Policy {
-    static_assert(Variant <= 41);
+    static_assert(Variant <= 43);
     // 31 keeps paired decoding and changes only the shared L2 assignment.
     // 32/33 decode the alternate MXFP2 layout. 34/35 add the same tail
     // assignment for M=5..8 while retaining the one/two-pass decoder.
@@ -24,8 +24,10 @@ struct W2Policy {
     static constexpr bool flow = Variant >= 24 && Variant <= 26;
     static constexpr bool activation_table = flow && Variant >= 25;
     static constexpr unsigned send_rows = Variant == 26 ? 8u : (flow ? 4u : 2u);
-    // ID 41 changes only the regular GLM weight decoder to zip4.
-    static constexpr unsigned producer = Variant == 41 ? 18 : front_waves ? 12 :
+    // Regular GLM uses the same packed zip4 layout in all three cases.
+    // ID 42 interleaves two NZ buffers. ID 43 also rotates sparse row owners.
+    static constexpr bool sparse_regular = Variant == 43;
+    static constexpr unsigned producer = Variant >= 42 ? 19 : Variant == 41 ? 18 : front_waves ? 12 :
         Variant >= 32 ? 16 + (Variant & 1u) : Variant < 5 ? Variant :
         Variant <= 16 ? 3 : Variant <= 22 ? Variant - 12 :
         Variant <= 26 ? 11 : balance_tail ? 12 : Variant - 15;
@@ -38,7 +40,7 @@ struct W2Policy {
     static constexpr bool two_sf = Variant == 8 || (Variant >= 9 && Variant <= 16);
 
     static constexpr bool rotate_fix = flow || Variant == 11 || Variant == 16;
-    static constexpr bool sparse_dispatch = flow || Variant == 12 || Variant == 16;
+    static constexpr bool sparse_dispatch = sparse_regular || flow || Variant == 12 || Variant == 16;
     static constexpr bool batch_reduce = flow || Variant == 13 || Variant == 16;
     static constexpr bool batch_send = flow || Variant == 14 || Variant == 16;
     static constexpr bool early_prefix = Variant == 15 || Variant == 16;
