@@ -59,8 +59,15 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     const uint32_t w2_lut = mma_type == "fp8xmxfp2+fp8xmxfp2" ? layout::kMxFp2Lut :
                             mma_type == "fp8xint2+fp8xint2" ? layout::kInt2Lut : 0u;
     const bool routed_w2a8 = w2_lut != 0;
-    if (routed_w2a8)
-        DJ_HOST_ASSERT(m2_projected and num_ranks == 8, "W2A8 decode requires M2 EP8");
+    if (routed_w2a8) {
+        // The regular EP8 path shares MXFP8 inputs and includes the shared
+        // expert in Combine. model_hidden only controls projected M2.
+        const bool regular = w2_lut == layout::kMxFp2Lut and not shared_w8a8 and
+            num_experts == 160 and num_topk == 8 and num_shared_experts == 1 and
+            hidden == 5120 and intermediate_hidden == 1536;
+        DJ_HOST_ASSERT(num_ranks == 8 and (m2_projected or regular),
+                       "W2A8 requires projected M2 or regular MXFP2 EP8 (160 experts, Top-8, 5120/1536)");
+    }
     DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or routed_w2a8 or routed_w4a8,
                    "Unsupported MegaMoE mma_type: {}", mma_type);
     if (m2_projected)
@@ -283,9 +290,13 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     DJ_HOST_ASSERT((w2_variant != 38 and w2_variant != 39) or num_tokens <= 2, "push8 and direct8 require M<=2");
     DJ_HOST_ASSERT(w2_variant != 31 or (model_hidden == 5120 and num_tokens <= 8),
                    "balance requires H=5120 and M<=8");
+    if (w2 and not m2_projected) {
+        DJ_HOST_ASSERT(w2_variant == 27 and not situglu,
+                       "Regular MXFP2 requires paired decoding and SwiGLU");
+    }
     if (w2 or m2_w4) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,
-                       "M2 W2A8/W4A8 requires explicit low_latency=True on every rank and M <= 4096");
+                       "W2A8 and projected W4A8 require explicit low_latency=True on every rank and M <= 4096");
         DJ_HOST_ASSERT(y.scalar_type() == torch::kBFloat16 and not rms_weight.has_value());
         const auto same_device = [&](const auto& pair) {
             return std::get<0>(pair).device() == y.device() and std::get<1>(pair).device() == y.device();

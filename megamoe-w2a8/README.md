@@ -1,5 +1,23 @@
 # M2 MegaMoE W2A8 Decode · Ascend 950DT EP8
 
+## 常规 MoE 对照实验
+
+`regular` 采用 GLM-4.5 的专家形状。H=5120，专家中间宽度 1536，160 个路由专家，Top-8，1 个 W8A8 共享专家。各卡输入只量化一次，专家外没有降维和升维。SwiGLU 后做第二次矩阵乘，核内合并 8 路路由结果和共享输出。M2 的自动策略保持原样。
+
+W2 使用 `paired`，W4 和 W8 使用 `base`。三者使用相同的合成权重值、K32 比例和外部路由。精度检查覆盖等值 W8 输出和路由计数。性能测量包含 BF16 输入量化、路由复制、通信、专家计算和合并，排除路由器打分和 Top-K 选择。每个输入轮换 6 种捕图顺序，在计时外换输入并校验回放结果。每个样本取各卡连续回放的单次平均时间，再取 EP8 最大值。
+
+在已加载 CANN 的环境中运行离线检查。运行各组设备测试前先确认 EP8 空闲，可从宿主机使用 `tests/with_idle_ep8.sh` 持锁。
+
+```bash
+bash run.sh cpu
+W2_PROBE_REGULAR=1 bash run.sh compile
+bash run.sh regular --task precision --sizes 2 8 512 2048 4096 --seeds 127 --share --output results/reg-check.json
+bash run.sh regular --task perf --sizes 2 4 8 1 3 5 6 7 --seeds 1423 2371 6301 7771 9613 --samples 36 --repeats 7 --share --output results/reg-d.json
+bash run.sh regular --task perf --sizes 512 1024 2048 4096 --seeds 3053 7879 --samples 24 --repeats 4 --share --output results/reg-p.json
+```
+
+该实验的入口和激活函数均与 M2 不同，需对照同轮的 W4A8。等值合成权重用于检查实现正确性，真实模型的量化精度需要另测。
+
 [AIV0 单卡分段实测、msprof op 读表与 H=5120 小批量对照](AIV_PROFILING.md) 记录了 H=5120 的默认策略更新、独立解码和完整流水的差别。
 
 ## 内网复测任务 · INT2 与 MXFP2 · H=5120

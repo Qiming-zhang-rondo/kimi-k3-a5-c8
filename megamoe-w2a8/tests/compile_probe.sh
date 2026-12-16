@@ -39,7 +39,10 @@ if arch.isdigit():
     arch = "dav-" + arch
 if not re.fullmatch(r"dav-\d+", arch):
     sys.exit("W2_PROBE_ARCH must look like dav-3510.")
+regular = os.getenv("W2_PROBE_REGULAR") == "1"
 model_hidden = int(os.getenv("W2_PROBE_MODEL_HIDDEN", "3072"))
+if regular and model_hidden != 3072:
+    sys.exit("Leave the M2-only model_hidden at its default for regular EP8.")
 if model_hidden not in (3072, 5120):
     sys.exit("Expected an M2 model width of 3072 or 5120.")
 capacity = int(os.getenv("W2_PROBE_CAPACITY", "4096"))
@@ -48,9 +51,10 @@ if capacity < 129 or 8 * capacity * 12 >= 1 << 24:
 # Config::get_num_max_progress_blocks() for a dedicated SymmBuffer.
 def ceil_div(a, b):
     return (a + b - 1) // b
-normal = ceil_div(8 * capacity * 12, 256)
-ll = ceil_div(8 * min(capacity, 4096) * 12, 128)
-progress = max(normal, ll) + 64 + ceil_div(capacity, 256)
+topk, local_experts = (8, 20) if regular else (12, 64)
+normal = ceil_div(8 * capacity * topk, 256)
+ll = ceil_div(8 * min(capacity, 4096) * topk, 128)
+progress = max(normal, ll) + local_experts + ceil_div(capacity, 256)
 emit = os.getenv("W2_PROBE_EMIT_ONLY") == "1"
 out.mkdir(parents=True, exist_ok=True)
 run = Path(tempfile.mkdtemp(prefix="w2-probe-", dir=str(out)))
@@ -127,7 +131,12 @@ small_5120 = {"balance": 8, "mul4": 64, "twice4": 64, "mul4_balance": 8, "twice4
 variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "compact", "scales", "combo", "peer",
             "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith",
             "mask", "flow", "table", "wide", "paired", "hybrid", "mask3", "hybrid8", *small_5120)
-selected = os.getenv("W2_PROBE_VARIANTS", ",".join((*variants, "burst", "w4", "w8"))).split(",")
+choices = ("paired", "w4", "w8") if regular else (*variants, "burst", "w4", "w8")
+selected = os.getenv("W2_PROBE_VARIANTS", ",".join(choices)).split(",")
+if regular:
+    meta.update(regular=True, hidden=5120, num_topk=8, num_experts=160, activation="swiglu")
+    if not set(selected) <= set(choices):
+        sys.exit("Regular EP8 probes support paired, w4 and w8")
 if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst", "w4", "w8"}:
     sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")
 if model_hidden != 5120 and "W2_PROBE_VARIANTS" in os.environ:
@@ -135,6 +144,8 @@ if model_hidden != 5120 and "W2_PROBE_VARIANTS" in os.environ:
         if name in small_5120:
             sys.exit(f"{name} requires W2_PROBE_MODEL_HIDDEN=5120")
 for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), selected):
+    if regular and (fmt != "mxfp2" or m != 64):
+        continue
     if name in ("hybrid", "mask3", "hybrid8") and fmt != "mxfp2":
         continue
     if name in small_5120:
@@ -148,13 +159,18 @@ for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), select
             continue
         fmt, lut = "ref", 0
     variant = variants.index(name) if name in variants else 0
-    label = "%s_m%d_%s" % (fmt, m, name)
+    label = "regular_" + name if regular else "%s_m%d_%s" % (fmt, m, name)
     case = run / label
     case.mkdir()
     # M itself is a runtime argument. Mirror the two M-dependent JIT predicates.
     args = [8, 512, 1, capacity, 12, 1536, 1536, True, progress, "bfloat16_t",
             False, False, False, False, False, False, False, name == "w8", True, True,
             m <= 64, 64 < m <= (1024 if name in ("flow", "table", "wide") else 256 if name in ("peer", "send", "comm") else 128), lut, burst, variant, model_hidden]
+    if regular:
+        # The regular templates have no M-dependent predicates.
+        args = [8, 160, 1, capacity, 8, 5120, 1536, True, progress, "bfloat16_t",
+                False, False, False, False, False, False, False, name == "w8", False, False,
+                False, False, lut, False, variant, model_hidden]
     source = template.format(*(str(v).lower() for v in args))
     (case / "kernel.asc").write_text(source)
     row = {"label": label, "template_args": args, "status": "EMITTED"}

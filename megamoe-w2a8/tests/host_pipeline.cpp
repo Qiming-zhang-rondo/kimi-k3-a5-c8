@@ -146,6 +146,7 @@ template<Pipe S,Pipe D,int N=1> void wait(PipeEvent<S,D> e,int i=0) {
 }
 constexpr int kL1BEmpty=1, kL1BFull=2;
 std::vector<const uint8_t*> expected;
+std::vector<unsigned> expected_k_tile;
 size_t loads, reads, writes, stores, transfers, max_read_ahead;
 unsigned variant, l1_state;
 bool grouped() { return variant>=2 && variant<=4; }
@@ -175,7 +176,7 @@ void copy_gm_to_ub(ub_ptr<uint8_t> dst, uint8_t* src, uint64_t stride, asc_load_
     const size_t n=dst.rows*dst.cols;
     assert(dst.rows==1 && n==tiles*tile_bytes && stride==n);
     const size_t slots=packed_slots();
-    // Six tiles per task, four FIFO slots: the second task must start at slot 2.
+    // The packed ring is continuous, including after a 20-tile GLM stripe.
     assert(dst.addr==(loads%slots)*tile_bytes && loads+tiles<=expected.size());
     // A slot cannot be overwritten before Vector consumes its last byte.
     assert((loads+tiles)*tile_bytes<=reads+slots*tile_bytes);
@@ -186,7 +187,7 @@ void copy_gm_to_ub(ub_ptr<uint8_t> dst, uint8_t* src, uint64_t stride, asc_load_
         assert(!credits[PIPE_V][PIPE_MTE2][loads%4] && !credits[PIPE_MTE2][PIPE_V][loads%4]);
     } else if(!grouped()) {
         // Prime three tiles at each task boundary, then refill on consumption.
-        const auto k=loads%6;
+        const auto k=expected_k_tile.at(loads);
         assert(reads==(loads-k+(k<3 ? 0 : k-2))*tile_bytes);
     }
     for(size_t i=0;i<tiles;++i) assert(src+i*tile_bytes==expected[loads+i]);
@@ -246,7 +247,7 @@ void asc_copy_ub2l1(uint8_t* out, uint8_t* in, int k, int n, int ds, int ss) {
         return;
     }
     // Sample every tile, with exhaustive lane checks for the first task.
-    for(uint32_t i=0;i<tile_bytes;i+=(stores<6?1:257))
+    for(uint32_t i=0;i<tile_bytes;i+=(expected_k_tile.at(stores)==stores?1:257))
         for(int j=0;j<4;++j)
             assert(in[(i/256*4+j)*256+i%256]==e4m3[(expected[stores][i]>>(2*j))&3]);
 }
@@ -366,17 +367,38 @@ static_assert(projected_layout(5120,4096,638));
 static_assert(projected_layout(3072,257,138));
 static_assert(projected_layout(5120,257,142));
 
-template<bool Balance, uint32_t Lut, uint32_t Variant, uint32_t FrontWaves=0>
+// GLM uses ordinary SwiGLU, with one FP8 shared expert on the original
+// input. Its ninth BF16 return slot is reduced by the kernel itself.
+constexpr layout::Workspace glm{{8,160,1,4096,8,5120,1536,false,false,false,false,false,layout::kMxFp2Lut}};
+constexpr bool regular_layout(bool w8_mode, uint32_t lut) {
+    const layout::Workspace ws{{8,160,1,4096,8,5120,1536,false,false,false,w8_mode,false,lut}};
+    const auto& c=ws.config;
+    return c.combine_shared && c.num_input_sf_pairs==80 && c.shared_hidden==5120 &&
+        c.shared_intermediate_hidden==1536 && !c.shared_l1_fp4() && !c.shared_l2_fp4() &&
+        !c.shared_l2_needs_dequant() && c.get_num_linear1_n_blocks()==12 && c.get_num_linear2_n_blocks()==20 &&
+        c.get_num_shared_linear1_n_blocks()==12 && c.get_num_shared_linear2_n_blocks()==20 &&
+        ws.shared_l1_acts.data.offset==ws.input.acts.data.offset && ws.shared_l1_acts.sf.offset==ws.input.acts.sf.offset &&
+        ws.combine_input.offset==glm.combine_input.offset &&
+        ws.shared_l2_acts.data.offset==ws.combine_input.offset+4096ull*9*5120*2 &&
+        ws.shared_l2_acts.sf.offset==ws.shared_l2_acts.data.offset+4096ull*1536 &&
+        ws.token_dst_metadata.offset==ws.shared_l2_acts.sf.offset+4096ull*24*2 &&
+        ws.num_aligned_bytes==glm.num_aligned_bytes;
+}
+static_assert(regular_layout(false,layout::kMxFp2Lut) && regular_layout(false,0) && regular_layout(true,0));
+
+template<bool Balance, uint32_t Lut, uint32_t Variant, uint32_t FrontWaves=0, bool Regular=false>
 void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights& weights) {
     constexpr bool mul=Variant==16 || Variant==17;
     static_assert(!mul || Lut==layout::kMxFp2Lut);
     static constexpr layout::Workspace wide{{8,512,1,4096,12,1536,1536,false,false,false,false,true,Lut,5120}};
-    constexpr auto& ws = (mul || FrontWaves) ? wide : w2<Lut>;
+    constexpr auto& ws = Regular ? glm : (mul || FrontWaves) ? wide : w2<Lut>;
+    constexpr unsigned experts=Regular ? 20 : 64;
+    assert(rows.size()==experts);
     variant=Variant;
     e4m3 = Lut == layout::kMxFp2Lut ? mxfp2_bytes : int2_bytes;
-    std::vector<uint8_t> metadata(ws.expert_src_m_end.offset + 64*ws.config.src_m_end_gm_stride*4);
+    std::vector<uint8_t> metadata(ws.expert_src_m_end.offset + experts*ws.config.src_m_end_gm_stride*4);
     std::vector<uint32_t> owners;
-    for(uint32_t e=0;e<64;++e) {
+    for(uint32_t e=0;e<experts;++e) {
         const uint32_t count=rows[e];
         *ws.expert_src_m_end.get_ptr(metadata.data(), e*ws.config.src_m_end_gm_stride+7)=count;
         owners.insert(owners.end(), (count+255)/256, e);
@@ -384,6 +406,7 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
     size_t count=0;
     for(uint32_t core=0;core<32;++core) {
         expected.clear();
+        expected_k_tile.clear();
         // Consumer starts with shared Linear1 and waits for metadata, unlike the producer.
         sched::LinearTaskState state{};
         bool ready=false;
@@ -395,9 +418,13 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
             if(phase==sched::BlockPhase::kDone) break;
             if(phase==sched::BlockPhase::kSharedLinear1 || phase==sched::BlockPhase::kSharedLinear2) continue;
             const bool first=phase==sched::BlockPhase::kLinear1;
-            const uint32_t n=first?12:6;
-            const auto base=(first?weights.l1.data:weights.l2.data)+(owners.at(task/n)*n+task%n)*256*384;
-            for(int k=0;k<6;++k) expected.push_back(base+k*tile_bytes);
+            const uint32_t n=first ? 12 : (Regular ? 20 : 6);
+            const uint32_t k_tiles=first && Regular ? 20 : 6;
+            const auto base=(first?weights.l1.data:weights.l2.data)+(owners.at(task/n)*n+task%n)*k_tiles*tile_bytes;
+            for(unsigned k=0;k<k_tiles;++k) {
+                expected.push_back(base+k*tile_bytes);
+                expected_k_tile.push_back(k);
+            }
         }
         loads=reads=writes=stores=transfers=aranges=shifts=word_loads=max_read_ahead=0;
         word_ands=word_muls=word_adds=word_scalar_adds=gathers=upsample_loads=0;
@@ -431,7 +458,7 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
         for(auto& a:credits) for(auto& b:a) for(bool full:b) assert(!full);
         count+=stores;
     }
-    assert(count==owners.size()*18*6);
+    assert(count==owners.size()*(Regular ? 12*20+20*6 : 18*6));
     printf("variant=%u lut=%08x M=%u blocks=%zu verified tiles=%zu\n",Variant,Lut,m,owners.size(),count);
 }
 template<uint32_t Variant>
@@ -489,5 +516,17 @@ int main() {
         else if (m!=1) for (unsigned e : {0,13,32,47,63}) rows[e]=m+1;
         check<true,layout::kMxFp2Lut,16>(m,rows,weights);
         check<true,layout::kMxFp2Lut,17>(m,rows,weights);
+    }
+    // Exercise both K lengths, shared-only cores, empty sources, the
+    // last expert and a schedule longer than the activation ring.
+    raw.resize(20*(12*20+20*6)*tile_bytes);
+    for(size_t i=0;i<raw.size();++i) raw[i]=static_cast<uint8_t>(i*29+i/256+i/tile_bytes);
+    const layout::Weights regular{{raw.data(),nullptr},{raw.data()+20*12*20*tile_bytes,nullptr},{},{}};
+    for (unsigned m : {0,1,2,8,257}) {
+        std::vector<uint32_t> rows(20,0);
+        if (m==257) rows.assign(20,513);
+        else if (m==8) rows.assign(20,1);
+        else if (m!=1) rows[19]=m+1;
+        check<false,layout::kMxFp2Lut,W2Policy<27>::producer,0,true>(m,rows,regular);
     }
 }

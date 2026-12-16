@@ -577,7 +577,8 @@ __aicore__ inline void aiv0_w2_split_pipeline(__gm__ uint8_t* buffer, uint32_t n
         wait_intra_block<PIPE_MTE3, 0, kNumL1BStages>(kL1BEmpty);
 }
 
-// The two routed projections have identical K. Variants 0/1 stream 3x16 KiB.
+// The two routed projections have identical K for M2. Regular GLM uses
+// K5120 then K1536 with the three-slot paired decoder. Variants 0/1 stream 3x16 KiB.
 // Variants 2/3/4 stage a full 96 KiB stripe in three independently owned
 // regions. All use double-buffered 64 KiB NZ tiles and the same L1B events.
 // Only the paired AIC consumes L1B. Shared GEMMs fetch W8 directly and the
@@ -591,15 +592,19 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     constexpr bool kLookahead = kVariant >= 3 and kGrouped;
     constexpr bool kFIFO = kVariant >= 8 and kVariant <= 10;
     constexpr auto& cfg = kWorkspace.config;
-    constexpr uint32_t kK = cfg.hidden;
-    constexpr uint32_t kTiles = kK / BLOCK_K, kPackedStages = kFIFO ? 4 : 3;
+    constexpr bool kRegular = not cfg.m2_projected;
+    constexpr uint32_t kTiles = cfg.hidden / BLOCK_K, kPackedStages = kFIFO ? 4 : 3;
+    constexpr uint32_t kSecondTiles = cfg.intermediate_hidden / BLOCK_K;
     // One extra expanded tile can absorb a late L1B credit. Only the
     // three-slot packed path uses this layout (48 + 192 KiB per AIV0).
     constexpr uint32_t kNZStages = kVariant == 14 ? 3 : 2;
     constexpr uint32_t kPackedBytes = BLOCK_N * BLOCK_K / 4;
-    static_assert(cfg.w2_lut != 0 and cfg.intermediate_hidden == kK and kK % BLOCK_K == 0);
-    static_assert(kTiles == 6 and (kFIFO or kTiles % kPackedStages == 0) and kTiles % kNZStages == 0);
-    static_assert(kTiles % kNumL1BStages == 0);
+    static_assert(cfg.w2_lut != 0 and cfg.hidden % BLOCK_K == 0 and cfg.intermediate_hidden % BLOCK_K == 0);
+    static_assert(kTiles % kNZStages == 0 and kSecondTiles % kNZStages == 0);
+    static_assert(kRegular ? (kTiles == 20 and kSecondTiles == 6 and kVariant == 12 and
+                              cfg.w2_lut == layout::kMxFp2Lut and kPackedStages == kNumL1BStages) :
+                             (kTiles == 6 and kSecondTiles == kTiles and kTiles % kNumL1BStages == 0 and
+                              (kFIFO or kTiles % kPackedStages == 0)));
     constexpr ub_ptr<uint8_t> packed(1, kPackedBytes);
     constexpr ub_ptr<uint8_t> nz(1, BLOCK_N * BLOCK_K, packed.offset(kGrouped ? kTiles : kPackedStages));
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
@@ -617,6 +622,7 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     sched::LinearTaskState schedule{{0, 0, ~0u, ~0u}};
     sched::ExpertCursor<kWorkspace, true, kBalanceDecodeRows> cursors[2]{};
     asc_load_l2_cache_mode hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+    uint32_t stripe_tiles = kTiles;
     const auto next_stripe = [&]() __aicore__ -> __gm__ uint8_t* {
         sched::BlockPhase phase;
         const auto task = sched::take_linear_task<kWorkspace, true, false, kBalanceDecodeRows, false, kFrontWaves>(
@@ -629,8 +635,10 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
         auto& cursor = cursors[first ? 0 : 1];
         cursor.advance_to(buffer, block);
         const uint64_t stripe = static_cast<uint64_t>(cursor.local_expert_idx) * n_blocks + task % n_blocks;
+        if constexpr (kRegular)
+            stripe_tiles = first ? kTiles : kSecondTiles;
         auto src = const_cast<__gm__ uint8_t*>((first ? weights.l1.data : weights.l2.data) +
-                                              stripe * kTiles * kPackedBytes);
+                                              stripe * stripe_tiles * kPackedBytes);
         hint = block + 1 < cursor.pool_block_end ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM :
             (cursor.num_expert_m_blocks > 1 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP);
         return src;
@@ -638,10 +646,14 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
 
     auto src = next_stripe();
     if constexpr (!kGrouped) {
-        uint32_t fifo_slot = 0;
+        // AIC resets the L1B index only at the first routed task. Every
+        // K5120 task advances it by two modulo three, including across layers.
+        // The packed ring follows that index. Both lengths are even, so each
+        // stripe starts in NZ slot zero.
+        uint32_t fifo_slot = 0, stripe_slot = 0;
         while (src != nullptr) {
             const auto prefetch = [&](uint32_t tile) __aicore__ {
-                const uint32_t slot = kFIFO ? fifo_slot : tile % kPackedStages;
+                const uint32_t slot = kFIFO ? fifo_slot : (stripe_slot + tile) % kPackedStages;
                 wait<PIPE_V, PIPE_MTE2>(packed_empty, slot);
                 copy_gm_to_ub(packed[slot], src + tile * kPackedBytes, kPackedBytes, hint);
                 notify<PIPE_MTE2, PIPE_V>(packed_full, slot);
@@ -649,13 +661,13 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
             if constexpr (!kFIFO)
                 for (uint32_t tile = 0; tile < kPackedStages; ++tile)
                     prefetch(tile);
-            for (uint32_t tile = 0; tile < kTiles; ++tile) {
+            for (uint32_t tile = 0; tile < stripe_tiles; ++tile) {
                 // In FIFO mode four independent MTE2/V credits carry across
                 // tasks. Like the FP4 path, issue one load per conversion.
                 if constexpr (kFIFO)
                     prefetch(tile);
-                const uint32_t p = kFIFO ? fifo_slot : tile % kPackedStages;
-                const uint32_t z = tile % kNZStages, b = tile % kNumL1BStages;
+                const uint32_t p = kFIFO ? fifo_slot : (stripe_slot + tile) % kPackedStages;
+                const uint32_t z = tile % kNZStages, b = kRegular ? p : tile % kNumL1BStages;
                 wait<PIPE_MTE2, PIPE_V>(packed_full, p);
                 wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
                 if constexpr (kVariant >= 16) {
@@ -679,7 +691,7 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
                 notify<PIPE_V, PIPE_MTE3>(kNZFull, z);
                 if constexpr (kFIFO)
                     fifo_slot = (fifo_slot + 1) % kPackedStages;
-                else if (tile + kPackedStages < kTiles)
+                else if (tile + kPackedStages < stripe_tiles)
                     prefetch(tile + kPackedStages);
                 wait<PIPE_V, PIPE_MTE3>(kNZFull, z);
                 wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, b);
@@ -687,6 +699,8 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
                 notify_intra_block<PIPE_MTE3, 0>(kL1BFull, b);
                 notify<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
             }
+            if constexpr (kRegular)
+                stripe_slot = (stripe_slot + stripe_tiles) % kNumL1BStages;
             src = next_stripe();
         }
     } else {
@@ -2078,8 +2092,11 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
     static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 40));
-    static_assert(not kRoutedW2A8 or (kM2Projected and kLowLatency and kNumRanks == 8 and kNumExperts == 512 and
-                  kNumTopk == 12 and kNumSharedExperts == 1 and kHidden == 1536 and kIntermediateHidden == 1536 and
+    constexpr bool kRegularW2 = not kM2Projected and kHidden == 5120 and kNumExperts == 160 and kNumTopk == 8 and
+        not kSiTUGLU and kW2Lut == layout::kMxFp2Lut and kW2Variant == 27 and not kW2ReturnBurst and not kPeerReturn;
+    constexpr bool kProjectedW2 = kM2Projected and kHidden == 1536 and kNumExperts == 512 and kNumTopk == 12;
+    static_assert(not kRoutedW2A8 or ((kProjectedW2 or kRegularW2) and kLowLatency and kNumRanks == 8 and
+                  kNumSharedExperts == 1 and kIntermediateHidden == 1536 and
                   not kRMSNorm and not kRoutedW8A8 and not kLinear1FP4 and not kLinear2FP4 and not kSharedW8A8));
     static_assert(not kBalanceDecodeRows or (kM2Projected and kLowLatency));
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());

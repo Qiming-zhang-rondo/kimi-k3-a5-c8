@@ -127,8 +127,11 @@ class SymmBuffer:
     Use low_latency=True on every rank.
     fp8xmxfp2+fp8xmxfp2 uses project-specific W2 codes (+0.5,+2,-0.5,-2).
     fp8xint2+fp8xint2 uses signed INT2 codes (0,+1,-2,-1). Both require
-    K32 UE8M0 scales, E4M3 inputs, one W8A8 shared expert and M2 EP8 with
+    K32 UE8M0 scales, E4M3 inputs, one W8A8 shared expert and EP8 with
     explicit low_latency=True. Packed uint8 does not identify its codebook.
+    In addition to projected M2, MXFP2 supports regular 5120/1536 SwiGLU
+    with 160 experts, Top-8, one shared expert and paired decoding.
+    Set hidden=5120 and leave the M2-only model_hidden at its default.
     The M2 projected layer uses one shared expert and defaults to SiTUGLU.
     Other buffer configurations default to SwiGLU.
 
@@ -364,6 +367,11 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    if not sym_buffer.m2_projected and sym_buffer.mma_type in _W2_FORMATS:
+        if (sym_buffer.mma_type != MXFP2_W2A8 or w2_variant not in ('auto', 'paired') or
+                w2_return_burst or low_latency is not True or (activation or sym_buffer.activation) != 'swiglu'):
+            raise ValueError('Regular W2 requires MXFP2, paired decoding, SwiGLU and explicit low_latency=True')
+        w2_variant = 'paired'
     w2_variant = _select_w2_variant(sym_buffer.mma_type, y.size(0), w2_variant, w2_return_burst, sym_buffer.model_hidden)
     if w2_variant not in _W2_VARIANTS or (w2_variant != 'base' and
                                           (sym_buffer.mma_type not in _W2_FORMATS or w2_return_burst)):
