@@ -1,6 +1,8 @@
-# 当前追加：修复Mooncake配置后续跑
+# 当前优先：落实metadata修正，单进程通过后才启动整套
 
-最新5e800908的报错已核对：同版本backend只支持protocol=ascend，metadata_server应为P2PHANDSHAKE。见[MOONCAKE_PROTOCOL_FIX](framework_integration/MOONCAKE_PROTOCOL_FIX.md)。保留原connector链及Recent128算子，不用删配置文件绕过；先修正两字段，再验证真实PD请求。
+最新eaecd7e已经通过protocol校验，但实际metadata_server仍为空。执行[逐步修正任务](framework_integration/MOONCAKE_PROTOCOL_FIX.md)：用[配置检查/副本生成工具](framework_integration/mooncake_config_guard.py)生成新副本，显式切换实际容器内启动脚本的MOONCAKE_CONFIG_PATH，要求CONFIG_READY及ACTUAL_BACKEND_CONFIG_OK，再做单进程Store客户端门禁。失败即停，不要反复启动8个模型worker。
+
+不得删配置、删Store、猜Redis/端口/升级包或重启其他人的服务。完整原始日志留内网；若仍失败，按任务表定位第一条内部ERROR，内网agent自行处理普通API/工具问题，再一次性回传脱敏结果。9项宿主配置检查和4个Bash代码块语法检查通过；实际设备、Store、PD尚待内网验证。
 
 ---
 

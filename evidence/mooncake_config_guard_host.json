@@ -1,0 +1,35 @@
+{
+  "status": "STATIC_CONFIG_GUARD_AND_HANDOFF_READY_RUNTIME_PENDING",
+  "report_commit": "eaecd7e4dd8f8c2e913c6198a0f3dbd9cabff4b3",
+  "confirmed_unfixed_field": "effective metadata_server remains empty",
+  "profile": "MXLLM c09 AscendStore P2PHANDSHAKE",
+  "fix_fields": {
+    "protocol": "ascend",
+    "metadata_server": "P2PHANDSHAKE"
+  },
+  "guard_host_checks": {
+    "count": 9,
+    "result": "PASS",
+    "cases": [
+      "reported_empty_metadata_blocks",
+      "exclusive_fixed_copy",
+      "source_and_other_fields_unchanged",
+      "old_env_path_blocks",
+      "new_env_path_ready",
+      "blank_master_override_blocks",
+      "existing_output_not_overwritten",
+      "TE_branch_flags_reported",
+      "other_nonempty_metadata_profile_not_rewritten"
+    ]
+  },
+  "syntax": {
+    "python": "PASS",
+    "bash_blocks": 4,
+    "result": "PASS"
+  },
+  "runtime_probe": "Use c09 MooncakeBackend.create_scheduler_client on an authorized isolated visible card; not run by external Codex",
+  "ret_neg1": "upstream v0.3.12 generic final INTERNAL_ERROR; installed post1 first error still required",
+  "service_actions": false,
+  "npu_execution": false,
+  "private_config_modified": false
+}
