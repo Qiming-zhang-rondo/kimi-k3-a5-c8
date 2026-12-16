@@ -21,9 +21,16 @@ class TestRegularWeights(unittest.TestCase):
             cls.dg = load_module('inference')
 
     def test_glm_dimensions_and_bytes(self):
+        for variant in ('paired', 'mul4', 'twice4'):
+            with self.subTest(variant=variant):
+                self._check_glm_dimensions_and_bytes(variant)
+        with self.assertRaisesRegex(ValueError, 'Unsupported regular W2'):
+            rw._make_weights(self.dg, 7, 'cpu', experts=1, w2_variant='mul4_balance')
+
+    def _check_glm_dimensions_and_bytes(self, variant):
         # One full expert keeps the CPU suite small. Verify every row, including
         # 20 K tiles for gate/up and just 6 K tiles for the down projection.
-        routed, shared = rw._make_weights(self.dg, 7, 'cpu', experts=1)
+        routed, shared = rw._make_weights(self.dg, 7, 'cpu', experts=1, w2_variant=variant)
         self.assertEqual(set(routed), {'w2', 'w4', 'w8'})
         gen = torch.Generator().manual_seed(1729 + 7)
         shared_gen = torch.Generator().manual_seed(2293)
@@ -33,7 +40,10 @@ class TestRegularWeights(unittest.TestCase):
                                          ('w8', 1, torch.float8_e4m3fn), ('shared', 1, torch.float8_e4m3fn)):
                 batch = () if name == 'shared' else (1,)
                 w, sf = (shared if name == 'shared' else routed[name])[layer]
-                self.assertEqual(w.shape, (*batch, blocks, 256, k // divisor))
+                if name == 'w2' and variant != 'paired':
+                    self.assertEqual(w.shape, (*batch, blocks, k // 256, 64, 256))
+                else:
+                    self.assertEqual(w.shape, (*batch, blocks, 256, k // divisor))
                 self.assertEqual(sf.shape, (*batch, blocks, k // 64, 256))
                 self.assertEqual((w.dtype, sf.dtype), (dtype, torch.int16))
                 self.assertTrue(w.is_contiguous() and sf.is_contiguous())
@@ -49,13 +59,23 @@ class TestRegularWeights(unittest.TestCase):
                 q = raw[rows]
                 codes = torch.stack([(q >> shift) & 3 for shift in (0, 2, 4, 6)], -1)
                 nz = codes.reshape(256, k // 32, 32).transpose(0, 1).flatten()
-                p = routed['w2'][layer][0][0, b].reshape(-1, 256)
-                decoded = torch.stack([(p >> shift) & 3 for shift in (0, 2, 4, 6)], 1)
-                self.assertTrue(torch.equal(decoded.flatten(), nz))
+                e4m3 = 0x30 + 0x10 * (nz & 1) + 0x80 * (nz >> 1)
+                p = routed['w2'][layer][0][0, b]
+                if variant == 'paired':
+                    decoded = torch.stack([(p.reshape(-1, 256) >> shift) & 3 for shift in (0, 2, 4, 6)], 1)
+                    self.assertTrue(torch.equal(decoded.flatten(), nz))
+                else:
+                    # Each 16 KiB tile yields two consecutive 32 KiB NZ halves.
+                    # Emulate the VF arithmetic without using the packing table.
+                    x = p.reshape(-1, 16384).int() * 257
+                    halves = []
+                    for factor in (0x0c04, 0x0901):
+                        v = ((x * factor) & 0x9090) + 0x3030
+                        halves.append(torch.stack([v & 255, v >> 8], -1).byte())
+                    self.assertTrue(torch.equal(torch.stack(halves, 1).flatten(), e4m3))
                 e2m1 = 1 + 3 * (nz & 1) + 8 * (nz >> 1)
                 packed = e2m1[::2] | (e2m1[1::2] << 4)
                 self.assertTrue(torch.equal(routed['w4'][layer][0][0, b].view(torch.uint8).flatten(), packed))
-                e4m3 = 0x30 + 0x10 * (nz & 1) + 0x80 * (nz >> 1)
                 self.assertTrue(torch.equal(routed['w8'][layer][0][0, b].view(torch.uint8).flatten(), e4m3))
                 for name, bias in (('w2', 0), ('w4', 6), ('w8', 0)):
                     expected = (sf[rows] + bias).view(torch.int16).T

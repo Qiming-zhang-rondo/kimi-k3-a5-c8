@@ -135,11 +135,11 @@ choices = ("paired", "w4", "w8") if regular else (*variants, "burst", "w4", "w8"
 selected = os.getenv("W2_PROBE_VARIANTS", ",".join(choices)).split(",")
 if regular:
     meta.update(regular=True, hidden=5120, num_topk=8, num_experts=160, activation="swiglu")
-    if not set(selected) <= set(choices):
-        sys.exit("Regular EP8 probes support paired, w4 and w8")
+    if not set(selected) <= set(choices) | {"mul4", "twice4"}:
+        sys.exit("Regular EP8 probes support paired, mul4, twice4, w4 and w8")
 if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst", "w4", "w8"}:
     sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")
-if model_hidden != 5120 and "W2_PROBE_VARIANTS" in os.environ:
+if not regular and model_hidden != 5120 and "W2_PROBE_VARIANTS" in os.environ:
     for name in selected:
         if name in small_5120:
             sys.exit(f"{name} requires W2_PROBE_MODEL_HIDDEN=5120")
@@ -148,7 +148,7 @@ for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), select
         continue
     if name in ("hybrid", "mask3", "hybrid8") and fmt != "mxfp2":
         continue
-    if name in small_5120:
+    if not regular and name in small_5120:
         if fmt != "mxfp2" or model_hidden != 5120 or m != 64:
             continue
         m = small_5120[name]

@@ -9,12 +9,19 @@ py="${PYTHON:-python3}"
 py="$("$py" -c 'import sys; print(sys.executable)')"
 task="${1:-smoke}"
 if (( $# )); then shift; fi
+if [[ -f regular_trace.json && ! "$task" =~ ^(cycles|build|compile|cpu)$ ]]; then
+    echo 'Diagnostic tree. Run cycles here and use a clean build for layer timing.' >&2
+    exit 2
+fi
 case "$task" in
   int2_5120) exec "$py" tests/int2_5120.py "$@" ;;
   compile) exec bash tests/compile_probe.sh "$root/deepgemm" "$root/.run/offline" ;;
   cpu) export TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"; exec "$py" -m unittest discover -s tests -v "$@" ;;
+  cycles)
+    [[ -f regular_trace.json ]] || { echo 'Run tests/regular_trace_build.py to create a separate diagnostic tree first.' >&2; exit 2; }
+    ;;
   prepare|aiv|aivprof|build|hccl|smoke|regular|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
-  *) echo 'Usage: bash run.sh [cpu|compile|prepare|aiv|aivprof|build|hccl|smoke|regular|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|prepare|aiv|aivprof|build|hccl|smoke|regular|cycles|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -113,6 +120,9 @@ if torch.npu.device_count() < 8:
     raise RuntimeError("This test requires 8 allocated visible NPUs on one EP8 host")
 print('EP8', torch.npu.get_device_name(0), dg._C.__file__, flush=True)
 PY
+if [[ "$task" == cycles ]]; then
+    exec "$py" -m torch.distributed.run --standalone --nproc-per-node=8 tests/regular_cycles.py "$@"
+fi
 if [[ "$task" == regular ]]; then
     exec "$py" -m torch.distributed.run --standalone --nproc-per-node=8 tests/ep8_regular.py "$@"
 fi

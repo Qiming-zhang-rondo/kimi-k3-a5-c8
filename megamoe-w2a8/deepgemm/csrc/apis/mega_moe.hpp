@@ -281,8 +281,9 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 40 and !w2_return_burst));
     DJ_HOST_ASSERT(w2_variant < 28 or workspace.config.w2_lut == layout::kMxFp2Lut,
                    "hybrid, hybrid8, mask3, balance, mul and front variants require MXFP2 weights");
-    DJ_HOST_ASSERT(w2_variant < 32 or w2_variant > 35 or (model_hidden == 5120 and num_tokens <= 64),
-                   "mul decoding requires H=5120 and M<=64");
+    const bool regular_mul = not m2_projected and (w2_variant == 32 or w2_variant == 33);
+    DJ_HOST_ASSERT(w2_variant < 32 or w2_variant > 35 or regular_mul or (model_hidden == 5120 and num_tokens <= 64),
+                   "Projected mul decoding requires H=5120 and M<=64");
     DJ_HOST_ASSERT(w2_variant < 34 or w2_variant > 35 or (num_tokens >= 5 and num_tokens <= 8),
                    "balanced mul decoding requires M=5..8");
     DJ_HOST_ASSERT(w2_variant < 36 or (model_hidden == 5120 and num_tokens <= 8),
@@ -291,8 +292,8 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(w2_variant != 31 or (model_hidden == 5120 and num_tokens <= 8),
                    "balance requires H=5120 and M<=8");
     if (w2 and not m2_projected) {
-        DJ_HOST_ASSERT(w2_variant == 27 and not situglu,
-                       "Regular MXFP2 requires paired decoding and SwiGLU");
+        DJ_HOST_ASSERT((w2_variant == 27 or regular_mul) and not situglu,
+                       "Regular MXFP2 requires paired, mul4 or twice4 decoding and SwiGLU");
     }
     if (w2 or m2_w4) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,

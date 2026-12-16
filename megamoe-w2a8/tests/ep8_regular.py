@@ -50,8 +50,9 @@ def inputs(rank, size, seed, pattern):
     return x.npu(), ids.npu(), gates.npu(), counts
 
 
-def make_op(dg, name, buf, routed, shared, x, ids, gates):
+def make_op(dg, name, buf, routed, shared, x, ids, gates, w2_variant=VARIANT['w2']):
     m = x.size(0)
+    variant = w2_variant if name == 'w2' else VARIANT[name]
 
     def op(stats=None):
         if m:
@@ -62,7 +63,7 @@ def make_op(dg, name, buf, routed, shared, x, ids, gates):
         y = x.new_empty(x.shape)
         separate = dg.fp8_fp4_mega_moe(
             y, *routed[name], buf, *shared, cumulative_local_expert_recv_stats=stats,
-            activation='swiglu', low_latency=True, w2_variant=VARIANT[name])
+            activation='swiglu', low_latency=True, w2_variant=variant)
         if separate is not None:
             raise RuntimeError('Unexpected separate shared output from regular MegaMoE')
         return y
@@ -159,7 +160,7 @@ def write_results(args, records, extension):
                 revision=identifier('W2_REVISION'), source_id=identifier('W2_SOURCE_ID'),
                 extension_sha256=hashlib.sha256(Path(extension).read_bytes()).hexdigest(),
                 dimensions=SHAPE, ep=8, transport='hccl', low_latency=True,
-                mma_types=MMA, variants=VARIANT, shared_mma_type=MMA['w8'], a8='MXFP8',
+                mma_types=MMA, variants=dict(VARIANT, w2=args.w2_variant), shared_mma_type=MMA['w8'], a8='MXFP8',
                 weight_format='mxfp2', codebook=[0.5, 2., -0.5, -2.], group_size=32,
                 reference='equivalent_w8', routing='synthetic_external_topk',
                 scope='bf16_mx_quant+route_copy+regular_moe_with_shared',
@@ -190,7 +191,7 @@ def run(args):
     rank = dist.get_rank()
     warmup(torch, dist, rank)
     buffers = make_buffers(dg, dist.group.WORLD, args.capacity)
-    routed, shared = make_weights(rank)
+    routed, shared = make_weights(rank, w2_variant=args.w2_variant)
     records = []
     with torch.no_grad():
         for seed, size, pattern in itertools.product(args.seeds, args.sizes, args.patterns):
@@ -198,7 +199,8 @@ def run(args):
                 print(f'REGULAR EP8 M={size} {seed=} {pattern=}', flush=True)
             x, ids, gates, counts = inputs(rank, size, seed, pattern)
             expected = counts.chunk(8)[rank]
-            ops = {k: make_op(dg, k, buf, routed, shared, x, ids, gates) for k, buf in buffers.items()}
+            ops = {k: make_op(dg, k, buf, routed, shared, x, ids, gates, w2_variant=args.w2_variant)
+                   for k, buf in buffers.items()}
             row = dict(seed=seed, size=size, pattern=pattern, counts=counts.tolist(), precision={})
             for k in MMA:
                 clear_routes(buffers[k], x.size(0))
@@ -229,6 +231,7 @@ def run(args):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=('precision', 'perf'), default='precision')
+    parser.add_argument('--w2-variant', choices=('paired', 'mul4', 'twice4'), default=VARIANT['w2'])
     parser.add_argument('--sizes', type=int, nargs='+', default=[2, 8])
     parser.add_argument('--patterns', nargs='+', choices=('uniform', 'hot', 'sparse', 'zero'), default=['uniform'])
     parser.add_argument('--seeds', type=int, nargs='+', default=[127])

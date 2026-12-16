@@ -24,7 +24,7 @@ def _scales(gen, shape):
                          generator=gen, dtype=torch.uint8).view(torch.int16)
 
 
-def _expert(dg, gen, shapes, tables):
+def _expert(dg, gen, shapes, tables, layout):
     raw, expanded, fp4 = [], [], []
     for n, k in shapes:
         q = torch.randint(256, (1, n, k // 4), generator=gen, dtype=torch.uint8)
@@ -35,12 +35,16 @@ def _expert(dg, gen, shapes, tables):
         fp4.append((tables[1][idx].view(1, n, k // 2).view(torch.int8), sf))
     # Only the W4 transform adds six to the exponents to compensate for
     # the native unpacker's division by 64.
-    return dict(w2=dg.transform_w2a8_weights(*raw, weight_format='mxfp2'),
+    return dict(w2=dg.transform_w2a8_weights(*raw, weight_format='mxfp2', layout=layout),
                 w4=dg.transform_weights_for_mega_moe(*fp4, mma_type=W4, activation='swiglu'),
                 w8=dg.transform_weights_for_mega_moe(*expanded, mma_type=W8, activation='swiglu'))
 
 
-def _make_weights(dg, rank, device, experts=LOCAL_EXPERTS, hidden=HIDDEN, intermediate=INTERMEDIATE):
+def _make_weights(dg, rank, device, experts=LOCAL_EXPERTS, hidden=HIDDEN, intermediate=INTERMEDIATE,
+                  w2_variant='paired'):
+    if w2_variant not in ('paired', 'mul4', 'twice4'):
+        raise ValueError(f'Unsupported regular W2 variant {w2_variant!r}')
+    layout = 'striped' if w2_variant == 'paired' else 'mul'
     shapes = ((2 * intermediate, hidden), (hidden, intermediate))
     tables = _tables()
     gen = torch.Generator().manual_seed(1729 + rank)
@@ -48,7 +52,7 @@ def _make_weights(dg, rank, device, experts=LOCAL_EXPERTS, hidden=HIDDEN, interm
     # Keep only one expert's temporary layouts on the host. Use byte views
     # for transfers so no FP8 or packed scale conversion occurs on the NPU.
     for i in range(experts):
-        for name, layers in _expert(dg, gen, shapes, tables).items():
+        for name, layers in _expert(dg, gen, shapes, tables, layout).items():
             if i == 0:
                 routed[name] = tuple(tuple(torch.empty((experts, *src.shape[1:]), dtype=src.dtype,
                                                        device=device) for src in pair) for pair in layers)
@@ -65,8 +69,8 @@ def _make_weights(dg, rank, device, experts=LOCAL_EXPERTS, hidden=HIDDEN, interm
                          for pair in shared)
 
 
-def make_weights(rank):
+def make_weights(rank, w2_variant='paired'):
     """Return routed W2/W4/W8 pairs and one common W8 pair of layers on this rank's NPU."""
     import deep_gemm as dg
 
-    return _make_weights(dg, rank, 'npu')
+    return _make_weights(dg, rank, 'npu', w2_variant=w2_variant)

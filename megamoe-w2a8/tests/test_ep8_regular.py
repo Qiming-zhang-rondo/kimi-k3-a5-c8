@@ -19,7 +19,8 @@ class TestRegular(unittest.TestCase):
     def test_cli_and_report(self):
         with redirect_stderr(io.StringIO()):
             for argv in (['--task', 'perf', '--samples', '7'], ['--sizes', '1', '1'],
-                         ['--sizes', '0'], ['--sizes', '4097'], ['--repeats', '0']):
+                         ['--sizes', '0'], ['--sizes', '4097'], ['--repeats', '0'],
+                         ['--w2-variant', 'twice4_balance']):
                 with self.assertRaises(SystemExit):
                     regular.parse_args(argv)
         args = regular.parse_args(['--task', 'perf', '--sizes', '2', '4', '--output', '/private/out.json'])
@@ -32,6 +33,18 @@ class TestRegular(unittest.TestCase):
         meta = json.loads(payload)['meta']
         self.assertEqual(meta['source_id'], 'a' * 64)
         self.assertEqual((len(meta['crossover_orders']), meta['samples_per_order']), (6, 4))
+        self.assertEqual(meta['variants'], dict(w2='paired', w4='base', w8='base'))
+
+    def test_requested_variant_in_report(self):
+        for name in ('mul4', 'twice4'):
+            args = regular.parse_args(['--w2-variant', name])
+            with patch.object(Path, 'mkdir'), patch.object(Path, 'read_bytes', return_value=b'so'), \
+                    patch.object(Path, 'write_text') as write:
+                regular.write_results(args, [], 'module.so')
+            meta = json.loads(write.call_args.args[0])['meta']
+            self.assertEqual(meta['variants'], dict(w2=name, w4='base', w8='base'))
+            self.assertEqual(meta['args']['w2_variant'], name)
+        self.assertEqual(regular.VARIANT['w2'], 'paired')
 
     def test_regular_buffers_and_call(self):
         def buffer(*args, **kwargs):
@@ -67,6 +80,12 @@ class TestRegular(unittest.TestCase):
         regular.make_op(dg, 'w2', buffers['w2'], routed, ('s1', 's2'), x, 'ids', 'gates')()
         self.assertEqual(dg._C._dynamic_mx_quant_into.call_count, 3)
         self.assertEqual(dg.fp8_fp4_mega_moe.call_count, 4)
+        for variant in ('mul4', 'twice4'):
+            for name, buf in buffers.items():
+                regular.make_op(dg, name, buf, routed, ('s1', 's2'), x, 'ids', 'gates', w2_variant=variant)()
+                call = dg.fp8_fp4_mega_moe.call_args
+                self.assertEqual(call.kwargs['w2_variant'], variant if name == 'w2' else 'base')
+                self.assertEqual(call.args[1:3], routed[name])
         invalid = buffer()
         invalid.shared_l1_acts_sf = invalid.x
         dg.SymmBuffer.side_effect = lambda *a, **k: invalid

@@ -528,5 +528,7 @@ int main() {
         else if (m==8) rows.assign(20,1);
         else if (m!=1) rows[19]=m+1;
         check<false,layout::kMxFp2Lut,W2Policy<27>::producer,0,true>(m,rows,regular);
+        check<false,layout::kMxFp2Lut,W2Policy<32>::producer,0,true>(m,rows,regular);
+        check<false,layout::kMxFp2Lut,W2Policy<33>::producer,0,true>(m,rows,regular);
     }
 }

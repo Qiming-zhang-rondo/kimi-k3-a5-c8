@@ -23,9 +23,13 @@ class TestRegularProbe(unittest.TestCase):
     def test_glm_ep8_templates(self):
         # Progress covers the maximum routed blocks, twenty local experts
         # and shared blocks. The second case exercises non-aligned capacity.
-        for capacity, progress in ((4096, 2084), (257, 151)):
+        for capacity, progress, extra in ((4096, 2084, False), (257, 151, False), (4096, 2084, True)):
             with self.subTest(capacity=capacity), TemporaryDirectory() as directory:
-                result = emit(directory, W2_PROBE_CAPACITY=str(capacity))
+                variants = dict(paired=27, w4=0, w8=0)
+                if extra:
+                    variants.update(mul4=32, twice4=33)
+                opts = dict(W2_PROBE_VARIANTS=','.join(variants)) if extra else {}
+                result = emit(directory, W2_PROBE_CAPACITY=str(capacity), **opts)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn('PASS', result.stdout)
                 run, = Path(directory).glob('w2-probe-*')
@@ -34,14 +38,14 @@ class TestRegularProbe(unittest.TestCase):
                 self.assertEqual(meta['activation'], 'swiglu')
                 self.assertEqual(meta['max_progress_blocks'], progress)
                 cases = {row['label']: row for row in meta['cases']}
-                self.assertEqual(len(meta['cases']), 3)
-                self.assertEqual(set(cases), {'regular_paired', 'regular_w4', 'regular_w8'})
+                self.assertEqual(len(meta['cases']), len(variants))
+                self.assertEqual(set(cases), {'regular_' + v for v in variants})
                 for name, row in cases.items():
-                    paired = name == 'regular_paired'
+                    variant = variants[name.removeprefix('regular_')]
                     expected = [8, 160, 1, capacity, 8, 5120, 1536, True, progress, 'bfloat16_t',
                                 False, False, False, False, False, False, False, name == 'regular_w8',
-                                False, False, False, False, 0xc0b04030 if paired else 0, False,
-                                27 if paired else 0, 3072]
+                                False, False, False, False, 0xc0b04030 if variant else 0, False,
+                                variant, 3072]
                     self.assertEqual(row['status'], 'EMITTED')
                     self.assertEqual(row['template_args'], expected)
                     # Check the actual CANN source, including unsigned LUT and variant literals.
@@ -54,6 +58,8 @@ class TestRegularProbe(unittest.TestCase):
 
     def test_projected_options_rejected(self):
         for opts, reason in [({'W2_PROBE_VARIANTS': 'front2'}, 'Regular EP8'),
+                             ({'W2_PROBE_VARIANTS': 'mul4_balance'}, 'Regular EP8'),
+                             ({'W2_PROBE_VARIANTS': 'twice4_balance'}, 'Regular EP8'),
                              ({'W2_PROBE_MODEL_HIDDEN': '5120'}, 'M2-only')]:
             with self.subTest(opts=opts), TemporaryDirectory() as directory:
                 result = emit(directory, **opts)

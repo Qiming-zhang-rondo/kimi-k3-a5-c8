@@ -578,7 +578,7 @@ __aicore__ inline void aiv0_w2_split_pipeline(__gm__ uint8_t* buffer, uint32_t n
 }
 
 // The two routed projections have identical K for M2. Regular GLM uses
-// K5120 then K1536 with the three-slot paired decoder. Variants 0/1 stream 3x16 KiB.
+// K5120 then K1536 with three slots for paired, mul4 or twice4. Variants 0/1 stream 3x16 KiB.
 // Variants 2/3/4 stage a full 96 KiB stripe in three independently owned
 // regions. All use double-buffered 64 KiB NZ tiles and the same L1B events.
 // Only the paired AIC consumes L1B. Shared GEMMs fetch W8 directly and the
@@ -601,7 +601,8 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     constexpr uint32_t kPackedBytes = BLOCK_N * BLOCK_K / 4;
     static_assert(cfg.w2_lut != 0 and cfg.hidden % BLOCK_K == 0 and cfg.intermediate_hidden % BLOCK_K == 0);
     static_assert(kTiles % kNZStages == 0 and kSecondTiles % kNZStages == 0);
-    static_assert(kRegular ? (kTiles == 20 and kSecondTiles == 6 and kVariant == 12 and
+    static_assert(kRegular ? (kTiles == 20 and kSecondTiles == 6 and
+                              (kVariant == 12 or kVariant == 16 or kVariant == 17) and
                               cfg.w2_lut == layout::kMxFp2Lut and kPackedStages == kNumL1BStages) :
                              (kTiles == 6 and kSecondTiles == kTiles and kTiles % kNumL1BStages == 0 and
                               (kFIFO or kTiles % kPackedStages == 0)));
@@ -672,7 +673,9 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
                 wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
                 if constexpr (kVariant >= 16) {
                     static_assert(cfg.w2_lut == layout::kMxFp2Lut);
-                    vf_unpack_mxfp2_mul<BLOCK_N * BLOCK_K, kVariant == 17, 4>(packed[p].ptr(), nz[z].ptr());
+                    constexpr uint32_t kRegularMul4Unroll = 4;
+                    constexpr uint32_t kUnroll = kRegular and kVariant == 16 ? kRegularMul4Unroll : 4;
+                    vf_unpack_mxfp2_mul<BLOCK_N * BLOCK_K, kVariant == 17, kUnroll>(packed[p].ptr(), nz[z].ptr());
                 } else if constexpr (kVariant == 5 or kVariant == 6 or kVariant == 9)
                     vf_unpack_w2_unroll<BLOCK_N * BLOCK_K, cfg.w2_lut, kVariant == 5 ? 2 : 4>(packed[p].ptr(), nz[z].ptr());
                 else if constexpr ((kVariant == 13 or kVariant == 15) and cfg.w2_lut == layout::kMxFp2Lut)
@@ -2093,7 +2096,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
     static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 40));
     constexpr bool kRegularW2 = not kM2Projected and kHidden == 5120 and kNumExperts == 160 and kNumTopk == 8 and
-        not kSiTUGLU and kW2Lut == layout::kMxFp2Lut and kW2Variant == 27 and not kW2ReturnBurst and not kPeerReturn;
+        not kSiTUGLU and kW2Lut == layout::kMxFp2Lut and
+        (kW2Variant == 27 or kW2Variant == 32 or kW2Variant == 33) and not kW2ReturnBurst and not kPeerReturn;
     constexpr bool kProjectedW2 = kM2Projected and kHidden == 1536 and kNumExperts == 512 and kNumTopk == 12;
     static_assert(not kRoutedW2A8 or ((kProjectedW2 or kRegularW2) and kLowLatency and kNumRanks == 8 and
                   kNumSharedExperts == 1 and kIntermediateHidden == 1536 and

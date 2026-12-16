@@ -385,7 +385,7 @@ class TestForward(unittest.TestCase):
         buf.m2_projected, buf.activation, buf.hidden = False, 'swiglu', 5120
         buf.num_experts, buf.num_topk, buf.num_max_tokens_per_rank = 160, 8, 4096
         with patch.object(self.dg._C, 'fp8_fp4_mega_moe', return_value=None) as launch:
-            for m in (0, 2, 64, 65, 1025, 4096):
+            for m in (0, 2, 5, 8, 64, 65, 1025, 4096):
                 y = torch.empty((m, 5120), dtype=torch.bfloat16, device='meta')
                 for opts in ({}, dict(w2_variant='auto'), dict(w2_variant='paired')):
                     with self.subTest(m=m, opts=opts):
@@ -397,6 +397,14 @@ class TestForward(unittest.TestCase):
                         self.assertEqual(args[9:17], (4096, 160, 8, 5120, 1536, 1, (1, 1, 32), 'swiglu'))
                         self.assertEqual(args[-9:-6], (True, self.dg.MXFP2_W2A8, False))
                         self.assertEqual(args[-4:], (False, False, 27, 3072))
+                # M=5..8 must not select the balanced projected IDs 34 and 35.
+                mul = (torch.empty(1, 1, 1, 64, 256, dtype=torch.uint8), torch.empty(0))
+                for name, variant in (('mul4', 32), ('twice4', 33)):
+                    with self.subTest(m=m, name=name):
+                        launch.reset_mock()
+                        self.dg.fp8_fp4_mega_moe(y, mul, mul, buf, (), (), low_latency=True, w2_variant=name)
+                        launch.assert_called_once()
+                        self.assertEqual(launch.call_args.args[-4:], (False, False, variant, 3072))
             y = torch.empty(2, 5120, dtype=torch.bfloat16)
             for mma in ('fp8xfp4+fp8xfp4', 'fp8xfp8+fp8xfp8'):
                 buf.mma_type = mma
@@ -409,10 +417,17 @@ class TestForward(unittest.TestCase):
         self.buf.m2_projected, self.buf.activation, self.buf.hidden = False, 'swiglu', 5120
         self.buf.num_experts, self.buf.num_topk = 160, 8
         y = torch.empty(2, 5120, dtype=torch.bfloat16)
-        invalid = [dict(w2_variant=v) for v in (*self.dg._W2_VARIANTS, 'typo') if v != 'paired']
+        invalid = [dict(w2_variant=v) for v in (*self.dg._W2_VARIANTS, 'typo')
+                   if v not in ('paired', 'mul4', 'twice4')]
         invalid.extend([dict(low_latency=False), dict(low_latency=None), dict(w2_return_burst=True),
                         dict(activation='situglu'), dict(mma_type=self.dg.W2A8)])
         with patch.object(self.dg._C, 'fp8_fp4_mega_moe') as launch:
+            mul = (torch.empty(1, 1, 1, 64, 256, dtype=torch.uint8), torch.empty(0))
+            striped = (torch.empty(1, 1, 256, 64, dtype=torch.uint8), torch.empty(0))
+            for variant in ('auto', 'paired', 'mul4', 'twice4'):
+                for l1, l2 in ((mul, striped), (striped, mul)):
+                    with self.subTest(variant=variant), self.assertRaisesRegex(ValueError, 'layout'):
+                        self.dg.fp8_fp4_mega_moe(y, l1, l2, self.buf, (), (), low_latency=True, w2_variant=variant)
             for opts in invalid:
                 with self.subTest(opts=opts), self.assertRaisesRegex(ValueError, 'Regular W2'):
                     kwargs = dict(low_latency=True) | opts
