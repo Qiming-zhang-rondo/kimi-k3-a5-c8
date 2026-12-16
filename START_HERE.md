@@ -1,3 +1,7 @@
+## 核对实际 worker 的 hot128 head 数
+
+执行 [head 和内核命中检查](framework_integration/HOT128_HEAD_CHECK.md)。上次 `--heads 8` 是测试参数，从已运行 worker 读取真实 `local_heads` 和选路后再判断。原统一接入流程如下。
+
 # GLM hot128 在 VA 上统一接入
 
 执行 [P/D 共用库的完整步骤](framework_integration/UNIFIED_HOT128_VA.md)。P、D 均用 `--arm candidate` 与同一个 `--expect-library-sha256`。使用 VA 构建的 `libqsfa_recent128_direct.so`。T≤8 的适用形状走 `_nopack_b_reader`，大 T 走同库原生 S1。一次完成扩展 batch Graph 门禁、实际 worker 库核对、每个 rank 的运行 trace 和真实 PD 请求。

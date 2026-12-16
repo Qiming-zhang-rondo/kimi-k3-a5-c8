@@ -63,6 +63,22 @@ class CollectDecodeStateTests(unittest.TestCase):
         self.assertEqual(item['prepared_buckets_not_replay_evidence'][0]['derived_old_aic'],4)
         self.assertFalse(result['recent_replay_proven'])
 
+    def test_partial_head_snapshot_keeps_runtime_heads_and_fallback_reason(self):
+        entry = "qsfa_recent128_batched_kv_split_attention"
+        reader = NS(last_call_metadata=dict(kernel="batched_kv_split4", tokens=4, requests=1,
+            kernel_entry=entry, direct_query_requested=True, direct_query=False,
+            direct_query_fallback_reason="requires_full_64_head_groups"))
+        runtime = NS(reader=reader, impl=NS(local_num_heads=8), config=NS(single_pass_kernel="batched_kv_split4"))
+        state = NS(runtime_layers=[runtime])
+        with patch.dict(sys.modules, {"sfa_recent128.serving_runtime": NS(_STATES={"owner": state})}):
+            result = M.collect_live_decode_state(self.worker())
+        row, = result["states"][0]["python_last_calls_not_replay_evidence"]
+        self.assertEqual(row["local_heads"], 8)
+        self.assertEqual(row["kernel_entry"], entry)
+        self.assertEqual(row["direct_query_fallback_reason"], "requires_full_64_head_groups")
+        self.assertFalse(row["direct_query"])
+        self.assertFalse(result["recent_replay_proven"])
+
 class MxllmHookTests(unittest.TestCase):
     def setUp(self):
         self.root = Path("/isolated/mx")

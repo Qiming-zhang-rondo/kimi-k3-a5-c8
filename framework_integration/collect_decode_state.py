@@ -203,7 +203,9 @@ def collect_live_decode_state(worker):
                                             prepared_paths[(tokens,requests,*record)]+=1
                 last=getattr(reader,"last_call_metadata",None)
                 if type(last) is dict:
-                    fields=tuple(last.get(name) for name in ("kernel","tokens","requests","head_groups","split_count","aic_count"))
+                    fields=(heads, *(last.get(name) for name in (
+                        "kernel","tokens","requests","head_groups","split_count","aic_count",
+                        "kernel_entry","direct_query_requested","direct_query","direct_query_fallback_reason")))
                     if all(value is None or type(value) in (str,int,bool) for value in fields):
                         python_calls[fields]+=1
             identity=getattr(getattr(reader,"bridge",None),"_serving_build_identity",None)
@@ -233,8 +235,11 @@ def collect_live_decode_state(worker):
             prepared_entry_proofs_not_replay_evidence=[dict(tokens=t,requests=b,selected_path=p,
                 kernel_entry=e,reduction_entry=r,split_count=s,aic_count=a,prepared_groups=n)
                 for (t,b,p,e,r,s,a),n in prepared_paths.items()],
-            python_last_calls_not_replay_evidence=[dict(kernel=k,tokens=t,requests=b,head_groups=g,
-                split_count=s,aic_count=a,layers_with_snapshot=n) for (k,t,b,g,s,a),n in python_calls.items()],
+            python_last_calls_not_replay_evidence=[
+                dict(local_heads=h,kernel=k,tokens=t,requests=b,head_groups=g,split_count=s,aic_count=a,
+                     kernel_entry=entry,direct_query_requested=requested,direct_query=direct,
+                     direct_query_fallback_reason=reason,layers_with_snapshot=n)
+                for (h,k,t,b,g,s,a,entry,requested,direct,reason),n in python_calls.items()],
             route_table_uploads=getattr(owner,"request_table_uploads",None),
             route_table_reuses=getattr(owner,"request_table_reuses",None),
             routing_lanes=[dict(uploads=getattr(lane,"request_table_uploads",None),
