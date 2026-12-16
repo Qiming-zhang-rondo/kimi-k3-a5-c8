@@ -1,0 +1,28 @@
+{
+  "status": "CONFIG_MISMATCH_CONFIRMED_RETEST_PENDING",
+  "report_commit": "5e80090892bcb19b49ddbc686cc3905dc03c2651",
+  "upstream_commit": "c09d3e20b9c45c80b34ae3781440d90904a44023",
+  "failure_stage": "MooncakeBackend construction before attention execution",
+  "supported_protocol": "ascend",
+  "from_file_default_protocol": "ascend",
+  "required_metadata_server": "P2PHANDSHAKE",
+  "minimal_changes": {
+    "protocol": {
+      "reported": "rdma",
+      "correct": "ascend"
+    },
+    "metadata_server": {
+      "reported": "",
+      "correct": "P2PHANDSHAKE"
+    }
+  },
+  "preserve": [
+    "actual master endpoint and environment override",
+    "existing memory budgets",
+    "native PD child connector and AscendStore child",
+    "attention library and cache layouts"
+  ],
+  "no_file_claim": "same connector/config path would raise on unconditional file open; effective startup change unverified",
+  "service_actions": false,
+  "new_runtime_code": false
+}

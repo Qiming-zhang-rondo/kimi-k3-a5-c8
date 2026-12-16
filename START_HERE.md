@@ -1,3 +1,9 @@
+# 当前追加：修复Mooncake配置后续跑
+
+最新5e800908的报错已核对：同版本backend只支持protocol=ascend，metadata_server应为P2PHANDSHAKE。见[MOONCAKE_PROTOCOL_FIX](framework_integration/MOONCAKE_PROTOCOL_FIX.md)。保留原connector链及Recent128算子，不用删配置文件绕过；先修正两字段，再验证真实PD请求。
+
+---
+
 # GLM Recent-128 · MXLLM 隔离接入及服务实测
 
 内网 Agent 从 [AGENTS.md](AGENTS.md) 与 [VA_TODAY.md 续跑步骤](VA_TODAY.md#resume) 开始。上一轮 64c26d7 已校验双库。请用新脚本处理旧包冲突，完成实际 MXLLM 接入，确认每个 D rank 的小 T 新内核命中和 A/B 精度，再测 TTFT、TPOT。只在已授权的隔离测试资源执行。
