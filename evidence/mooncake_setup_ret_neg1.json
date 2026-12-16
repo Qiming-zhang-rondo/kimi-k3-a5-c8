@@ -1,0 +1,79 @@
+{
+  "issue": "MooncakeBackend store.setup() returns ret=-1 even with protocol=ascend and running mooncake_master",
+  "reported_date": "2026-12-16",
+  "machine": "2001 (10.83.90.119), 8x Ascend950DT, CANN 9.2.1",
+  "container": "hot128 (image: deepinfer_p:latest from SWR v0.30.0_hot128_p_20261210)",
+  "vllm_ascend_commit": "c09d3e20b9c45c80b34ae3781440d90904a44023",
+
+  "original_error": {
+    "location": "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py:297",
+    "error": "RuntimeError: Initialize mooncake failed.",
+    "detail_line": "mooncake_backend.py:292: Initialize mooncake failed. ret=-1, metadata_server=. Check mooncake config and network.",
+    "all_workers": "TP0-TP7 all fail with same error during ensure_kv_transfer_initialized -> KVConnectorFactory.create_connector -> mooncake_backend._setup_store()",
+    "trigger": "launch_hot_p.sh starting vllm with kv_transfer enabled (PD disaggregated serving)"
+  },
+
+  "progress_so_far": {
+    "fixed_protocol": {
+      "before": "mooncake.json had protocol='rdma' 鈫?NotImplementedError: MooncakeBackend does not support protocol 'rdma'",
+      "root_cause": "mooncake_backend.py:194 checks `if self.config.protocol != 'ascend':` 鈥?only 'ascend' is accepted",
+      "fix": "Changed mooncake.json protocol to 'ascend' (also the default from from_file)",
+      "result": "Protocol check now passes, but store.setup() still fails with ret=-1"
+    },
+    "cleared_zombies": {
+      "before": "Leftover VLLM::Worker_TP processes held ports 20091-20731 causing metadata registration conflicts",
+      "evidence": "ss -tlnp showed VLLM::Worker_TP holding ports; real_client.cpp logs 'Failed to create client (possibly due to metadata registration conflict), release port and retry'",
+      "fix": "docker restart hot128 cleared all zombies",
+      "result": "Ports freed but store.setup() still returns ret=-1"
+    }
+  },
+
+  "current_state": {
+    "mooncake_master": "Running on port 50088, state=serving, service_ready=true, Clients:0, version 0.3.12.post1",
+    "tcp_connectivity": "Container can TCP-connect to 172.16.0.16:50088 and localhost:50088 鈥?OK",
+    "mooncake_json": {
+      "metadata_server": "",
+      "master_server_address": "172.16.0.16:50088",
+      "protocol": "ascend",
+      "device_name": "",
+      "mode": "embedded",
+      "global_segment_size": 1073741824,
+      "local_buffer_size": 1073741824
+    },
+    "npu": "Free (no processes after container restart)",
+    "error_persists": "store.setup() at mooncake_backend.py:297 returns ret=-1 with metadata_server=''"
+  },
+
+  "source_analysis": {
+    "setup_call_path": [
+      "mooncake_backend.py:213 __init__ 鈫?self.store = self._setup_store()",
+      "mooncake_backend.py:264: transfer_engine = global_te.get_transfer_engine(local_hostname, device_name=None)",
+      "mooncake_transfer_engine.py: from mooncake.engine import TransferEngine; TransferEngine().initialize(hostname, 'P2PHANDSHAKE', 'ascend', device_name)",
+      "mooncake_backend.py:266-274: ret = store.setup(local_hostname, metadata_server, global_segment_size, local_buffer_size, protocol='ascend', rdma_devices, master_server_addr, engine=transfer_engine.get_engine())",
+      "ret == -1 鈫?'Initialize mooncake failed'"
+    ],
+    "real_client_cpp": {
+      "file": "/home/ma-user/AscendCloud/Mooncake/mooncake-store/src/real_client.cpp:~740",
+      "logic": "Tries up to 20 different ports; each attempt: bind port 鈫?create client 鈫?register with master; on failure logs 'Failed to create client on port X (possibly due to metadata registration conflict), retry'",
+      "final_error": "E1216 10:30:10 real_client.cpp:748] Failed to create client after 20 retries"
+    },
+    "key_question": "TCP works and master is serving, but the C++ client creation fails 20 times. The 'metadata registration conflict' hint and empty metadata_server suggest the client cannot register its segment with the master."
+  },
+
+  "questions_for_codex": [
+    "Why does store.setup() return -1 with protocol='ascend' and a running mooncake_master? What does ret=-1 actually mean in MooncakeDistributedStore.setup()?",
+    "Does store.setup() require a non-empty metadata_server (e.g. a Redis address like 'redis://host:6379') for the embedded/P2P mode used by ascend_store, or is '' correct?",
+    "The setup passes engine=transfer_engine.get_engine() from TransferEngine.initialize(hostname, 'P2PHANDSHAKE', 'ascend', ''). Is 'P2PHANDSHAKE' metadata mode correct for this deployment, or should it point to the mooncake_master (e.g. '172.16.0.16:50088')?",
+    "Is there an env var (MOONCAKE_MASTER / MOONCAKE_GLOBAL_SEGMENT_SIZE) or mooncake.json field we are missing that the A5 ascend store requires (e.g. tenant_id, preferred_segment)?",
+    "Could the standalone mooncake_master (v0.3.12.post1, started via mooncake_server.sh) be incompatible with libmooncake_store.so in the container? Should the master be started with different flags (rpc_address/rpc_interface/cluster_id) or not be started at all (client-only P2P)?",
+    "Any known-good mooncake.json + mooncake_server.sh combo for GLM-5.3 hot128 PD on A5 Ascend950DT with this vllm-ascend commit?"
+  ],
+
+  "repro": [
+    "ssh root@10.83.90.119",
+    "docker exec -d hot128 bash /home/z00957521/a5_1p1d/mooncake_server.sh  # starts mooncake_master on 50088",
+    "docker exec -d hot128 bash /home/z00957521/launch_hot_p.sh",
+    "watch: docker exec -it hot128 tail -f /home/z00957521/logs/server_p.console.log",
+    "fails within ~2 min: all 8 workers hit 'Initialize mooncake failed. ret=-1, metadata_server='"
+  ]
+}
