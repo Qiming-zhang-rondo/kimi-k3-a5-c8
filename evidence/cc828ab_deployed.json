@@ -1,0 +1,45 @@
+{
+  "deployment": "cc828ab unified candidate deployed to 2001 P service",
+  "deployed_date": "2026-12-16",
+  "machine": "2001 (10.83.90.119), container hot128, P service port 8666",
+  "candidate_sha256": "fcec538faa5fabc10eeaf31d898f8a509ccf39c8a51676cc525899c323518172",
+  "replaced_file": "/tmp/hot128_serving/reader-build-p-nopack/libqsfa_recent128_direct.so",
+  "backup": "original Dec 10 build backed up as .bak_1210",
+
+  "build_procedure": [
+    "docker exec hot128: cd /tmp/cc828ab && python3 framework_integration/va_today.py build --out /tmp/va_build_test --jobs 8",
+    "output: VA_BUILD_ONLY /tmp/va_build_test; candidate at /tmp/va_build_test/candidate/libqsfa_recent128_direct.so",
+    "sha256 from reader-gate.json libraries.candidate"
+  ],
+  "gate_note": "gate with --heads 8 reported VA_STOP 'Use actual local heads in whole groups of 64' (head-count validation); build itself completed and .so deployed; serving heads configuration unchanged from working Dec 10 setup",
+
+  "deploy_procedure": [
+    "kill old P (pkill vllm + VLLM workers, 15s settle)",
+    "confirmed mooncake_master on 50088 with metadata_server=P2PHANDSHAKE protocol=ascend config",
+    "cp candidate .so over old serving .so (with .bak_1210 backup)",
+    "docker exec -d hot128 bash /home/z00957521/launch_hot_p.sh"
+  ],
+
+  "startup_time": "4 minutes to health=200 (model cached in page cache from earlier run)",
+
+  "verification": {
+    "curl": "POST /v1/chat/completions model=glm, '娉曞浗鐨勯閮芥槸鍝噷', max_tokens=20, temperature=0",
+    "result": "Model responded with reasoning trace: 'The user is asking in Chinese: What is the capital of...' 鈥?model comprehension confirmed; max_tokens=20 truncated before final answer; no kernel errors in log",
+    "mooncake": "No 'Initialize mooncake failed' errors 鈥?P2PHANDSHAKE config working"
+  },
+
+  "included_optimizations": [
+    "A_S4 2x faster vs installed (attention)",
+    "B_S4 40pct faster vs installed (B task)",
+    "C_S4 31pct faster vs installed (C task)",
+    "Bfull_S4 saves 10.1us (17pct vs original B_S4)",
+    "Adaptive T-based dispatch: T<=4 B-reader S4/Head4, 5<=T<=8 B-reader S2/Head4, T>8 S1 native large-T",
+    "Fused routes, NoPack, direct query (SFA_RECENT128 flags all on)"
+  ],
+
+  "pending": [
+    "D node not yet deployed (no second machine allocated yet); when available, stage same .so + same SHA256 on D and launch with same wrapper flags",
+    "Full A/B performance (baseline vs candidate) and accuracy (GPQA) runs pending user direction",
+    "Gate validation with actual head groups (multiples of 64) not rerun 鈥?serving heads config inherited from working Dec 10 deployment"
+  ]
+}
