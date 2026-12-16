@@ -24,7 +24,7 @@ def report(arm):
     config = dict(va_b_reader_version=int(candidate), abi_version=3, head4_reducer_enabled=True,
                   tag_prefetch_enabled=True)
     rows = {}
-    for key, splits in va.CASES.items():
+    for key, splits in {**va.CASES, **va.MULTI_REQUEST_CASES}.items():
         if key != "b1_q1":
             rows[key+"_stale_epoch_latch"] = dict(passed=True, detected=True, retained_after_repair=True)
         symbol = va.S1 if splits == 1 else va.SPLIT + ("_b_reader" if candidate else "")
@@ -95,6 +95,16 @@ class TestVaToday(unittest.TestCase):
         self.assertEqual(len(set(padded["banks"])), 2)
         self.assertEqual((padded["indices"][0, 0] >= padded["positions"][0]-127).sum(), 128)
 
+    def test_extended_gate_checks_active_entry_for_multi_request_s1_and_split(self):
+        result = report("candidate")
+        hashes = va.validate_report(result, "candidate", 64, extended_batches=True)
+        self.assertIn("b2_q2_graph_phase1", hashes)
+        self.assertIn("b8_q1_graph_phase1", hashes)
+        self.assertIn("b8_q4_graph_phase1", hashes)
+        result["cases"]["b8_q4_graph_phase1"]["reader_entry_not_replay_evidence"]["kernel_entry"] = va.SPLIT
+        with self.assertRaisesRegex(ValueError, "b8_q4"):
+            va.validate_report(result, "candidate", 64, extended_batches=True)
+
     def test_stage_preserves_engine(self):
         for kernel in ("batched_v4", "batched_kv_split4"):
             recent = dict(single_pass_kernel=kernel, execution="serving", window=128,
@@ -134,6 +144,22 @@ class TestVaToday(unittest.TestCase):
                 serving_runtime.preflight_serving(config)
             os.environ["SFA_RECENT128_DIRECT_QUERY"] = "0"
             with self.assertRaisesRegex(RuntimeError, "DIRECT_QUERY"):
+                serving_runtime.preflight_serving(config)
+
+    def test_shared_artifact_pin_checks_loaded_direct_bridge_digest(self):
+        config = SimpleNamespace(source_root="src", library_dir="lib", single_pass_kernel="batched_kv_split4")
+        digest = "a" * 64
+        env = dict(SFA_RECENT128_DIRECT_QUERY="1", SFA_RECENT128_EXPECT_B_READER="1",
+                   SFA_RECENT128_EXPECT_LIBRARY_SHA256=digest)
+        with patch.dict(os.environ, env, clear=True), patch.object(serving_runtime, "_preflight_serving") as load:
+            info = dict(direct_library_sha256=digest, direct_query_configuration=dict(va_b_reader_version=1))
+            load.return_value = (info, None)
+            self.assertEqual(serving_runtime.preflight_serving(config), info)
+            info["direct_library_sha256"] = "b" * 64
+            with self.assertRaisesRegex(RuntimeError, "shared artifact"):
+                serving_runtime.preflight_serving(config)
+            os.environ["SFA_RECENT128_EXPECT_LIBRARY_SHA256"] = ""
+            with self.assertRaisesRegex(RuntimeError, "lowercase SHA256"):
                 serving_runtime.preflight_serving(config)
 
     def test_builds_are_isolated(self):

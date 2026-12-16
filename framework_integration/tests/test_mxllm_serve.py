@@ -91,3 +91,33 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(command[:4],[sys.executable,"/venv/bin/vllm","serve","glm"])
             cfg=json.loads(command[command.index("--additional_config")+1])
             self.assertEqual(cfg["sfa_recent128"]["window"],128)
+
+    def test_shared_library_pin_rejects_mismatch_and_reaches_worker(self):
+        candidate_hash = "a" * 64
+        baseline_hash = "b" * 64
+        argv = ["--mxllm-root", "/new", "--out", "/pair", "--arm", "candidate", "--diagnostics", "/diag",
+                "--query-limit", "512", "--heads", "64", "--execute"]
+        def entries(group):
+            return [SimpleNamespace(name=name, value=target) for g, name, target in serve.PLUGINS if g == group]
+
+        original_launch_env = serve.launch_env
+        def launch_env(root, arm, environ, **kwargs):
+            return original_launch_env(root, arm, environ, entries, **kwargs)
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(serve, "check_install"), \
+                patch.object(serve.va, "verify", return_value={"libraries": {
+                    "baseline": baseline_hash, "candidate": candidate_hash}}), \
+                patch.object(serve, "launch_env", side_effect=launch_env), \
+                patch.object(serve.shutil, "which", return_value="/venv/bin/vllm"), \
+                patch.object(serve.os, "execve") as execute:
+            with self.assertRaises(SystemExit) as error:
+                serve.main([*argv, "--expect-library-sha256", baseline_hash, "--", *self.args])
+            self.assertEqual(error.exception.code, 2)
+            execute.assert_not_called()
+            serve.main([*argv, "--expect-library-sha256", candidate_hash, "--", *self.args])
+            self.assertEqual(execute.call_args.args[2]["SFA_RECENT128_EXPECT_LIBRARY_SHA256"], candidate_hash)
+            execute.reset_mock()
+            os.environ["SFA_RECENT128_EXPECT_LIBRARY_SHA256"] = baseline_hash
+            with self.assertRaises(SystemExit):
+                serve.main([*argv, "--", *self.args])
+            execute.assert_not_called()

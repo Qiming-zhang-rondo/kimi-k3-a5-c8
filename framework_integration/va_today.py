@@ -23,6 +23,7 @@ SPLIT = "qsfa_recent128_batched_kv_split_attention_nopack"
 S1 = "qsfa_recent128_batched_serving_nopack"
 VARIANTS = ("baseline", "candidate")
 CASES = {"b1_q1": 4, "b1_q4": 4, "b2_q4": 2, "b1_q16": 1}
+MULTI_REQUEST_CASES = {"b2_q2": 4, "b8_q1": 2, "b8_q4": 1}
 FLAGS = ("BUILD_KV_SPLIT", "BUILD_BATCHED_SERVING", "BUILD_BATCHED_KV_SPLIT",
          "BUILD_BATCHED_SEPARATE_QUERY", "BATCHED_PREFETCH_TAGS", "BATCHED_REDUCE_HEAD4")
 
@@ -173,7 +174,7 @@ def staged(doc, libdir, diag, init_on_query_limit=None):
     return result
 
 
-def validate_report(report, variant, heads):
+def validate_report(report, variant, heads, *, extended_batches=False):
     config = report["bridge"]["direct_query"]["configuration"]
     version = int(variant == "candidate")
     require(report.get("status") == "DEVICE_BATCHED_READER_SELECTED_CASES_VALIDATED"
@@ -183,7 +184,8 @@ def validate_report(report, variant, heads):
             and config["head4_reducer_enabled"] and config["tag_prefetch_enabled"],
             "Wrong reader, geometry, or incomplete controls: " + variant)
     hashes = {}
-    for case, splits in CASES.items():
+    cases = {**CASES, **MULTI_REQUEST_CASES} if extended_batches else CASES
+    for case, splits in cases.items():
         if case != "b1_q1":
             latch = report["cases"][case + "_stale_epoch_latch"]
             require(latch["passed"] and latch["detected"] and latch["retained_after_repair"], "Epoch latch " + case)
@@ -229,6 +231,8 @@ def gate(args):
     visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", str(args.device))
     require(visible == str(args.device), "Use an isolated process with one assigned visible physical NPU")
     env = dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=visible, SFA_RECENT128_DIRECT_QUERY="1")
+    extended_batches = getattr(args, "extended_batches", False)
+    cases = {**CASES, **MULTI_REQUEST_CASES} if extended_batches else CASES
     outputs, hashes = {}, {}
     for name in VARIANTS:
         print(idle_device(subprocess.check_output(["npu-smi", "info"], text=True, timeout=20), args.device), flush=True)
@@ -240,13 +244,14 @@ def gate(args):
                         "--kernel", "batched_kv_split4", "--device", "npu:0", "--heads", str(args.heads),
                         "--keys", "8192", "--graph", "--full-contiguous", "--poison-invalid-topk",
                         "--require-direct-query", "--require-large-t-direct-query", "--output", dest,
-                        *[opt for key in CASES for opt in ("--case", key)]], env=env, check=True)
+                        *[opt for key in cases for opt in ("--case", key)]], env=env, check=True)
         report = json.loads((dest / "results.json").read_text())
-        outputs[name] = validate_report(report, name, args.heads)
+        outputs[name] = validate_report(report, name, args.heads, extended_batches=extended_batches)
     require(hashes["baseline"] != hashes["candidate"], "Identical native libraries")
     require(outputs["baseline"] == outputs["candidate"], "Output changed: do not benchmark")
     write(args.out / "reader-gate.json", dict(status="VA_READER_GRAPH_OK", service_tested=False,
-                                              heads=args.heads, libraries=hashes, outputs=outputs["baseline"]))
+                                              heads=args.heads, libraries=hashes, outputs=outputs["baseline"],
+                                              extended_batches=extended_batches))
     print("VA_READER_GRAPH_OK (service pending)")
 
 
@@ -257,11 +262,16 @@ def verify(args):
     require(type(args.heads) is int and args.heads > 0 and args.heads % 64 == 0
             and check["heads"] == args.heads, "Validate the actual worker's local head count")
     require(check["libraries"]["baseline"] != check["libraries"]["candidate"], "Need distinct libraries")
+    extended_batches = check.get("extended_batches") is True
+    require(not getattr(args, "extended_batches", False) or extended_batches,
+            "Run the reader gate with --extended-batches to verify the multi-request matrix")
     for name in VARIANTS:
         require(digest(args.out / name / LIB) == check["libraries"][name], name + " library changed")
         report = json.loads((args.out / ("check-" + name) / "results.json").read_text())
-        require(validate_report(report, name, args.heads) == check["outputs"], name + " output mismatch")
+        require(validate_report(report, name, args.heads, extended_batches=extended_batches) == check["outputs"],
+                name + " output mismatch")
     print("VA_READER_FILES_OK (service pending)")
+    return check
 
 
 def stage(args):
@@ -299,6 +309,8 @@ def main():
             p.add_argument("--device", type=int, required=True, help="Assigned physical 950DT ID")
         if function in (gate, verify):
             p.add_argument("--heads", type=int, required=True, help="Actual local attention heads")
+            p.add_argument("--extended-batches", action="store_true",
+                           help="Run or require the B2Q2, B8Q1 and B8Q4 multi-request controls")
         if function == stage:
             p.add_argument("--dest", type=Path, required=True, help="New private engine config directory")
             p.add_argument("--init-on-query-limit", type=int,

@@ -1,5 +1,7 @@
 # 内网执行任务 · MXLLM 实际接入 GLM Recent-128，跑真实请求
 
+当前交付以 [P/D 共用库的完整步骤](framework_integration/UNIFIED_HOT128_VA.md) 为执行入口。P、D 加载同一个候选库 SHA256，并保留实际调度和传输设置。运行期验收包括 P 大 T、D 小 T 与大 T 的逐 rank 设备 trace，以及实际跨节点 KV 和热尾传输。
+
 **接续 IR20261214000007 / 64c26d7。** 先读 [本轮执行步骤](VA_TODAY.md#resume)，按新入口 `stage_mxllm.py` 在独立目录接入。不要向旧目录直接 apply。此前 Reader Graph、双库校验已通过，尚无原生服务实测。上次报错包括旧包冲突、采集点不匹配、找不到两个 VA 源文件。请在实际 worker 环境自行排查并完成移植，使用真实 MXLLM 启动模板，验证 Decode 实际命中和精度，再做服务 A/B。
 
 接单时记下本次任务 SHA。按现有内网回传通道确认接收和当前阶段，继续执行。最终在同分支回传获准脱敏的 `evidence/<任务短SHA>_va_results.json`。有阻塞时说明已尝试的具体修复、失败阶段与需要的资源，不要只重复旧的 inspect / verify 结果。

@@ -1,3 +1,12 @@
+# GLM hot128 在 VA 上统一接入
+
+执行 [P/D 共用库的完整步骤](framework_integration/UNIFIED_HOT128_VA.md)。P、D 均用 `--arm candidate` 与同一个 `--expect-library-sha256`。使用 VA 构建的 `libqsfa_recent128_direct.so`。T≤8 的适用形状走 `_nopack_b_reader`，大 T 走同库原生 S1。一次完成扩展 batch Graph 门禁、实际 worker 库核对、每个 rank 的运行 trace 和真实 PD 请求。
+
+现场 Mooncake 配置仍按 [对应修复步骤](framework_integration/MOONCAKE_PROTOCOL_FIX.md) 核对。以下是较早的范围与执行记录，其中实验时固定 P 对照臂的安排已由统一接入步骤替代。
+
+
+---
+
 # 当前优先：落实metadata修正，单进程通过后才启动整套
 
 最新eaecd7e已经通过protocol校验，但实际metadata_server仍为空。执行[逐步修正任务](framework_integration/MOONCAKE_PROTOCOL_FIX.md)：用[配置检查/副本生成工具](framework_integration/mooncake_config_guard.py)生成新副本，显式切换实际容器内启动脚本的MOONCAKE_CONFIG_PATH，要求CONFIG_READY及ACTUAL_BACKEND_CONFIG_OK，再做单进程Store客户端门禁。失败即停，不要反复启动8个模型worker。

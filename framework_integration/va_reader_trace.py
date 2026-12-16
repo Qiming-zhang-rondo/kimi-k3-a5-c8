@@ -1,7 +1,7 @@
 """Summarize explicitly selected MS Profiler kernel_details.csv files on the host.
 
-Use only D-side decode replay slices for --expect. The CSV cannot establish
-request phase, graph replay, numerical accuracy or end-to-end service TPOT.
+Select device CSVs from the request phase and replay window being verified.
+The CSV alone cannot establish phase, graph replay, accuracy or service TPOT.
 """
 import argparse
 import csv
@@ -50,7 +50,7 @@ def stats(samples):
                 p95_us=low + (samples[math.ceil(x)] - low) * (x - int(x)))
 
 
-def summarize(path, device, samples, expect):
+def summarize(path, device, samples, expect, *, strict=False):
     metrics = {kind: stats(values) for kind, values in samples.items()}
     n = {kind: metric["count"] for kind, metric in metrics.items()}
     fallback = n["packed"] + n["s1_nopack"] + n["s1_packed"]
@@ -59,14 +59,22 @@ def summarize(path, device, samples, expect):
     if expect:
         if not n[expect]:
             errors.append("missing " + SYMBOLS[expect])
-        if not n["reduce_head4"] and not n["reduce"]:
-            errors.append("missing Split-KV reducer")
+        if expect != "s1_nopack":
+            if strict and not n["reduce_head4"]:
+                errors.append("missing " + SYMBOLS["reduce_head4"])
+            elif not strict and not n["reduce_head4"] and not n["reduce"]:
+                errors.append("missing Split-KV reducer")
+    if strict or expect == "s1_nopack":
+        allowed = {expect} if expect == "s1_nopack" else {expect, "reduce_head4"}
+        for kind in SYMBOLS:
+            if kind not in allowed and n[kind]:
+                errors.append("unexpected " + SYMBOLS[kind])
     return dict(file=str(path), device=device, kernels=metrics, reader_count=total,
                 packed_or_s1_fraction=fallback / total if total else None,
                 errors=errors)
 
 
-def read_trace(path, expect=None):
+def read_trace(path, expect=None, *, strict=False):
     groups = {}
     with path.open("r", encoding="utf-8-sig", newline="") as source:
         rows = csv.DictReader(source, strict=True)
@@ -99,27 +107,76 @@ def read_trace(path, expect=None):
             groups[card][kind].append(value)
     if not groups:
         groups["unreported"] = {kind: [] for kind in SYMBOLS}
-    return [summarize(path, card, samples, expect) for card, samples in groups.items()]
+    return [summarize(path, card, samples, expect, strict=strict) for card, samples in groups.items()]
+
+
+def read_rank_traces(pairs, rank_count, expect):
+    """Check an explicit per-role rank map; keep local input paths private."""
+    if rank_count is None or rank_count < 1 or not expect:
+        raise ValueError("Rank verification needs a positive --rank-count and an expected reader")
+    by_rank = {}
+    seen = set()
+    for raw_rank, filename in pairs:
+        try:
+            rank = int(raw_rank)
+        except ValueError:
+            raise ValueError("Rank IDs must be integers") from None
+        if rank in by_rank or not 0 <= rank < rank_count:
+            raise ValueError("Provide each rank ID from 0 to rank-count minus one exactly once")
+        path = Path(filename)
+        try:
+            source = path.stat()
+        except OSError:
+            raise ValueError(f"Rank {rank} has an unreadable CSV") from None
+        identity = (source.st_dev, source.st_ino)
+        if identity in seen:
+            raise ValueError(f"Rank {rank} reuses another rank's CSV")
+        try:
+            groups = read_trace(path, expect, strict=True)
+        except (OSError, ValueError, csv.Error):
+            raise ValueError(f"Rank {rank} has an invalid profiler CSV") from None
+        seen.add(identity)
+        if len(groups) != 1 or groups[0]["device"] == "unreported":
+            by_rank[rank] = dict(rank=rank, errors=["Expected one reported device in this rank's CSV"])
+            continue
+        group = groups[0]
+        group.pop("file")
+        group.pop("device")
+        by_rank[rank] = dict(group, rank=rank)
+    return [by_rank.get(rank, dict(rank=rank, errors=["Missing rank CSV"])) for rank in range(rank_count)]
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("files", nargs="+", type=Path)
-    parser.add_argument("--expect", choices=("candidate", "baseline"),
-                        help="Require this NoPack reader and a Split-KV reducer in every file/device.")
+    parser.add_argument("files", nargs="*", type=Path)
+    parser.add_argument("--expect", choices=("candidate", "baseline", "s1_nopack"),
+                        help="Require this reader in each trace. Split readers also require a reducer.")
+    parser.add_argument("--rank-count", type=int, help="Total expected worker ranks in the selected role")
+    parser.add_argument("--rank-trace", action="append", nargs=2, default=[], metavar=("RANK", "CSV"),
+                        help="Verify one rank and device trace. Repeat for each rank, without positional CSVs.")
     args = parser.parse_args(argv)
+    rank_mode = bool(args.rank_trace) or args.rank_count is not None
     try:
-        groups = [group for path in args.files for group in read_trace(path, args.expect)]
+        if rank_mode:
+            if args.files:
+                raise ValueError("Use either positional CSVs or --rank-trace entries")
+            groups = read_rank_traces(args.rank_trace, args.rank_count, args.expect)
+        else:
+            if not args.files:
+                raise ValueError("Provide profiler CSVs")
+            groups = [group for path in args.files for group in read_trace(path, args.expect)]
     except (OSError, ValueError, csv.Error) as error:
         parser.error(str(error))
     failed = any(group["errors"] for group in groups)
     result = dict(expect=args.expect, symbols=SYMBOLS, groups=groups,
                   status=("FAIL" if failed else "PASS") if args.expect else "SUMMARY",
                   notes=[
-                      "Select D decode replay traces explicitly. Counts cannot identify P/D or prove replay.",
+                      "Select the actual P or D execution window externally. Counts cannot determine phase or replay.",
                       "Packed and S1 share of recognized reader rows is a fallback hint. S1 may be intentional.",
                       "Reader and reducer presence does not prove pairing, accuracy or service TPOT.",
                   ])
+    if rank_mode:
+        result.update(rank_count=args.rank_count, strict_rank_coverage=True)
     print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
     return int(failed)
 

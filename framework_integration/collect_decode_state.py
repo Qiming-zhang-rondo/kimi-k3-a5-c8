@@ -172,6 +172,7 @@ def collect_live_decode_state(worker):
         seen.add(id(owner))
         runtimes=getattr(owner,"runtime_layers",())
         producers=Counter();controllers=[];libraries={};geometries=Counter()
+        direct_libraries={}
         prepared_buckets=Counter();python_calls=Counter();prepared_paths=Counter()
         for runtime in runtimes:
             producers[_scalar(getattr(runtime,"producer_kind",None))]+=1
@@ -209,6 +210,15 @@ def collect_live_decode_state(worker):
             if type(identity) is dict:
                 digest=identity.get("library_sha256")
                 if type(digest) is str:libraries[digest]=identity.get("library")
+            direct_identity=getattr(getattr(reader,"direct_bridge",None),"_serving_build_identity",None)
+            if type(direct_identity) is dict:
+                digest=direct_identity.get("library_sha256")
+                caps=direct_identity.get("configuration")
+                if type(digest) is str and type(caps) is dict:
+                    direct_libraries[digest]=dict(library_sha256=digest,
+                        va_b_reader_version=_scalar(caps.get("va_b_reader_version")),
+                        kernel_entry=_scalar(caps.get("kernel_entry")),
+                        large_t_kernel_entry=_scalar(caps.get("large_t_kernel_entry")))
         item=dict(layers=len(runtimes),producer_kinds=dict(producers),
             request_pool_size=getattr(owner,"request_pool_size",None),
             max_tokens=getattr(owner,"max_tokens",None),
@@ -232,6 +242,7 @@ def collect_live_decode_state(worker):
                 capture_cache_disabled=getattr(lane,"_request_table_capture_seen",None))
                 for lane in getattr(owner,"_routing_lanes",{}).values()],
             native_controllers=controllers,libraries=libraries,
+            direct_reader_libraries=list(direct_libraries.values()),
             python_read_counts_prove_replay=False)
         describe_routes=getattr(owner,"route_configuration",None)
         if callable(describe_routes):

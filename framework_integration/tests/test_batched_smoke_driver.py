@@ -19,7 +19,8 @@ class BatchedSmokeDriverTests(unittest.TestCase):
         driver = load_driver()
         self.assertEqual(driver.selected_cases(),((1,1),(1,4),(8,4)))
         self.assertEqual(driver.selected_cases(["b8_q4"]),((8,4),))
-        for names in ([],["b8_q4","b8_q4"],["b8_q1"]):
+        self.assertEqual(driver.selected_cases(["b8_q1"]),((8,1),))
+        for names in ([],["b8_q4","b8_q4"],["b8_q3"]):
             with self.assertRaises(ValueError):driver.selected_cases(names)
 
     def test_split_matrix_and_empty_valid_prefix_use_actual_head_geometry(self):

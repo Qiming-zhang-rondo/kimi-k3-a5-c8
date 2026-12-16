@@ -98,7 +98,7 @@ def check_install(root):
     va.require((root / "ascend_vllm/__init__.py").is_file(), "Missing MXLLM package entry point")
 
 
-def launch_env(root, arm, environ, entries=metadata.entry_points):
+def launch_env(root, arm, environ, entries=metadata.entry_points, *, library_sha256=None):
     env = dict(environ)
     selected = {v.strip() for v in env.get("VLLM_PLUGINS", "").split(",")}
     for group, name, target in PLUGINS:
@@ -110,6 +110,8 @@ def launch_env(root, arm, environ, entries=metadata.entry_points):
     env.update(PYTHONPATH=os.pathsep.join(paths), SFA_RECENT128_DIRECT_QUERY="1",
                SFA_RECENT128_EXPECT_B_READER=str(int(arm == "candidate")),
                SFA_RECENT128_EXPECT_MX_ROOT=str(root))
+    if library_sha256 is not None:
+        env["SFA_RECENT128_EXPECT_LIBRARY_SHA256"] = library_sha256
     return env
 
 
@@ -119,6 +121,8 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True, help="Verified paired build root")
     parser.add_argument("--heads", type=int, required=True)
     parser.add_argument("--arm", required=True, choices=va.VARIANTS)
+    parser.add_argument("--expect-library-sha256",
+                        help="Require this SHA256 for the selected library in preflight and every worker")
     parser.add_argument("--diagnostics", required=True, type=Path)
     parser.add_argument("--query-limit", required=True, type=int)
     parser.add_argument("--enable-main-mxfp4", action="store_true",
@@ -136,8 +140,14 @@ def main(argv=None):
     try:
         cmd = merge(args, parts[index+1:])
         check_install(args.mxllm_root)
-        va.verify(args)
-        env = launch_env(args.mxllm_root, args.arm, os.environ)
+        verified = va.verify(args)
+        expected = args.expect_library_sha256
+        if expected is None:
+            expected = os.environ.get("SFA_RECENT128_EXPECT_LIBRARY_SHA256")
+        if expected is not None:
+            va.require(expected == verified["libraries"][args.arm],
+                       "Selected reader library SHA256 differs from the expected P/D artifact")
+        env = launch_env(args.mxllm_root, args.arm, os.environ, library_sha256=expected)
         cli = shutil.which("vllm")
         va.require(cli, "vllm CLI not found in this environment")
         print("MXLLM_ARGV_OK arm=" + args.arm + " mode=mxfp4 window=128 execute=" + str(args.execute), flush=True)

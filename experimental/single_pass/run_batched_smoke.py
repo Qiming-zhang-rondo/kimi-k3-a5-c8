@@ -252,7 +252,8 @@ def metric(actual, expected):
 DEFAULT_CASES = ((1,1),(1,4),(8,4))
 SPLIT_CASES = ((1,1),(1,4),(2,1),(2,2),(2,4),(8,4))
 PREFILL_CASES = ((1,16),(1,32),(1,128),(1,1024),(8,16),(8,128))
-CASE_NAMES = {f"b{batch}_q{queries}":(batch,queries) for batch,queries in SPLIT_CASES+PREFILL_CASES}
+CASE_NAMES = {f"b{batch}_q{queries}":(batch,queries)
+              for batch,queries in SPLIT_CASES+PREFILL_CASES+((8,1),)}
 
 
 def selected_cases(names=None):

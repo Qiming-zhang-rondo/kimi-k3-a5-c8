@@ -100,6 +100,47 @@ class ReaderTraceTest(unittest.TestCase):
                     TRACE.main([path])
                 self.assertEqual(result.exception.code, 2)
 
+    def test_ranked_small_t_requires_each_rank_and_rejects_fallback(self):
+        good = self.trace("good", [(CANDIDATE, 30, 0), (HEAD4, 6, 0)])
+        mixed = self.trace("mixed", [(CANDIDATE, 30, 0), (HEAD4, 6, 0), (BASE, 50, 0)])
+        status, report = self.run_trace("--expect", "candidate", "--rank-count", "3",
+                                        "--rank-trace", "2", mixed, "--rank-trace", "0", good)
+        self.assertEqual((status, report["status"]), (1, "FAIL"))
+        self.assertEqual([row["rank"] for row in report["groups"]], [0, 1, 2])
+        self.assertEqual(report["groups"][0]["errors"], [])
+        self.assertEqual(report["groups"][1]["errors"], ["Missing rank CSV"])
+        self.assertEqual(report["groups"][2]["errors"], ["unexpected " + BASE])
+        self.assertNotIn(good, json.dumps(report))
+        self.assertNotIn(mixed, json.dumps(report))
+
+    def test_ranked_small_t_requires_the_candidate_reducer(self):
+        old_reduce = self.trace("old", [(CANDIDATE, 30, 0), (REDUCE, 8, 0)])
+        status, report = self.run_trace("--expect", "candidate", "--rank-count", "1",
+                                        "--rank-trace", "0", old_reduce)
+        self.assertEqual(status, 1)
+        self.assertIn("missing " + HEAD4, report["groups"][0]["errors"])
+
+    def test_ranked_large_t_expects_s1_without_split_reducer(self):
+        large = self.trace("large", [(S1 + "_nopack", 30, 0)])
+        wrong = self.trace("wrong", [(S1 + "_nopack", 30, 1), (HEAD4, 8, 1)])
+        args = ("--expect", "s1_nopack", "--rank-count", "2", "--rank-trace", "0", large)
+        status, report = self.run_trace(*args, "--rank-trace", "1", wrong)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["groups"][0]["errors"], [])
+        self.assertEqual(report["groups"][1]["errors"], ["unexpected " + HEAD4])
+        self.assertEqual(self.run_trace("--expect", "s1_nopack", large)[0], 0)
+
+    def test_ranked_trace_cannot_reuse_or_mix_rank_files(self):
+        multi = self.trace("multi", [(CANDIDATE, 30, 0), (HEAD4, 6, 0), (CANDIDATE, 30, 1)])
+        good = self.trace("good", [(CANDIDATE, 30, 0), (HEAD4, 6, 0)])
+        args = ("--expect", "candidate", "--rank-count", "2", "--rank-trace", "0", good)
+        status, report = self.run_trace(*args, "--rank-trace", "1", multi)
+        self.assertEqual(status, 1)
+        self.assertIn("one reported device", report["groups"][1]["errors"][0])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
+            TRACE.main([*args, "--rank-trace", "1", good])
+        self.assertEqual(result.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,10 +71,12 @@ def _preflight_serving(source_root, library_dir, kernel="batched_v4", direct_que
               load_bridge(str(root), str(library.parent)))
     direct_bridge = (load_bridge(str(root), str(library.parent), "_batched_kv_split_nopack")
                      if direct_query else None)
+    direct_identity = getattr(direct_bridge, "_serving_build_identity", {})
     # Retain the dlopen handle; this uses no stream or device-launch ABI.
     return dict(producer=producer, library=str(library), kernel=kernel, abi_version=2 if split else 1, buffers_bytes=160,
                 bridge_configuration=dict(bridge.configuration()),
-                direct_query_configuration=dict(direct_bridge.configuration()) if direct_bridge is not None else None), handle
+                direct_query_configuration=dict(direct_bridge.configuration()) if direct_bridge is not None else None,
+                direct_library_sha256=direct_identity.get("library_sha256")), handle
 
 
 def preflight_serving(config):
@@ -103,12 +105,18 @@ def preflight_serving(config):
     expected = os.environ.get("SFA_RECENT128_EXPECT_B_READER")
     if expected is not None and (expected not in ("0", "1") or direct_query != "1"):
         raise RuntimeError("Set EXPECT_B_READER to 0/1 only with SFA_RECENT128_DIRECT_QUERY=1")
+    expected_library = os.environ.get("SFA_RECENT128_EXPECT_LIBRARY_SHA256")
+    if expected_library is not None and (
+            direct_query != "1" or not re.fullmatch("[0-9a-f]{64}", expected_library)):
+        raise RuntimeError("EXPECT_LIBRARY_SHA256 requires a lowercase SHA256 and DIRECT_QUERY=1")
     if direct_query == "1":
         result = _preflight_serving(config.source_root, config.library_dir, config.single_pass_kernel, True)[0]
         if expected is not None:
             direct = result.get("direct_query_configuration") or {}
             if direct.get("va_b_reader_version") != int(expected):
                 raise RuntimeError("VA reader variant differs from the selected benchmark arm. Check bridge and library.")
+        if expected_library is not None and result.get("direct_library_sha256") != expected_library:
+            raise RuntimeError("Loaded VA NoPack library SHA256 differs from the selected shared artifact")
         return result
     return _preflight_serving(config.source_root, config.library_dir, config.single_pass_kernel)[0]
 
