@@ -10,7 +10,7 @@ namespace deep_gemm::mega_moe {
 // All communication candidates keep the same Cube and weight producer.
 template<unsigned Variant>
 struct W2Policy {
-    static_assert(Variant <= 40);
+    static_assert(Variant <= 41);
     // 31 keeps paired decoding and changes only the shared L2 assignment.
     // 32/33 decode the alternate MXFP2 layout. 34/35 add the same tail
     // assignment for M=5..8 while retaining the one/two-pass decoder.
@@ -24,7 +24,9 @@ struct W2Policy {
     static constexpr bool flow = Variant >= 24 && Variant <= 26;
     static constexpr bool activation_table = flow && Variant >= 25;
     static constexpr unsigned send_rows = Variant == 26 ? 8u : (flow ? 4u : 2u);
-    static constexpr unsigned producer = front_waves ? 12 : Variant >= 32 ? 16 + (Variant & 1u) : Variant < 5 ? Variant :
+    // ID 41 changes only the regular GLM weight decoder to zip4.
+    static constexpr unsigned producer = Variant == 41 ? 18 : front_waves ? 12 :
+        Variant >= 32 ? 16 + (Variant & 1u) : Variant < 5 ? Variant :
         Variant <= 16 ? 3 : Variant <= 22 ? Variant - 12 :
         Variant <= 26 ? 11 : balance_tail ? 12 : Variant - 15;
     // ID 40 keeps the front2 schedule and a single weight producer.

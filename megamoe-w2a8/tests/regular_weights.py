@@ -42,9 +42,10 @@ def _expert(dg, gen, shapes, tables, layout):
 
 def _make_weights(dg, rank, device, experts=LOCAL_EXPERTS, hidden=HIDDEN, intermediate=INTERMEDIATE,
                   w2_variant='paired'):
-    if w2_variant not in ('paired', 'mul4', 'twice4'):
+    layouts = {'paired': 'striped', 'mul4': 'mul', 'twice4': 'mul', 'zip4': 'zip4'}
+    if w2_variant not in layouts:
         raise ValueError(f'Unsupported regular W2 variant {w2_variant!r}')
-    layout = 'striped' if w2_variant == 'paired' else 'mul'
+    layout = layouts[w2_variant]
     shapes = ((2 * intermediate, hidden), (hidden, intermediate))
     tables = _tables()
     gen = torch.Generator().manual_seed(1729 + rank)

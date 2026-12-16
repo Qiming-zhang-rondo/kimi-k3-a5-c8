@@ -66,6 +66,24 @@ class TestRegularCycles(unittest.TestCase):
         result = report.performance(rows, 3)
         self.assertEqual(result['P50_wins'], 1)
         self.assertEqual(result['P50_reduction_vs_W4_pct'], 0)
+        for i, r in enumerate(rows):
+            r.update(seed=123, size=i+2, pattern='uniform', capture_start=i,
+                     precision={k: dict(exact=True, max_row_error=0) for k in ('w2','w4','w8')},
+                     separate_graph=row(13 if not i else 92, 10 if not i else 100)['graph'],
+                     prepare_order=['graph', 'separate_graph'][::-1 if i else 1])
+        args = dict(task='perf', sizes=[2,3], seeds=[123], patterns=['uniform'], samples=3, prepare='compare')
+        data = dict(meta=dict(args=args, variants=dict(w2='twice4'), input_prepare='fused'), records=rows)
+        stats = report.report(data, None)['overall']
+        self.assertEqual(stats['fused_vs_separate']['w2']['P50']['saved_us'], 2)
+        self.assertEqual(stats['fused_vs_separate']['w4']['P50']['wins'], 0)
+        self.assertEqual(stats['separate']['W2_P50_us'], 52.5)
+        args['seeds'].append(456)
+        rows.extend([dict(r, seed=456, capture_start=r['capture_start'] + 1,
+                          prepare_order=r['prepare_order'][::-1]) for r in rows])
+        self.assertEqual(report.report(data, None)['overall']['cases'], 4)
+        rows[1]['prepare_order'].reverse()
+        with self.assertRaises(ValueError):
+            report.report(data, None)
         rows[0]['graph']['w2']['p50_us'] += 1
         with self.assertRaises(ValueError):
             report.performance(rows, 3)
@@ -74,7 +92,7 @@ class TestRegularCycles(unittest.TestCase):
         self.assertEqual(cycles.parse_args([]).w2_variant, 'paired')
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cycles.parse_args(['--w2-variant', 'mul4_balance'])
-        for name in ('paired', 'mul4', 'twice4'):
+        for name in ('paired', 'mul4', 'twice4', 'zip4'):
             args = cycles.parse_args(['--w2-variant', name, '--sizes', '2'])
             torch, dg, weights = MagicMock(), MagicMock(), MagicMock()
             torch.distributed.get_world_size.return_value = 8

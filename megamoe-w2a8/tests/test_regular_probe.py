@@ -27,7 +27,7 @@ class TestRegularProbe(unittest.TestCase):
             with self.subTest(capacity=capacity), TemporaryDirectory() as directory:
                 variants = dict(paired=27, w4=0, w8=0)
                 if extra:
-                    variants.update(mul4=32, twice4=33)
+                    variants.update(mul4=32, twice4=33, zip4=41)
                 opts = dict(W2_PROBE_VARIANTS=','.join(variants)) if extra else {}
                 result = emit(directory, W2_PROBE_CAPACITY=str(capacity), **opts)
                 self.assertEqual(result.returncode, 0, result.stderr)

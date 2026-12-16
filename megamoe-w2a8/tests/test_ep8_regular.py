@@ -20,7 +20,8 @@ class TestRegular(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             for argv in (['--task', 'perf', '--samples', '7'], ['--sizes', '1', '1'],
                          ['--sizes', '0'], ['--sizes', '4097'], ['--repeats', '0'],
-                         ['--w2-variant', 'twice4_balance']):
+                         ['--w2-variant', 'twice4_balance'], ['--prepare', 'compare'],
+                         ['--prepare', 'fused', '--sizes', '9']):
                 with self.assertRaises(SystemExit):
                     regular.parse_args(argv)
         args = regular.parse_args(['--task', 'perf', '--sizes', '2', '4', '--output', '/private/out.json'])
@@ -36,7 +37,7 @@ class TestRegular(unittest.TestCase):
         self.assertEqual(meta['variants'], dict(w2='paired', w4='base', w8='base'))
 
     def test_requested_variant_in_report(self):
-        for name in ('mul4', 'twice4'):
+        for name in ('mul4', 'twice4', 'zip4'):
             args = regular.parse_args(['--w2-variant', name])
             with patch.object(Path, 'mkdir'), patch.object(Path, 'read_bytes', return_value=b'so'), \
                     patch.object(Path, 'write_text') as write:
@@ -76,11 +77,21 @@ class TestRegular(unittest.TestCase):
             buf.topk_idx[:2].copy_.assert_called_once_with('ids')
             buf.topk_weights[:2].copy_.assert_called_once_with('gates')
         self.assertEqual(dg._C._dynamic_mx_quant_into.call_count, 3)
-        x.size.return_value = 0
-        regular.make_op(dg, 'w2', buffers['w2'], routed, ('s1', 's2'), x, 'ids', 'gates')()
+        # The preparation experiment must apply to all three formats.
+        for name, buf in buffers.items():
+            op = regular.make_op(dg, name, buf, routed, ('s1', 's2'), x, 'ids', 'gates', fused=True)
+            op()
+            dg._C._regular_prepare_into.assert_called_with(
+                x, 'ids', 'gates', buf.x[:2], buf.x_sf[:2], buf.topk_idx[:2], buf.topk_weights[:2])
+            buf.topk_idx[:2].copy_.assert_called_once_with('ids')
         self.assertEqual(dg._C._dynamic_mx_quant_into.call_count, 3)
-        self.assertEqual(dg.fp8_fp4_mega_moe.call_count, 4)
-        for variant in ('mul4', 'twice4'):
+        self.assertEqual(dg._C._regular_prepare_into.call_count, 3)
+        x.size.return_value = 0
+        regular.make_op(dg, 'w2', buffers['w2'], routed, ('s1', 's2'), x, 'ids', 'gates', fused=True)()
+        self.assertEqual(dg._C._regular_prepare_into.call_count, 3)
+        self.assertEqual(dg._C._dynamic_mx_quant_into.call_count, 3)
+        self.assertEqual(dg.fp8_fp4_mega_moe.call_count, 7)
+        for variant in ('mul4', 'twice4', 'zip4'):
             for name, buf in buffers.items():
                 regular.make_op(dg, name, buf, routed, ('s1', 's2'), x, 'ids', 'gates', w2_variant=variant)()
                 call = dg.fp8_fp4_mega_moe.call_args

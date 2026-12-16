@@ -8,6 +8,8 @@ template <uint32_t Decoder, uint32_t elems>
 __aicore__ inline void probe_decode(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
     if constexpr (Decoder == 0)
         vf_cast_fp4_to_fp8_scaled<elems>(src, dst);
+    else if constexpr (Decoder == 10)
+        vf_unpack_mxfp2_zip4<elems>(src, dst);
     else if constexpr (Decoder == 8 || Decoder == 9)
         vf_unpack_mxfp2_mul<elems, Decoder == 9, 4>(src, dst);
     else if constexpr (Decoder == 7)
@@ -126,10 +128,17 @@ template <uint32_t Decoder, uint32_t Stage>
 __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ uint8_t* output,
                                                 uint32_t count) {
     constexpr bool fp4 = Decoder == 0;
-    constexpr bool read = Stage == 0 or Stage == 3 or Stage >= 5;
+    // Stages 19..24 repeat one resident tile, as in decode_write. Vary
+    // only the number of vector operations or the bytes sent to L1.
+    // No L0 consumer or MMAD is allowed to use a partial L1 transfer.
+    constexpr bool sweep = Stage >= 19;
+    constexpr uint32_t vec_parts = sweep && Stage <= 21 ? Stage - 18 : 4;
+    constexpr uint32_t copy_parts = Stage >= 22 ? Stage - 21 : 4;
+    static_assert(!sweep || Decoder == 0 || Decoder == 9);
+    constexpr bool read = !sweep && (Stage == 0 or Stage == 3 or Stage >= 5);
     constexpr bool decode = Stage != 0 and Stage != 2;
     constexpr bool write = Stage == 2 or Stage >= 4;
-    constexpr bool credits = Stage >= 6;
+    constexpr bool credits = Stage >= 6 && !sweep;
     constexpr bool resident = Stage == 9 or Stage == 11;
     constexpr bool load_b = Stage == 10 or Stage == 11;
     // Vary only the number of decoded FP8 tiles held in UB. AIC still
@@ -138,10 +147,10 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
     static_assert(6 % nz_slots == 0);
     constexpr uint32_t elems = BLOCK_N * BLOCK_K, bytes = elems / (fp4 ? 2 : 4);
     constexpr uint32_t slots = fp4 ? kNumFP4Stages : 3;
-    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 9 and Stage <= 18);
+    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 10 and Stage <= 24);
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
     asc_init();
-    if constexpr (Stage >= 12) {
+    if constexpr (Stage >= 12 && !sweep) {
         if ASCEND_IS_AIC {
             dual_b_consumer<(Stage != 12 && Stage != 18), (Stage >= 15)>(count);
         } else if (asc_get_sub_block_id() == 0) {
@@ -179,7 +188,8 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
     const auto publish = [&](uint32_t b, uint32_t z) __aicore__ {
         if constexpr (credits)
             wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, b);
-        asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz[z].ptr(), BLOCK_K / get_frac_k<uint8_t>(), BLOCK_N, 0, 0);
+        asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz[z].ptr(),
+                       (BLOCK_K / get_frac_k<uint8_t>()) * copy_parts / 4, BLOCK_N, 0, 0);
         if constexpr (credits)
             notify_intra_block<PIPE_MTE3, 0>(kL1BFull, b);
     };
@@ -223,6 +233,11 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
             copy_gm_to_ub(packed[0], src, bytes, hint);
             notify<PIPE_MTE2, PIPE_V>(kFP4Full);
             wait<PIPE_MTE2, PIPE_V>(kFP4Full);
+            if constexpr (vec_parts < 4) {
+                // Seed both NZ slots once so every MTE3 read is defined.
+                for (uint32_t z = 0; z < nz_slots; ++z)
+                    probe_decode<Decoder, elems>(packed[0].ptr(), nz[z].ptr());
+            }
         }
         if constexpr (write)
             notify<PIPE_MTE3, PIPE_V, nz_slots>(kNZEmpty);
@@ -245,7 +260,12 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
                     wait<PIPE_MTE2, PIPE_V>(kFP4Full, p);
                 if constexpr (write)
                     wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
-                probe_decode<Decoder, elems>(packed[p].ptr(), nz[z].ptr());
+                if constexpr (vec_parts == 4)
+                    probe_decode<Decoder, elems>(packed[p].ptr(), nz[z].ptr());
+                else if constexpr (fp4)
+                    vf_cast_fp4_to_fp8_scaled<elems * vec_parts / 4>(packed[p].ptr(), nz[z].ptr());
+                else
+                    vf_unpack_mxfp2_mul<elems, true, 4, vec_parts>(packed[p].ptr(), nz[z].ptr());
                 if constexpr (read)
                     notify<PIPE_V, PIPE_MTE2>(kFP4Empty, p);
                 if constexpr (write)

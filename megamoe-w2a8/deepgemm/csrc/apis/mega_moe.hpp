@@ -183,7 +183,7 @@ static auto get_symm_buffer_size_for_mega_moe(
 
 static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
                                            uint32_t num_k, uint32_t num_experts_per_rank, bool packed_fp4, bool packed_w2 = false,
-                                           bool mul_layout = false) {
+                                           uint32_t tile_variant = 0) {
     const auto& [weights, weights_sf] = weights_tuple;
     const bool is_shared = num_experts_per_rank == 0;
     const auto dtype = packed_w2 ? torch::kUInt8 : (packed_fp4 ? torch::kInt8 : torch::kFloat8_e4m3fn);
@@ -194,9 +194,10 @@ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch
     // Shared weights omit the expert dimension.
     const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (packed_w2 ? 4 : (packed_fp4 ? 2 : 1))};
     const int64_t sf_shape[]{num_experts_per_rank, num_n_blocks, num_k / MX_SF_DIVISOR, layout::BLOCK_N};
-    if (mul_layout) {
+    if (tile_variant != 0) {
         DJ_HOST_ASSERT(packed_w2 and !is_shared and num_k % 256 == 0);
-        const int64_t mul_shape[]{num_experts_per_rank, num_n_blocks, num_k / 256, 64, 256};
+        const bool zip = tile_variant == 41;
+        const int64_t mul_shape[]{num_experts_per_rank, num_n_blocks, num_k / 256, zip ? 128 : 64, zip ? 128 : 256};
         DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(mul_shape, 5));
     } else {
         DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(weight_shape + is_shared, 4 - is_shared));
@@ -278,22 +279,23 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const bool w2 = workspace.config.w2_lut != 0;
     const bool m2_w4 = m2_projected and not (workspace.config.routed_w8a8 or w2);
     DJ_HOST_ASSERT(not w2_return_burst or w2);
-    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 40 and !w2_return_burst));
+    DJ_HOST_ASSERT(w2_variant == 0 or (w2 and w2_variant <= 41 and !w2_return_burst));
     DJ_HOST_ASSERT(w2_variant < 28 or workspace.config.w2_lut == layout::kMxFp2Lut,
                    "hybrid, hybrid8, mask3, balance, mul and front variants require MXFP2 weights");
-    const bool regular_mul = not m2_projected and (w2_variant == 32 or w2_variant == 33);
+    DJ_HOST_ASSERT(w2_variant != 41 or !m2_projected, "zip4 requires the regular MXFP2 kernel");
+    const bool regular_mul = not m2_projected and (w2_variant == 32 or w2_variant == 33 or w2_variant == 41);
     DJ_HOST_ASSERT(w2_variant < 32 or w2_variant > 35 or regular_mul or (model_hidden == 5120 and num_tokens <= 64),
                    "Projected mul decoding requires H=5120 and M<=64");
     DJ_HOST_ASSERT(w2_variant < 34 or w2_variant > 35 or (num_tokens >= 5 and num_tokens <= 8),
                    "balanced mul decoding requires M=5..8");
-    DJ_HOST_ASSERT(w2_variant < 36 or (model_hidden == 5120 and num_tokens <= 8),
+    DJ_HOST_ASSERT(w2_variant < 36 or w2_variant > 40 or (model_hidden == 5120 and num_tokens <= 8),
                    "front scheduling requires H=5120 and M<=8");
     DJ_HOST_ASSERT((w2_variant != 38 and w2_variant != 39) or num_tokens <= 2, "push8 and direct8 require M<=2");
     DJ_HOST_ASSERT(w2_variant != 31 or (model_hidden == 5120 and num_tokens <= 8),
                    "balance requires H=5120 and M<=8");
     if (w2 and not m2_projected) {
         DJ_HOST_ASSERT((w2_variant == 27 or regular_mul) and not situglu,
-                       "Regular MXFP2 requires paired, mul4 or twice4 decoding and SwiGLU");
+                       "Regular MXFP2 requires paired, mul4, twice4 or zip4 decoding and SwiGLU");
     }
     if (w2 or m2_w4) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,
@@ -306,9 +308,9 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
                        same_device(*shared_l1_weights_tuple_opt) and same_device(*shared_l2_weights_tuple_opt));
     }
     // Check transformed weights and scales
-    const bool mul_layout = w2_variant >= 32 and w2_variant <= 35;
-    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, not (workspace.config.routed_w8a8 or w2), w2, mul_layout);
-    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, not (workspace.config.routed_w8a8 or w2), w2, mul_layout);
+    const uint32_t tile_variant = ((w2_variant >= 32 and w2_variant <= 35) or w2_variant == 41) ? w2_variant : 0;
+    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, not (workspace.config.routed_w8a8 or w2), w2, tile_variant);
+    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, not (workspace.config.routed_w8a8 or w2), w2, tile_variant);
     layout::LinearWeights shared_l1{}, shared_l2{};
     if (num_shared_experts > 0) {
         shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
@@ -463,6 +465,57 @@ static void __instantiate() {{
     return result;
 }
 
+static void regular_prepare_into(const torch::Tensor& x, const torch::Tensor& ids, const torch::Tensor& gates,
+                                 const torch::Tensor& dst_x, const torch::Tensor& dst_sf,
+                                 const torch::Tensor& dst_ids, const torch::Tensor& dst_gates) {
+    constexpr uint32_t width = 5120, topk = 8;
+    DJ_HOST_ASSERT(x.dim() == 2 and x.size(0) >= 1 and x.size(0) <= 8 and
+                   x.device().type() == c10::DeviceType::PrivateUse1);
+    const uint32_t rows = x.size(0);
+    const c10::DeviceGuard guard(x.device());
+    const auto ptr = [](const torch::Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()); };
+    const auto check = [&](const torch::Tensor& t, at::ScalarType dtype, int64_t cols) {
+        DJ_HOST_ASSERT(t.device() == x.device() and t.scalar_type() == dtype and t.is_contiguous() and
+                       t.dim() == 2 and t.size(0) == rows and t.size(1) == cols);
+    };
+    check(x, at::kBFloat16, width);
+    check(ids, at::kLong, topk);
+    check(gates, at::kFloat, topk);
+    check(dst_x, at::kFloat8_e4m3fn, width);
+    check(dst_sf, at::kShort, width / 64);
+    check(dst_ids, at::kLong, topk);
+    check(dst_gates, at::kFloat, topk);
+    DJ_HOST_ASSERT(has_plain_storage(x) and has_plain_storage(ids) and has_plain_storage(gates));
+    DJ_HOST_ASSERT((ptr(x) | ptr(dst_x) | ptr(dst_sf) | ptr(dst_ids) | ptr(dst_gates)) % 32 == 0);
+    // The four destinations are disjoint views of one symmetric allocation.
+    // Test actual byte ranges so sharing that storage remains valid.
+    const std::array<const torch::Tensor*, 7> tensors{&x, &ids, &gates, &dst_x, &dst_sf, &dst_ids, &dst_gates};
+    for (size_t i = 3; i < tensors.size(); ++i) {
+        const auto& dst = *tensors[i];
+        for (size_t j = 0; j < i; ++j) {
+            const auto& other = *tensors[j];
+            DJ_HOST_ASSERT(ptr(dst) + dst.nbytes() <= ptr(other) or ptr(other) + other.nbytes() <= ptr(dst));
+        }
+    }
+    const auto code = std::format(R"(
+#include <deep_gemm/regular_prepare.hpp>
+namespace deep_gemm::mega_moe {{
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&regular_prepare<{}, {}>);
+}}
+}}
+)", width, topk);
+    const deep_jit::Ascend::CompilerOptions options{.extra_bisheng_flags = {"-mllvm", "-cce-vf-stack-size=1024"}};
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load("regular_prepare", code, options);
+        return;
+    }
+    const auto kernel = jit->compile("regular_prepare", code, options);
+    const int aivs = static_cast<int>((rows * (width / 1024) + 1) / 2 + 1);
+    jit->launch(kernel, {.num_blocks = aivs}, gm_ptr<uint8_t>{width, ptr(x)}, ids.data_ptr(), gates.data_ptr(),
+                ptr(dst_x), ptr(dst_sf), dst_ids.data_ptr(), dst_gates.data_ptr(), rows);
+}
+
 static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down, const torch::Tensor& routed,
                               const torch::Tensor& routed_sf, const torch::Tensor& shared, const torch::Tensor& shared_sf,
                               const std::optional<torch::Tensor>& scratch,
@@ -557,8 +610,8 @@ static void __instantiate() {{
 static void w2_aiv_probe(const torch::Tensor& input, const torch::Tensor& output,
                          uint32_t decoder, uint32_t stage) {
     constexpr uint32_t cores = 32, tile = 65536;
-    DJ_HOST_ASSERT(decoder <= 9 and stage <= 18 and !(stage == 8 and decoder == 0));
-    DJ_HOST_ASSERT(stage < 15 or (decoder > 0 and decoder < 8));
+    DJ_HOST_ASSERT(decoder <= 10 and stage <= 24 and !(stage == 8 and decoder == 0));
+    DJ_HOST_ASSERT(stage < 15 or (stage <= 18 ? (decoder > 0 and decoder < 8) : decoder == 0 or decoder == 9));
     const uint32_t packed = decoder == 0 ? tile / 2 : tile / 4;
     DJ_HOST_ASSERT(input.device().type() == c10::DeviceType::PrivateUse1 and input.device() == output.device());
     DJ_HOST_ASSERT(input.scalar_type() == torch::kUInt8 and output.scalar_type() == torch::kUInt8 and
@@ -583,6 +636,8 @@ static void __instantiate() {{
 
 static void register_apis(py::module_& m) {
     m.def("_w2_aiv_probe", &w2_aiv_probe);
+    m.def("_regular_prepare_into", &regular_prepare_into, py::arg("x"), py::arg("ids"), py::arg("gates"),
+          py::arg("dst_x"), py::arg("dst_sf"), py::arg("dst_ids"), py::arg("dst_gates"));
     m.def("_m2_prepare_inputs", &m2_prepare_inputs, py::arg("x"), py::arg("down"), py::arg("routed"),
           py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none(),
           py::arg("routes") = py::none(), py::arg("decode") = false);

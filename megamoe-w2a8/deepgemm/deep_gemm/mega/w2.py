@@ -166,11 +166,14 @@ def _mul_encoding(device):
     return torch.tensor(table, dtype=torch.uint8, device=device)
 
 
-def _transform(pair, shape, gate_up, mul_encoding=None):
+def _transform(pair, shape, gate_up, layout, mul_encoding):
     q, sf = pair
     e, n, k = shape
-    output_shape = ((e, n // 256, 256, k // 4) if mul_encoding is None
-                    else (e, n // 256, k // 256, 64, 256))
+    if layout == "striped":
+        output_shape = (e, n // 256, 256, k // 4)
+    else:
+        tile_shape = (128, 128) if layout == "zip4" else (64, 256)
+        output_shape = (e, n // 256, k // 256, *tile_shape)
     weights = torch.empty(output_shape, dtype=torch.uint8, device=q.device)
     scales = torch.empty((e, n // 256, k // 64, 256), dtype=torch.int16, device=q.device)
     # Bound temporary expansion to ~8 Mi elements or one expert, whichever is larger.
@@ -185,15 +188,16 @@ def _transform(pair, shape, gate_up, mul_encoding=None):
         else:
             codes = _unpack_codes(raw)
 
-        # Both formats decode to the same K32 NZ order as W8.
+        # All layouts decode to the same K32 NZ order as W8.
         nz = _blocks(codes, gate_up).unflatten(-1, (k // 32, 32)).transpose(-3, -2)
-        if mul_encoding is None:
+        if layout == "striped":
             # Each packed vector feeds four consecutive 256-byte NZ vectors.
             packed = _pack_codes(*nz.reshape(-1, 4, 256).unbind(1))
         else:
-            # Within one 64 KiB tile, byte j encodes the adjacent pair at
-            # 2*j and its partner at 32768 + 2*j. No striped intermediate.
-            lo, hi = nz.reshape(-1, 2, 16384, 2).unbind(1)
+            # Each byte encodes an adjacent pair and a second pair in
+            # the next 256 B NZ vector (zip4) or 32 KiB tile half (mul).
+            span = 128 if layout == "zip4" else 16384
+            lo, hi = nz.reshape(-1, 2, span, 2).unbind(1)
             keys = _pack_codes(lo[..., 0], lo[..., 1], hi[..., 0], hi[..., 1])
             packed = mul_encoding[keys.long()]
         weights[batch].copy_(packed.reshape_as(weights[batch]))
@@ -216,18 +220,19 @@ def transform_w2a8_weights(l1_weights, l2_weights, *, weight_format="int2", layo
 
     For a logical [E,N,K] weight, "striped" returns [E,N/256,256,K/4].
     MXFP2-only "mul" returns [E,N/256,K/256,64,256] for the mul decoder.
-    Both preserve the [E,N/256,K/64,256] scale layout.
+    MXFP2-only "zip4" returns [E,N/256,K/256,128,128] for the zip4 decoder.
+    All preserve the [E,N/256,K/64,256] scale layout.
     """
     l1, l2 = _shape(l1_weights), _shape(l2_weights)
     if weight_format not in ("int2", "mxfp2"):
         raise ValueError("expected weight_format='int2' or 'mxfp2'")
-    if layout not in ("striped", "mul"):
-        raise ValueError("expected layout='striped' or 'mul'")
-    if layout == "mul" and weight_format != "mxfp2":
-        raise ValueError("layout='mul' requires weight_format='mxfp2'")
+    if layout not in ("striped", "mul", "zip4"):
+        raise ValueError("expected layout='striped', 'mul' or 'zip4'")
+    if layout != "striped" and weight_format != "mxfp2":
+        raise ValueError(f"layout={layout!r} requires weight_format='mxfp2'")
     if weight_format == "mxfp2" and any(pair[0].dtype != torch.uint8 for pair in (l1_weights, l2_weights)):
         raise ValueError("MXFP2 requires packed uint8 weights for both layers")
     if l1 != (l2[0], 2 * l2[2], l2[1]) or l1_weights[0].device != l2_weights[0].device:
         raise ValueError("expected Linear1 [E,2I,H] and Linear2 [E,H,I] on one device")
-    encoding = _mul_encoding(l1_weights[0].device) if layout == "mul" else None
-    return _transform(l1_weights, l1, True, encoding), _transform(l2_weights, l2, False, encoding)
+    encoding = _mul_encoding(l1_weights[0].device) if layout != "striped" else None
+    return _transform(l1_weights, l1, True, layout, encoding), _transform(l2_weights, l2, False, layout, encoding)

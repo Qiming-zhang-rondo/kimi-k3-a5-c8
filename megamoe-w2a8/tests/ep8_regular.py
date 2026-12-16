@@ -50,12 +50,15 @@ def inputs(rank, size, seed, pattern):
     return x.npu(), ids.npu(), gates.npu(), counts
 
 
-def make_op(dg, name, buf, routed, shared, x, ids, gates, w2_variant=VARIANT['w2']):
+def make_op(dg, name, buf, routed, shared, x, ids, gates, w2_variant=VARIANT['w2'], fused=False):
     m = x.size(0)
     variant = w2_variant if name == 'w2' else VARIANT[name]
 
     def op(stats=None):
-        if m:
+        if m and fused:
+            dg._C._regular_prepare_into(x, ids, gates, buf.x[:m], buf.x_sf[:m],
+                                         buf.topk_idx[:m], buf.topk_weights[:m])
+        elif m:
             dg._C._dynamic_mx_quant_into(x, buf.x[:m], buf.x_sf[:m], 1)
             buf.topk_idx[:m].copy_(ids)
             buf.topk_weights[:m].copy_(gates)
@@ -92,7 +95,7 @@ def summarize(samples, checks):
     return graph
 
 
-def benchmark(ops, buffers, x, ids, gates, gold, args, start):
+def benchmark(ops, buffers, x, ids, gates, gold, args, start, reference=None):
     import torch
     import torch.distributed as dist
     from ep8_decode import align, check, clear_routes
@@ -113,7 +116,7 @@ def benchmark(ops, buffers, x, ids, gates, gold, args, start):
             x.mul_(-2.)
             ids.copy_(ids.flip(1))
             gates.mul_(0.5)
-        changed = ops['w8']()
+        changed = (reference if reference is not None else ops['w8'])()
         align()
         for k in order:
             clear_routes(buffers[k], x.size(0))
@@ -163,6 +166,7 @@ def write_results(args, records, extension):
                 mma_types=MMA, variants=dict(VARIANT, w2=args.w2_variant), shared_mma_type=MMA['w8'], a8='MXFP8',
                 weight_format='mxfp2', codebook=[0.5, 2., -0.5, -2.], group_size=32,
                 reference='equivalent_w8', routing='synthetic_external_topk',
+                input_prepare='separate' if args.prepare == 'separate' else 'fused',
                 scope='bf16_mx_quant+route_copy+regular_moe_with_shared',
                 crossover_orders=ORDERS, samples_per_order=args.samples // len(ORDERS))
     report = dict(meta=meta, records=records)
@@ -194,26 +198,47 @@ def run(args):
     routed, shared = make_weights(rank, w2_variant=args.w2_variant)
     records = []
     with torch.no_grad():
-        for seed, size, pattern in itertools.product(args.seeds, args.sizes, args.patterns):
+        cases = itertools.product(args.seeds, args.sizes, args.patterns)
+        for seed, size, pattern in cases:
             if rank == 0:
                 print(f'REGULAR EP8 M={size} {seed=} {pattern=}', flush=True)
             x, ids, gates, counts = inputs(rank, size, seed, pattern)
             expected = counts.chunk(8)[rank]
-            ops = {k: make_op(dg, k, buf, routed, shared, x, ids, gates, w2_variant=args.w2_variant)
-                   for k, buf in buffers.items()}
+
+            def operations(fused):
+                return {k: make_op(dg, k, buf, routed, shared, x, ids, gates,
+                                   w2_variant=args.w2_variant, fused=fused) for k, buf in buffers.items()}
+
+            original = operations(False)
+            ops = original if args.prepare == 'separate' else operations(True)
             row = dict(seed=seed, size=size, pattern=pattern, counts=counts.tolist(), precision={})
+            if args.prepare != 'separate':
+                # Keep an independent oracle. A shared bug in input preparation
+                # must not pass just because W8, W4 and W2 use the same code.
+                gold = original['w8']().clone()
+                align()
             for k in MMA:
                 clear_routes(buffers[k], x.size(0))
                 stats = torch.zeros_like(expected)
                 y = ops[k](stats)
                 align()
-                if k == 'w8':
+                if k == 'w8' and args.prepare == 'separate':
                     gold = y.clone()
                 row['precision'][k] = check(y, gold, k, 0., stats, expected, expected_shape=x.shape)
             if args.task == 'perf':
                 start = (args.seeds.index(seed) + args.sizes.index(size) + args.patterns.index(pattern)) % 6
                 row['capture_start'] = start
-                row['graph'] = benchmark(ops, buffers, x, ids, gates, gold, args, start)
+                trials = [('graph', ops)]
+                if args.prepare == 'compare':
+                    trials.append(('separate_graph', original))
+                    # Rotate for each seed even when the number of sizes is even.
+                    # Each rank computes the same capture start, including empty ranks.
+                    if start % 2:
+                        trials.reverse()
+                    row['prepare_order'] = [name for name, _ in trials]
+                for name, trial in trials:
+                    row[name] = benchmark(trial, buffers, x, ids, gates, gold, args, start,
+                                          reference=original['w8'])
                 if rank == 0:
                     print('REGULAR P50/P95 us', {k: (round(g['p50_us'], 2), round(g['p95_us'], 2))
                                                 for k, g in row['graph'].items()}, flush=True)
@@ -231,7 +256,9 @@ def run(args):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=('precision', 'perf'), default='precision')
-    parser.add_argument('--w2-variant', choices=('paired', 'mul4', 'twice4'), default=VARIANT['w2'])
+    parser.add_argument('--w2-variant', choices=('paired', 'mul4', 'twice4', 'zip4'), default=VARIANT['w2'])
+    parser.add_argument('--prepare', choices=('separate', 'fused', 'compare'), default='separate',
+                        help='Apply the same input path to W8/W4/W2. Compare times both paths on each input.')
     parser.add_argument('--sizes', type=int, nargs='+', default=[2, 8])
     parser.add_argument('--patterns', nargs='+', choices=('uniform', 'hot', 'sparse', 'zero'), default=['uniform'])
     parser.add_argument('--seeds', type=int, nargs='+', default=[127])
@@ -241,6 +268,10 @@ def parse_args(argv=None):
     parser.add_argument('--output', default='regular.json')
     parser.add_argument('--share', action='store_true')
     args = parser.parse_args(argv)
+    if args.prepare != 'separate' and max(args.sizes) > 8:
+        parser.error('Fused regular input preparation supports M=1..8')
+    if args.prepare == 'compare' and args.task != 'perf':
+        parser.error('Use --task perf with --prepare compare')
     if not 1 <= min(args.sizes) <= max(args.sizes) <= args.capacity <= 4096:
         parser.error('Require 1 <= sizes <= capacity <= 4096')
     if min(args.repeats, args.samples) < 1 or (args.task == 'perf' and args.samples % len(ORDERS)):

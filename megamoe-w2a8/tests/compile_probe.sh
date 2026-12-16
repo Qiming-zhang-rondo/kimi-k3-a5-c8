@@ -131,12 +131,14 @@ small_5120 = {"balance": 8, "mul4": 64, "twice4": 64, "mul4_balance": 8, "twice4
 variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "compact", "scales", "combo", "peer",
             "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith",
             "mask", "flow", "table", "wide", "paired", "hybrid", "mask3", "hybrid8", *small_5120)
+if regular:
+    variants += ("zip4",)  # ID 41, only supported by the regular MXFP2 pipeline.
 choices = ("paired", "w4", "w8") if regular else (*variants, "burst", "w4", "w8")
 selected = os.getenv("W2_PROBE_VARIANTS", ",".join(choices)).split(",")
 if regular:
     meta.update(regular=True, hidden=5120, num_topk=8, num_experts=160, activation="swiglu")
-    if not set(selected) <= set(choices) | {"mul4", "twice4"}:
-        sys.exit("Regular EP8 probes support paired, mul4, twice4, w4 and w8")
+    if not set(selected) <= set(choices) | {"mul4", "twice4", "zip4"}:
+        sys.exit("Regular EP8 probes support paired, mul4, twice4, zip4, w4 and w8")
 if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst", "w4", "w8"}:
     sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")
 if not regular and model_hidden != 5120 and "W2_PROBE_VARIANTS" in os.environ:

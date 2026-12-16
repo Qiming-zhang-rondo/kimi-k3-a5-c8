@@ -340,10 +340,15 @@ __simd_vf__ inline void vf_unpack_mxfp2_hybrid(__ubuf__ uint8_t* src, __ubuf__ u
 // the same inverse table at model load. Never pass regular striped W2.
 // Upsampling x duplicates it to 0x0101*x. Modulo 2^16 the two products
 // are 0x1004*x and 0x0a01*x. Their selected eight bits are bijective.
-template <uint32_t kElements, bool kTwice, uint32_t kUnroll>
+template <uint32_t kElements, bool kTwice, uint32_t kUnroll, uint32_t kQuarters = 4>
 __simd_vf__ inline void vf_unpack_mxfp2_mul(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
     constexpr uint32_t n = sizeof(vector_int8_t) / 2;
     static_assert(n == 128 and kElements % (4 * n * kUnroll) == 0);
+    // A resident-input microprobe may refresh just the prefix of each
+    // half. All inference variants write the full tile.
+    static_assert(kQuarters >= 1 && kQuarters <= 4 && (kTwice || kQuarters == 4));
+    constexpr uint32_t vectors = kElements * kQuarters / (16 * n);
+    static_assert(vectors % kUnroll == 0);
     const auto mask = asc_create_mask_b16(PAT_ALL);
     vector_uint16_t fields;
     asc_duplicate_scalar(fields, uint16_t{0x9090});
@@ -356,8 +361,11 @@ __simd_vf__ inline void vf_unpack_mxfp2_mul(__ubuf__ uint8_t* src, __ubuf__ uint
         #pragma unroll
         for (uint32_t pass = 0; pass < 2; ++pass) {
             auto sp = reinterpret_cast<__ubuf__ int8_t*>(src);
+            if constexpr (kQuarters != 4) {
+                if (pass == 1) lo = hi;
+            }
             const uint16_t multiplier = pass == 0 ? uint16_t{0x0c04} : uint16_t{0x0901};
-            for (uint32_t i = 0; i < kElements / (4 * n); i += kUnroll) {
+            for (uint32_t i = 0; i < vectors; i += kUnroll) {
                 #pragma unroll
                 for (uint32_t j = 0; j < kUnroll; ++j) {
                     vector_int8_t x;
@@ -388,6 +396,35 @@ __simd_vf__ inline void vf_unpack_mxfp2_mul(__ubuf__ uint8_t* src, __ubuf__ uint
                 asc_add_scalar(b, b, uint16_t{0x3030}, mask);
                 asc_storealign_postupdate(hi, b, n, mask);
             }
+        }
+    }
+}
+
+// The zip4 layout groups adjacent NZ vectors rather than opposite tile
+// halves. Keep four independent 128-byte loads live. Each register feeds
+// both products, then retires to two consecutive 256-byte stores.
+template <uint32_t kElements>
+__simd_vf__ inline void vf_unpack_mxfp2_zip4(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t n = sizeof(vector_int8_t) / 2, unroll = 4;
+    static_assert(n == 128 and kElements % (4 * n * unroll) == 0);
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t fields;
+    asc_duplicate_scalar(fields, uint16_t{0x9090});
+    auto out = reinterpret_cast<__ubuf__ uint16_t*>(dst);
+    auto sp = reinterpret_cast<__ubuf__ int8_t*>(src);
+    for (uint32_t i = 0; i < kElements / (4 * n * unroll); ++i) {
+        vector_int8_t x[unroll];
+        #pragma unroll
+        for (uint32_t j = 0; j < unroll; ++j)
+            asc_loadalign_upsample_postupdate(x[j], sp, n);
+        #pragma unroll
+        for (uint32_t j = 0; j < 2 * unroll; ++j) {
+            const uint16_t factor = j % 2 == 0 ? uint16_t{0x0c04} : uint16_t{0x0901};
+            vector_uint16_t v;
+            asc_mul_scalar(v, reinterpret_cast<vector_uint16_t&>(x[j / 2]), factor, mask);
+            asc_and(v, v, fields, mask);
+            asc_add_scalar(v, v, uint16_t{0x3030}, mask);
+            asc_storealign_postupdate(out, v, n, mask);
         }
     }
 }

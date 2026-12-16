@@ -21,7 +21,7 @@ class TestRegularWeights(unittest.TestCase):
             cls.dg = load_module('inference')
 
     def test_glm_dimensions_and_bytes(self):
-        for variant in ('paired', 'mul4', 'twice4'):
+        for variant in ('paired', 'mul4', 'twice4', 'zip4'):
             with self.subTest(variant=variant):
                 self._check_glm_dimensions_and_bytes(variant)
         with self.assertRaisesRegex(ValueError, 'Unsupported regular W2'):
@@ -41,7 +41,9 @@ class TestRegularWeights(unittest.TestCase):
                 batch = () if name == 'shared' else (1,)
                 w, sf = (shared if name == 'shared' else routed[name])[layer]
                 if name == 'w2' and variant != 'paired':
-                    self.assertEqual(w.shape, (*batch, blocks, k // 256, 64, 256))
+                    tile = (128, 128) if variant == 'zip4' else (64, 256)
+                    self.assertEqual(w.shape, (*batch, blocks, k // 256, *tile))
+                    self.assertEqual(w.numel(), n * k // 4)
                 else:
                     self.assertEqual(w.shape, (*batch, blocks, 256, k // divisor))
                 self.assertEqual(sf.shape, (*batch, blocks, k // 64, 256))
@@ -65,9 +67,9 @@ class TestRegularWeights(unittest.TestCase):
                     decoded = torch.stack([(p.reshape(-1, 256) >> shift) & 3 for shift in (0, 2, 4, 6)], 1)
                     self.assertTrue(torch.equal(decoded.flatten(), nz))
                 else:
-                    # Each 16 KiB tile yields two consecutive 32 KiB NZ halves.
-                    # Emulate the VF arithmetic without using the packing table.
-                    x = p.reshape(-1, 16384).int() * 257
+                    # The VF writes paired vectors (zip4) or complete tile
+                    # halves (mul4/twice4). Verify bytes without the packing LUT.
+                    x = p.reshape(-1, 128 if variant == 'zip4' else 16384).int() * 257
                     halves = []
                     for factor in (0x0c04, 0x0901):
                         v = ((x * factor) & 0x9090) + 0x3030
@@ -83,6 +85,17 @@ class TestRegularWeights(unittest.TestCase):
                 expected = common[rows].reshape(256, k // 32, 32).transpose(0, 1)
                 self.assertTrue(torch.equal(shared[layer][0][b].view(torch.uint8).flatten(), expected.flatten()))
                 self.assertTrue(torch.equal(shared[layer][1][b], common_sf[rows].view(torch.int16).T))
+
+    def test_zip4_requires_packed_mxfp2(self):
+        raw = [(torch.zeros(1, n, 256, dtype=torch.int8), torch.zeros(1, n, 4, dtype=torch.int16))
+               for n in (512, 256)]
+        packed = [(q[:, :, :64].contiguous().byte(), sf) for q, sf in raw]
+        for weights in (raw, packed):
+            with self.assertRaisesRegex(ValueError, 'mxfp2'):
+                self.dg.transform_w2a8_weights(*weights, layout='zip4')
+        for weights in ((raw[0], packed[1]), (packed[0], raw[1])):
+            with self.assertRaisesRegex(ValueError, 'uint8'):
+                self.dg.transform_w2a8_weights(*weights, weight_format='mxfp2', layout='zip4')
 
     def test_rank_ownership(self):
         # All twenty local experts, using smaller feature dimensions here.

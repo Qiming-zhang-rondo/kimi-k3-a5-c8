@@ -4,10 +4,24 @@ import unittest
 
 import torch
 
-from aiv_probe import CORES, DECODERS, TILE, parse_args, reference, summary
+from aiv_probe import CORES, DECODERS, STAGES, SWEEP, TILE, parse_args, reference, summary
 
 
 class TestAivProbe(unittest.TestCase):
+    def test_resident_sweep(self):
+        self.assertEqual(STAGES[19:], SWEEP)
+        parse_args(['--decoders', 'twice4', 'w4', '--stages', *SWEEP])
+        with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+            parse_args(['--decoders', 'paired', '--stages', 'vector25'])
+        for d in ('w4', 'twice4'):
+            width = TILE // (2 if d == 'w4' else 4)
+            src = torch.zeros((2, CORES, 6, width), dtype=torch.uint8)
+            src[0, :, 0].fill_(123)
+            gold = reference(src, d, 'decode_write')
+            self.assertFalse(torch.equal(gold, reference(src, d, 'l0')))
+            for stage in SWEEP:
+                self.assertTrue(torch.equal(reference(src, d, stage), gold))
+
     def test_w2_striped_lanes(self):
         x = torch.full((2, CORES, 6, TILE // 4), 0xe4, dtype=torch.uint8)
         x[-1, 3, -1] = 0x1b
@@ -32,10 +46,14 @@ class TestAivProbe(unittest.TestCase):
         src = x.to(torch.uint8).repeat(copies).expand(2, CORES, 6, -1).clone()
         src[0, :, 2] = src[0, :, 0].roll(1, -1)
         src[-1, :, -1] = src[0, :, 0].flip(-1)
-        for d in names:
+        self.assertEqual(DECODERS[10], 'zip4')
+        for d in (*names, 'zip4'):
             for stage, expected in [('decode', gold), ('credits_resident', gold.roll(1, 1)),
                                     ('l0', gold.flip(1))]:
-                expected = expected.repeat(1, copies, 1).reshape(TILE)
+                expected = expected.repeat(1, copies, 1)
+                if d == 'zip4':
+                    expected = expected.reshape(2, -1, 128, 2).transpose(0, 1)
+                expected = expected.reshape(TILE)
                 self.assertTrue(torch.equal(reference(src, d, stage), expected.expand(CORES, -1)), (d, stage))
 
     def test_dual_owners_and_last_ub_samples(self):
@@ -56,7 +74,7 @@ class TestAivProbe(unittest.TestCase):
                     self.assertTrue(torch.equal(y[:, sub], expected))
 
     def test_half_tile_order_and_capacity(self):
-        for decoder in ('w4', 'mul4', 'twice4'):
+        for decoder in ('w4', 'mul4', 'twice4', 'zip4'):
             with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
                 parse_args(['--decoders', decoder, '--stages', 'half72'])
         args = parse_args(['--decoders', 'paired', '--stages', 'half72', 'half80', 'half88', 'half88_credits'])

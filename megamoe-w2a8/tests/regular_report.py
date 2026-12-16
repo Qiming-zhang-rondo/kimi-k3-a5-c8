@@ -17,10 +17,10 @@ def check_exact(check):
         raise ValueError('Failed output check')
 
 
-def latency(row, samples):
+def latency(row, samples, graph_key='graph'):
     result = []
     for name in ('w2', 'w4', 'w8'):
-        graph = row['graph'][name]
+        graph = row[graph_key][name]
         checks = graph['checks_by_order']
         if len(checks) != 6 or any(len(pair) != 2 for pair in checks):
             raise ValueError('Missing capture-order checks')
@@ -47,6 +47,23 @@ def performance(rows, samples):
         result[key + '_reduction_vs_W4_pct'] = round(median(gain), 3)
         result[key + '_wins'] = sum(g > 0 for g in gain)
     return result
+
+
+def prepare_comparison(rows, samples):
+    """Pair before aggregating. Quantization and route copy are common to all formats."""
+    fused = [latency(row, samples) for row in rows]
+    serial = [latency(row, samples, 'separate_graph') for row in rows]
+    out = {}
+    for i, fmt in enumerate(('w2', 'w4', 'w8')):
+        stats = {}
+        for j, pct in enumerate(('P50', 'P95')):
+            k = i*2 + j
+            diff = [a[k] - b[k] for a, b in zip(serial, fused)]
+            gain = [100 * (1 - b[k] / a[k]) for a, b in zip(serial, fused)]
+            stats[pct] = dict(saved_us=round(median(diff), 3), reduction_pct=round(median(gain), 3),
+                              wins=sum(d > 0 for d in diff), cases=len(rows))
+        out[fmt] = stats
+    return out
 
 
 def diagnostics(rows, samples, mode):
@@ -92,8 +109,15 @@ def report(data, sizes):
         raise ValueError('Expected a performance or cycle capture')
     pending = set(itertools.product(args['sizes'], args['seeds'], args['patterns']))
     by_size = defaultdict(list)
+    compare = args.get('prepare') == 'compare'
     for r in records:
         pending.remove((r['size'], r['seed'], r['pattern']))
+        if compare:
+            expected = ['graph', 'separate_graph']
+            turn = (args['seeds'].index(r['seed']) + args['sizes'].index(r['size'])
+                    + args['patterns'].index(r['pattern']))
+            if r.get('capture_start') != turn % 6 or r.get('prepare_order') != (expected[::-1] if turn % 2 else expected):
+                raise ValueError('Unbalanced prepare order')
         for name in ('w2', 'w4', 'w8'):
             check_exact(r['precision'][name])
         if not sizes or r['size'] in sizes:
@@ -102,9 +126,15 @@ def report(data, sizes):
         raise ValueError('Missing cases or requested sizes')
     def summarize(rows):
         if mode is None:
-            return performance(rows, args['samples'])
+            out = performance(rows, args['samples'])
+            if compare:
+                out['fused_vs_separate'] = prepare_comparison(rows, args['samples'])
+                out['separate'] = performance([dict(r, graph=r['separate_graph']) for r in rows], args['samples'])
+            return out
         return diagnostics(rows, args['samples'], mode)
     return dict(w2=meta['variants']['w2'], mode=mode or 'perf',
+                input_prepare=meta.get('input_prepare', 'separate'),
+                schedule=meta.get('schedule_trial', 'default'),
                 by_size={m: summarize(by_size[m]) for m in sorted(by_size)},
                 overall=summarize(list(itertools.chain.from_iterable(by_size.values()))))
 
