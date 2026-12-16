@@ -1,0 +1,70 @@
+{
+  "request": "Integrate new SinglePass optimized kernels (a26ffcb) into hot128 serving overlay 鈥?interface compatibility work needed",
+  "requested_date": "2026-12-16",
+  "branch_base": "glm/recent128-va-1214",
+  "related_commits": {
+    "optimized_kernels": "a26ffcb (glm/recent128-ascendc-1214): AscendC e06ec6f measured A_S4 2x, B_S4 40pct, C_S4 31pct faster than installed",
+    "b_task": "251a4da (glm/recent128-b-overlap-1214): b-task COMPLETE, 208 pairs, Bfull_S4 saves 10.1us (17pct vs original B_S4)",
+    "serving_overlay_in_use": "v0.30.0_hot128_p_20261210 SWR image (Dec 10 build, currently deployed and healthy on 2001)"
+  },
+
+  "current_serving_deployment": {
+    "container": "hot128 on 2001 (10.83.90.119), P service healthy on port 8666, model glm",
+    "serving_so": "/tmp/hot128_serving/reader-build-p-nopack/libqsfa_recent128_direct.so (2446952 bytes, Dec 10 14:13)",
+    "overlay": "/tmp/mxllm-split4-experiment/sfa_recent128/ (Dec 10 14:14)",
+    "enabled_flags": ["SFA_RECENT128_FUSED_ROUTES=1", "SFA_RECENT128_FUSED_QUERY_PACK=1", "SFA_RECENT128_DIRECT_QUERY=1"],
+    "mooncake_config": "metadata_server=P2PHANDSHAKE, protocol=ascend (working after 2ff18ff guard advice)"
+  },
+
+  "new_kernel_built": {
+    "source": "a26ffcb experimental/single_pass",
+    "built_so": "/tmp/a26ffcb/build/libglm_recent128.so (987240 bytes, built Dec 16 11:48 on 2001)",
+    "build_recipe": "cmake -S experimental/single_pass -DCMAKE_ASC_ARCHITECTURES=dav-3510 -DSFA_SDK_ROOT=/usr/local/Ascend/cann-9.2.1 -DCMAKE_MODULE_PATH=/usr/local/Ascend/cann-9.2.1/aarch64-linux/tikcpp/ascendc_kernel_cmake/asc_modules -DCMAKE_BUILD_TYPE=Release -DGLM_FP8_LOAD_ROWS=32 -DGLM_FP8_MASKED=ON",
+    "exports": [
+      "QsfaSinglePassLaunchKvSplitReduce",
+      "QsfaSinglePassLaunchKvSplitReduceHead4",
+      "GlmLaunchBf16", "GlmLaunchFp8",
+      "GlmRecentAbi", "GlmRecentFp8Masked", "GlmRecentFp8Rows",
+      "GlmRecentPlan", "GlmRecentRun",
+      "glm_recent128_c4_bf16_nopack"
+    ]
+  },
+
+  "interface_mismatch": {
+    "old_serving_abi": [
+      "QsfaBatchedKvSplitLaunch",
+      "QsfaBatchedKvSplitLaunchNoPack",
+      "QsfaBatchedKvSplitNoPackAbiVersion",
+      "QsfaBatchedKvSplitNoPackBuffersBytes",
+      "QsfaBatchedKvSplitNoPackReduceHead4Enabled",
+      "QsfaBatchedKvSplitNoPackLargeTEnabled",
+      "QsfaBatchedKvSplitNoPackTagPrefetchEnabled"
+    ],
+    "new_kernel_abi": [
+      "QsfaSinglePassLaunchKvSplitReduce",
+      "QsfaSinglePassLaunchKvSplitReduceHead4",
+      "GlmRecent* family"
+    ],
+    "problem": "New SinglePass kernels are not a drop-in replacement for the BatchedKvSplit serving .so. The serving overlay (serving_reader.py) expects the BatchedKvSplit interface."
+  },
+
+  "serving_overlay_current_interface": {
+    "file": "/tmp/mxllm-split4-experiment/sfa_recent128/serving_reader.py",
+    "library_load": "line 115: library = Path(library_dir)/\"libqsfa_recent128_direct.so\"",
+    "kernel_registry": "line 112: kernel in (\"batched_v4\", \"batched_kv_split4\", \"_batched_kv_split_nopack\")",
+    "bridge": "load_bridge(source_root, library_dir, kernel) builds via batched_serving_bridge.cpp or batched_kv_split_bridge.cpp",
+    "direct_bridge": "line 209: load_bridge(config.source_root, config.library_dir, \"_batched_kv_split_nopack\")"
+  },
+
+  "what_we_need": [
+    "An adapter or updated serving_reader.py that loads libglm_recent128.so and calls QsfaSinglePassLaunchKvSplitReduce/Head4 instead of (or alongside) the BatchedKvSplit path",
+    "The bridge C++ file (batched_serving_bridge.cpp equivalent) for the SinglePass interface, or a Python ctypes/cffi wrapper for GlmRecentPlan/GlmRecentRun",
+    "Preserve existing serving behavior: SFA_RECENT128_FUSED_ROUTES, SFA_RECENT128_FUSED_QUERY_PACK, SFA_RECENT128_DIRECT_QUERY flags",
+    "A/B capability: keep the old BatchedKvSplit path selectable so we can measure old-vs-new on the same P service",
+    "Deliverables: updated overlay files (drop-in for /tmp/mxllm-split4-experiment/sfa_recent128/) + the new .so + restart instructions"
+  ],
+
+  "validation_target": "P service on 2001 (hot128 container, port 8666), model glm, single curl: POST /v1/chat/completions {\"model\":\"glm\",\"messages\":[{\"role\":\"user\",\"content\":\"娉曞浗鐨勯閮芥槸鍝噷\"}],\"max_tokens\":20} should return sensible Chinese output",
+
+  "machine_access": "2001 = 10.83.90.119 root/Huawei@123; container name hot128; overlay at /tmp/mxllm-split4-experiment/sfa_recent128/; new .so at /tmp/a26ffcb/build/libglm_recent128.so; P is currently healthy 鈥?do not require stopping it until the swap is ready"
+}
