@@ -1,0 +1,63 @@
+{
+  "issue": "MooncakeBackend does not support protocol 'rdma' 鈥?blocks P/D service startup",
+  "reported_date": "2026-12-16",
+  "machines_tested": ["2001 (10.83.90.119)", "2004 (10.83.63.148)", "2003 (10.83.63.209)"],
+  "cann_version": "9.2.1",
+  "container_image": "deepinfer_p:latest / deepinfer_d:latest (from SWR v0.30.0_hot128_p/d_20261210)",
+
+  "original_error": {
+    "location": "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py:195",
+    "error": "NotImplementedError: MooncakeBackend does not support protocol 'rdma'.",
+    "context": [
+      "Worker_TP3_EP3 initialize_from_config",
+      "  -> ensure_kv_transfer_initialized",
+      "    -> KVConnectorFactory.create_connector",
+      "      -> ascend_multi_connector.__init__",
+      "        -> multi_connector.__init__",
+      "          -> ascend_store_connector.__init__",
+      "            -> KVPoolWorker.__init__",
+      "              -> pool_worker._init_backend",
+      "                -> mooncake_backend.__init__ (line 195)",
+      "                  -> raise NotImplementedError(f\"MooncakeBackend does not support protocol {self.config.protocol!r}.\")"
+    ],
+    "all_8_workers_fail": "TP0-TP7 all hit the same NotImplementedError",
+    "trigger": "mooncake.json contains {\"protocol\": \"rdma\"}"
+  },
+
+  "mooncake_json_used": {
+    "metadata_server": "",
+    "master_server_address": "<P_IP>:50088",
+    "protocol": "rdma",
+    "device_name": "",
+    "mode": "embedded",
+    "global_segment_size": 1073741824,
+    "local_buffer_size": 1073741824
+  },
+
+  "mooncake_backend_source_analysis": {
+    "file": "/home/ma-user/AscendCloud/vllm-ascend-c09d3e20b9c45c80b34ae3781440d90904a44023/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py",
+    "line_195": "raise NotImplementedError(f\"MooncakeBackend does not support protocol {self.config.protocol!r}.\")",
+    "issue": "The MooncakeBackend class explicitly rejects the 'rdma' protocol string from mooncake.json. The from_file method in the mooncake store worker reads protocol=config.get(\"protocol\", \"rdma\") 鈥?default is also 'rdma'. Both 'rdma' and 'tcp' have been tested and both are rejected."
+  },
+
+  "workaround": {
+    "solution": "Delete /home/z00957521/a5_1p1d/mooncake.json entirely",
+    "command": "docker exec hot128 rm -f /home/z00957521/a5_1p1d/mooncake.json",
+    "result": "Service starts successfully (health=200 confirmed on 2003 D-node and 2004 P-node). Without mooncake.json, the KV connector uses its internal defaults and initialization passes.",
+    "tradeoff": "KV transfer between P and D nodes may have limitations (untested for full PD pipeline). The mooncake_master process on port 50088 still runs on the host. Single-node serving works fine.",
+    "tested_protocols": {
+      "rdma": "FAIL 鈥?NotImplementedError",
+      "tcp": "FAIL 鈥?NotImplementedError",
+      "no_file": "PASS 鈥?service starts, health=200"
+    }
+  },
+
+  "root_cause_hypothesis": "The MooncakeBackend in this vllm-ascend version (c09d3e20b9c45c80b34ae3781440d90904a44023) only supports specific protocol values that are not 'rdma' or 'tcp'. The valid values are likely defined in the MooncakeDistributedStore C++ binding. The mooncake.json format we used may be from a different version of the mooncake library than what's in this container.",
+
+  "questions_for_review": [
+    "What protocol values does this MooncakeBackend actually support?",
+    "Is there a version mismatch between our mooncake.json format and the backend's expected config?",
+    "Can the backend work without any mooncake.json (as demonstrated), or is there a hidden default that will cause issues during actual KV transfer?",
+    "Should the sfa_recent128 overlay provide a compatible mooncake.json for this specific vllm-ascend version?"
+  ]
+}
