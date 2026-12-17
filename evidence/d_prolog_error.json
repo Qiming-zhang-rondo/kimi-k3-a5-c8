@@ -1,0 +1,52 @@
+{
+  "issue": "D-node model loading started (DP_ADDRESS fix worked!) but crashes at process_weights_after_loading: PrologProviderError 鈥?cloud_ops_turbo Prolog producer not installed in D image",
+  "reported_date": "2026-12-17",
+  "context": "Follow-up to IR20261217000001 (462e2c1). DP_ADDRESS=self fix VERIFIED WORKING: D loaded model to 69/102 shards, workers on 8/8 cards. New blocker at the end of weight loading.",
+
+  "progress_confirmed": {
+    "fix": "DP_ADDRESS=172.16.0.59 (D itself) instead of P's IP 鈥?DP rendezvous now local",
+    "evidence": "Workers got past TCP rendezvous, appeared on all 8 NPU cards, 'Loading weights took 65.70 seconds' logged by Worker_DP5"
+  },
+
+  "new_error": {
+    "exception": "sfa_recent128.prolog_provider.PrologProviderError: MXFP4 Prolog ring producer is not installed: require cloud_ops_turbo.cloud_mla_prolog_v3_recent128.recent128_abi_version=1. Build/register the explicit private Prolog producer variant in the isolated vendor first; the standalone ring-writer smoke is not this producer",
+    "stack": [
+      "vllm_ascend/ops/mla.py:271 wrapped_process_weights 鈫?self.mla_attn.impl.process_weights_after_loading(act_dtype)",
+      "sfa_recent128/hooks.py:64 weights 鈫?impl._recent128_runtime = ServingRuntime(impl, impl._recent128_config)",
+      "sfa_recent128/serving_runtime.py:258 __init__ 鈫?self.producer = native_status if self.producer_kind == 'native' else install_prolog_route()",
+      "sfa_recent128/serving_prolog.py:142 install_prolog_route 鈫?selected, available = _provider_capability(provider_module, require_provider)",
+      "sfa_recent128/serving_prolog.py:70 _provider_capability 鈫?raise PrologProviderError(...)"
+    ],
+    "trigger_point": "End of model loading: process_weights_after_loading 鈫?hooks.py:64 creates ServingRuntime 鈫?install_prolog_route() requires cloud_ops_turbo.cloud_mla_prolog_v3_recent128 with recent128_abi_version=1",
+    "impact": "All 8 DP EngineCores fail at the same point; APIServer kills all workers; D never reaches health=200"
+  },
+
+  "key_facts": {
+    "D_image": "glm_poc:v0.30.0_hot128_d_20261210 + candidate .so (fcec538f...) copied over libqsfa_recent128_direct.so",
+    "D_overlay": "/tmp/mxllm-split4-experiment/sfa_recent128/ (D-image's own Dec 10 overlay; NOT replaced with cc828ab overlay)",
+    "P_works": "P (same candidate .so, P-image overlay) reaches health=200 and serves requests 鈥?P does NOT hit this PrologProviderError",
+    "vendor_hint": "KV_WINDOW_LAUNCHER_README.txt says: 'The calling shell must already have the working Python and vendor environment, including vendor set_env.bash and the appropriate cloud_ops_turbo PYTHONPATH' 鈥?suggests the D needs the cloud_ops_turbo vendor tree registered/set up",
+    "error_wording": "'Build/register the explicit private Prolog producer variant in the isolated vendor first; the standalone ring-writer smoke is not this producer'"
+  },
+
+  "questions_for_codex": [
+    "What exactly must be built/registered for cloud_ops_turbo.cloud_mla_prolog_v3_recent128 (recent128_abi_version=1) to satisfy _provider_capability on the D node? Is there a vendor build step (set_env.bash + PYTHONPATH) or a specific .so/wheel we must stage into the D container?",
+    "Why does P not hit this while D does 鈥?is the Prolog producer only required on decode side (producer_kind != native on D), or is the P image's overlay/vendor tree different from the D image's?",
+    "Is there a config to set producer_kind=native on D (serving_runtime.py:258 shows 'native' path skips install_prolog_route) 鈥?e.g. an env var or recent128 config field 鈥?that would avoid the missing producer, or would that disable required functionality?",
+    "Should we deploy the cc828ab framework_integration/sfa_recent128 overlay (which we built and validated on 2001-P) over the D image's Dec-10 overlay before starting D? We only replaced the .so, not the Python overlay, on the D node.",
+    "Where is the isolated vendor tree in the images (cloud_ops_turbo path)? The D image may have it but without set_env/PYTHONPATH wired in launch_hot_d.sh."
+  ],
+
+  "machine_access": {
+    "P_3009": "10.83.99.185 root/Huawei@123 鈥?healthy, for comparison of its overlay/vendor tree",
+    "D_3011": "10.83.60.202 root/Huawei@321 鈥?where the error occurs",
+    "py_spy": "/usr/local/bin/py-spy on 3011 host"
+  },
+
+  "repro": [
+    "P running on 3009 (health 200)",
+    "On 3011: docker exec -d hot128 bash /home/z00957521/launch_hot_d.sh (DP_ADDRESS=172.16.0.59 self)",
+    "Workers load model ~70s, then all 8 fail with PrologProviderError at process_weights_after_loading 鈫?install_prolog_route 鈫?_provider_capability",
+    "Full traceback in server_d.console.log at 12:58:32"
+  ]
+}
