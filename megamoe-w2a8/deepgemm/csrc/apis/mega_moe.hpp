@@ -517,7 +517,7 @@ static void __instantiate() {{
 
 static void regular_prepare_into(const torch::Tensor& x, const torch::Tensor& ids, const torch::Tensor& gates,
                                  const torch::Tensor& dst_x, const torch::Tensor& dst_sf,
-                                 const torch::Tensor& dst_ids, const torch::Tensor& dst_gates) {
+                                 const torch::Tensor& dst_ids, const torch::Tensor& dst_gates, bool hadamard64) {
     constexpr uint32_t width = 5120, topk = 8;
     DJ_HOST_ASSERT(x.dim() == 2 and x.size(0) >= 1 and x.size(0) <= 64 and
                    x.device().type() == c10::DeviceType::PrivateUse1);
@@ -551,10 +551,10 @@ static void regular_prepare_into(const torch::Tensor& x, const torch::Tensor& id
 #include <deep_gemm/regular_prepare.hpp>
 namespace deep_gemm::mega_moe {{
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&regular_prepare<{}, {}>);
+    auto p = reinterpret_cast<void*>(&regular_prepare<{}, {}, {}>);
 }}
 }}
-)", width, topk);
+)", width, topk, hadamard64);
     const deep_jit::Ascend::CompilerOptions options{.extra_bisheng_flags = {"-mllvm", "-cce-vf-stack-size=1024"}};
     if (runtime->get_dry_run()) {
         jit->compile_without_load("regular_prepare", code, options);
@@ -689,7 +689,8 @@ static void __instantiate() {{
 static void register_apis(py::module_& m) {
     m.def("_w2_aiv_probe", &w2_aiv_probe);
     m.def("_regular_prepare_into", &regular_prepare_into, py::arg("x"), py::arg("ids"), py::arg("gates"),
-          py::arg("dst_x"), py::arg("dst_sf"), py::arg("dst_ids"), py::arg("dst_gates"));
+          py::arg("dst_x"), py::arg("dst_sf"), py::arg("dst_ids"), py::arg("dst_gates"),
+          py::arg("hadamard64") = false);
     m.def("_m2_prepare_inputs", &m2_prepare_inputs, py::arg("x"), py::arg("down"), py::arg("routed"),
           py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none(),
           py::arg("routes") = py::none(), py::arg("decode") = false);

@@ -20,8 +20,8 @@ case "$task" in
   cycles|localcycles)
     [[ -f regular_trace.json ]] || { echo 'Run tests/regular_trace_build.py to create a separate diagnostic tree first.' >&2; exit 2; }
     ;;
-  prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|localmoe|sixlocal|sixep8|ziplocal|zipep8|zipcodes|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
-  *) echo 'Usage: bash run.sh [cpu|compile|prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|localmoe|sixlocal|sixep8|ziplocal|zipep8|zipcodes|localcycles|cycles|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
+  prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|localmoe|sixlocal|sixep8|ziplocal|zipep8|zipcodes|hadlocal|hadep8|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|localmoe|sixlocal|sixep8|ziplocal|zipep8|zipcodes|hadlocal|hadep8|localcycles|cycles|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -118,6 +118,9 @@ fi
 if [[ "$task" == ziplocal ]]; then
     exec "$py" tests/zip_six.py "$@"
 fi
+if [[ "$task" == hadlocal ]]; then
+    exec "$py" tests/zip_hadamard.py "$@"
+fi
 if [[ "$task" == sixlocal ]]; then
     exec "$py" tests/six_decode.py "$@"
 fi
@@ -146,6 +149,9 @@ if [[ "$task" == regular ]]; then
 fi
 if [[ "$task" == zipep8 ]]; then
     exec "$py" -m torch.distributed.run --standalone --nproc-per-node=8 tests/zip_six.py --ep8 "$@"
+fi
+if [[ "$task" == hadep8 ]]; then
+    exec "$py" -m torch.distributed.run --standalone --nproc-per-node=8 tests/zip_hadamard.py --ep8 "$@"
 fi
 if [[ "$task" == sixep8 ]]; then
     exec "$py" -m torch.distributed.run --standalone --nproc-per-node=8 tests/six_decode.py --ep8 "$@"

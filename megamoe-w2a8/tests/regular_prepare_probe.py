@@ -7,6 +7,7 @@ from statistics import median
 
 
 MODES = ('serial', 'fused')
+H64_MODES = ('fused', 'fused_h64')
 FIELDS = ('x', 'sf', 'ids', 'gates')
 
 
@@ -37,33 +38,46 @@ def prepare(native, mode, src, dst):
     x, ids, gates = src
     if mode == 'fused':
         native._regular_prepare_into(x, ids, gates, *dst)
+    elif mode == 'fused_h64':
+        native._regular_prepare_into(x, ids, gates, *dst, hadamard64=True)
     else:
         native._dynamic_mx_quant_into(x, dst[0], dst[1], 1)
         dst[2].copy_(ids)
         dst[3].copy_(gates)
 
 
-def schedule(i):
+def schedule(i, modes=MODES):
     # Each capture order runs once in each replay order per four paired samples.
-    return i % 2, MODES if i % 4 in (0, 3) else MODES[::-1]
+    return i % 2, modes if i % 4 in (0, 3) else modes[::-1]
 
 
-def summarize(samples):
-    a, b = (samples[k] for k in MODES)
+def summarize(samples, modes=MODES):
+    a, b = (samples[k] for k in modes)
     if not a or len(a) != len(b) or any(not math.isfinite(t) or t <= 0 for t in a + b):
         raise ValueError('Invalid paired device times')
     times = {k: dict(samples_us=q, p50_us=median(q), p95_us=sorted(q)[math.ceil(.95 * len(q)) - 1])
              for k, q in samples.items()}
-    times['fused_vs_serial'] = dict(wins=sum(y < x for x, y in zip(a, b)),
-                                    paired_median_speedup=median(x / y for x, y in zip(a, b)),
-                                    p50_saved_us=median(a) - median(b),
-                                    p50_reduction_pct=100 * (1 - median(b) / median(a)))
+    times[f'{modes[1]}_vs_{modes[0]}'] = dict(
+        wins=sum(y < x for x, y in zip(a, b)),
+        paired_median_speedup=median(x / y for x, y in zip(a, b)),
+        p50_saved_us=median(a) - median(b),
+        p50_reduction_pct=100 * (1 - median(b) / median(a)))
+    if modes == H64_MODES:
+        times['h64_delta_us'] = median(b) - median(a)
     return times
 
 
 def measure(torch, native, m, args):
     npu = torch.npu
-    values = {k: tuple(t.contiguous().npu() for t in v) for k, v in cases(torch, m, args.seed).items()}
+    modes = H64_MODES if args.hadamard else MODES
+    inputs = cases(torch, m, args.seed)
+    if args.hadamard:
+        # Test ordinary finite values, isolated basis vectors and consecutive
+        # input updates. Extreme BF16 inputs can overflow inside an FP32 FWHT.
+        inputs = {k: inputs[k] for k in ('random', 'zero', 'updated')}
+        basis = torch.eye(64, dtype=torch.bfloat16).repeat((m * 80 + 63) // 64, 1)
+        inputs['basis'] = (basis[:m * 80].reshape(m, 5120), *inputs['random'][1:])
+    values = {k: tuple(t.contiguous().npu() for t in v) for k, v in inputs.items()}
 
     def allocate():
         return tuple(torch.empty((m, n), dtype=dtype, device='npu') for n, dtype in
@@ -75,7 +89,7 @@ def measure(torch, native, m, args):
     if any(a.data_ptr() == b.data_ptr() for a, b in zip(*sources)):
         raise RuntimeError('Expected distinct capture inputs')
     reference = allocate()
-    targets = [{k: allocate() for k in order} for order in (MODES, MODES[::-1])]
+    targets = [{k: allocate() for k in order} for order in (modes, modes[::-1])]
     graphs = [{}, {}]
     checks, failures = [], []
 
@@ -96,7 +110,10 @@ def measure(torch, native, m, args):
         for t in out:
             t.view(torch.uint8).fill_(0xA5)
 
-    def gold(src):
+    def gold(src, mode):
+        if mode == 'fused_h64':
+            from hadamard_ref import hadamard64
+            src = (hadamard64(src[0].cpu()).npu(), *src[1:])
         prepare(native, 'serial', src, reference)
         # IDs and weights must also match the original external routes.
         return reference[:2] + src[1:]
@@ -104,7 +121,7 @@ def measure(torch, native, m, args):
     stream = npu.Stream()
     stream.wait_stream(npu.current_stream())
     with npu.stream(stream):
-        for idx, order in enumerate((MODES, MODES[::-1])):
+        for idx, order in enumerate((modes, modes[::-1])):
             for mode in order:
                 dst = targets[idx][mode]
                 for _ in range(3):
@@ -119,16 +136,15 @@ def measure(torch, native, m, args):
                 npu.synchronize()
 
         for name, src in values.items():
-            ref = gold(src)
-            for mode in MODES:
+            for mode in modes:
+                ref = gold(src, mode)
                 out = targets[0][mode]
                 poison(out)
                 prepare(native, mode, src, out)
                 compare('eager', name, mode, out, ref)
-            for idx, bound in enumerate(sources):
-                for dst, fresh in zip(bound, src):
-                    dst.copy_(fresh)
-                for mode in MODES:
+                for idx, bound in enumerate(sources):
+                    for dst, fresh in zip(bound, src):
+                        dst.copy_(fresh)
                     out = targets[idx][mode]
                     poison(out)
                     graphs[idx][mode].replay()
@@ -138,10 +154,10 @@ def measure(torch, native, m, args):
         for bound in sources:
             for dst, fresh in zip(bound, values['random']):
                 dst.copy_(fresh)
-        samples = {k: [] for k in MODES}
+        samples = {k: [] for k in modes}
         start, end = npu.Event(enable_timing=True), npu.Event(enable_timing=True)
         for i in range(args.samples + 4):
-            idx, order = schedule(i)
+            idx, order = schedule(i, modes)
             for mode in order:
                 graph = graphs[idx][mode]
                 start.record()
@@ -151,12 +167,12 @@ def measure(torch, native, m, args):
                 end.synchronize()
                 if i >= 4:
                     samples[mode].append(start.elapsed_time(end) * 1000 / (args.repeats * args.inner))
-        ref = gold(values['random'])
         for idx, pair in enumerate(graphs):
             for mode, graph in pair.items():
+                ref = gold(values['random'], mode)
                 compare(f'timed{idx}', 'random', mode, targets[idx][mode], ref)
                 graph.reset()
-    return dict(exact=not failures, checks=checks, failures=failures, **summarize(samples))
+    return dict(exact=not failures, checks=checks, failures=failures, **summarize(samples, modes))
 
 
 def parse_args(argv=None):
@@ -167,8 +183,11 @@ def parse_args(argv=None):
     parser.add_argument('--samples', type=int, default=40)
     parser.add_argument('--repeats', type=int, default=32)
     parser.add_argument('--inner', type=int, default=1, help='Preparation calls captured per graph replay')
-    parser.add_argument('--output', type=Path, default=Path('results/regular-prepare.json'))
+    parser.add_argument('--hadamard', action='store_true', help='Compare fused preparation without and with H64')
+    parser.add_argument('--output', type=Path)
     args = parser.parse_args(argv)
+    if args.output is None:
+        args.output = Path('results/regular-h64.json' if args.hadamard else 'results/regular-prepare.json')
     if (not 1 <= min(args.sizes) <= max(args.sizes) <= 64 or len(set(args.sizes)) != len(args.sizes)
             or not 1 <= args.inner <= 64 or min(args.samples, args.repeats) < 1 or args.device < 0):
         parser.error('Use unique sizes 1..64, inner 1..64, positive samples and repeats, and a nonnegative device')
@@ -184,15 +203,16 @@ def main():
     if dg._C.get_dry_run():
         raise RuntimeError('Requires real NPU launches')
     rows = {}
+    modes = H64_MODES if args.hadamard else MODES
     with torch.no_grad():
         for m in args.sizes:
             row = rows[m] = measure(torch, dg._C, m, args)
             print('REGULAR_PREPARE', m, 'exact', row['exact'], 'P50 us',
-                  {k: round(row[k]['p50_us'], 3) for k in MODES}, flush=True)
+                  {k: round(row[k]['p50_us'], 3) for k in modes}, flush=True)
     exact = all(row['exact'] for row in rows.values())
     report = dict(scope='regular_prepare_only', devices=1, hidden=5120, topk=8, seed=args.seed,
                   sizes=args.sizes, samples=args.samples, repeats=args.repeats, inner=args.inner, exact=exact,
-                  capture_orders=[MODES, MODES[::-1]], schedule_period=[schedule(i) for i in range(4)],
+                  capture_orders=[modes, modes[::-1]], schedule_period=[schedule(i, modes) for i in range(4)],
                   fields=FIELDS, rows=rows)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, allow_nan=False) + '\n')

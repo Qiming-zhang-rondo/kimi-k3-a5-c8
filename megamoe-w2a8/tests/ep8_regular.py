@@ -50,15 +50,21 @@ def inputs(rank, size, seed, pattern):
     return x.npu(), ids.npu(), gates.npu(), counts
 
 
-def make_op(dg, name, buf, routed, shared, x, ids, gates, w2_variant=VARIANT['w2'], fused=False):
+def make_op(dg, name, buf, routed, shared, x, ids, gates, w2_variant=VARIANT['w2'], fused=False, *,
+            hadamard=False):
+    if hadamard and not fused:
+        raise ValueError('Hadamard requires fused input preparation')
     m = x.size(0)
     # 'six' uses the ordinary W4A8 buffer and a distinct native E2M1 packing.
     variant = 'six' if name == 'six' else (w2_variant if name == 'w2' else VARIANT[name])
 
     def op(stats=None):
         if m and fused:
-            dg._C._regular_prepare_into(x, ids, gates, buf.x[:m], buf.x_sf[:m],
-                                         buf.topk_idx[:m], buf.topk_weights[:m])
+            dst = (buf.x[:m], buf.x_sf[:m], buf.topk_idx[:m], buf.topk_weights[:m])
+            if hadamard:
+                dg._C._regular_prepare_into(x, ids, gates, *dst, hadamard64=True)
+            else:
+                dg._C._regular_prepare_into(x, ids, gates, *dst)
         elif m:
             dg._C._dynamic_mx_quant_into(x, buf.x[:m], buf.x_sf[:m], 1)
             buf.topk_idx[:m].copy_(ids)

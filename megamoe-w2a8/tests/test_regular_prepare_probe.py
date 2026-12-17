@@ -36,6 +36,15 @@ class TestPrepareProbe(unittest.TestCase):
         gates.copy_.assert_called_once_with('fp32')
         probe.prepare(native, 'fused', src, dst)
         native._regular_prepare_into.assert_called_once_with(*src, *dst)
+        probe.prepare(native, 'fused_h64', src, dst)
+        native._regular_prepare_into.assert_called_with(*src, *dst, hadamard64=True)
+
+    def test_h64_overhead(self):
+        self.assertTrue(probe.parse_args(['--hadamard']).hadamard)
+        q = probe.summarize(dict(fused=[4., 5.], fused_h64=[5., 6.]), probe.H64_MODES)
+        self.assertEqual(q['h64_delta_us'], 1.)
+        self.assertEqual(q['fused_h64_vs_fused']['p50_saved_us'], -1.)
+        self.assertEqual(len({probe.schedule(i, probe.H64_MODES) for i in range(4)}), 4)
 
     def simulate(self, stale):
         state = NS(active=None, timing=False, clock=0, captures=[], resets=0, timed=[])

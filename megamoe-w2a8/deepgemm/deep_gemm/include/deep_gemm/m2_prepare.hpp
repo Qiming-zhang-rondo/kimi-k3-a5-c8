@@ -1,10 +1,11 @@
 #pragma once
 
 #include <deep_gemm/bf16_gemm.hpp>
+#include <deep_gemm/simd/hadamard64.hpp>
 
 namespace deep_gemm::m2_prepare {
 
-template <uint32_t kCols>
+template <uint32_t kCols, bool kHadamard64 = false>
 __simd_vf__ inline void quantize_rows(__ubuf__ bfloat16_t* input, __ubuf__ uint8_t* output,
                                      __ubuf__ uint16_t* scales) {
     static_assert(kCols % 256 == 0);
@@ -23,6 +24,7 @@ __simd_vf__ inline void quantize_rows(__ubuf__ bfloat16_t* input, __ubuf__ uint8
         vector_uint16_t lo, hi, maxima, exponents, sf_index;
         vector_bool exceptional;
         asc_loadalign_deintlv(even, odd, input + offset);
+        if constexpr (kHadamard64) hadamard64(even, odd);
         asc_and(lo, reinterpret_cast<vector_uint16_t&>(even), magnitude_mask, mask);
         asc_and(hi, reinterpret_cast<vector_uint16_t&>(odd), magnitude_mask, mask);
         asc_max(maxima, lo, hi, mask);
@@ -79,7 +81,7 @@ struct PrepareInputs {
         set_intra_block(PIPE_FIX, 1, 0);
     }
 
-    template <uint32_t kWidth, uint32_t kCols>
+    template <uint32_t kWidth, uint32_t kCols, bool kHadamard64 = false>
     static __aicore__ void quantize_input(gm_ptr<bfloat16_t> x, uintptr_t data, uintptr_t sf,
                                          uint32_t rows, uint32_t aiv, uint32_t num_aivs) {
         static_assert(kWidth % kCols == 0);
@@ -99,7 +101,7 @@ struct PrepareInputs {
             copy_gm_to_ub(input[slot], x.ptr() + tile * kCols, 1, kCols * 2, kCols * 2, kCols * 2);
             asc_sync_notify(PIPE_MTE2, PIPE_V, event);
             asc_sync_wait(PIPE_MTE2, PIPE_V, event);
-            quantize_rows<kCols>(input[slot].ptr(), output[slot].ptr(), scales[slot].ptr());
+            quantize_rows<kCols, kHadamard64>(input[slot].ptr(), output[slot].ptr(), scales[slot].ptr());
             asc_sync_notify(PIPE_V, PIPE_MTE3, event);
             asc_sync_wait(PIPE_V, PIPE_MTE3, event);
             copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(data) + tile * kCols, output[slot].ptr(), 1, kCols, kCols);
