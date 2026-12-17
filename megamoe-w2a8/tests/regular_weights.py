@@ -24,7 +24,7 @@ def _scales(gen, shape):
                          generator=gen, dtype=torch.uint8).view(torch.int16)
 
 
-def _expert(dg, gen, shapes, tables, layout):
+def _expert(dg, gen, shapes, tables, layout, extra=()):
     raw, expanded, fp4 = [], [], []
     for n, k in shapes:
         q = torch.randint(256, (1, n, k // 4), generator=gen, dtype=torch.uint8)
@@ -35,9 +35,15 @@ def _expert(dg, gen, shapes, tables, layout):
         fp4.append((tables[1][idx].view(1, n, k // 2).view(torch.int8), sf))
     # Only the W4 transform adds six to the exponents to compensate for
     # the native unpacker's division by 64.
-    return dict(w2=dg.transform_w2a8_weights(*raw, weight_format='mxfp2', layout=layout),
+    packed = dict(w2=dg.transform_w2a8_weights(*raw, weight_format='mxfp2', layout=layout),
                 w4=dg.transform_weights_for_mega_moe(*fp4, mma_type=W4, activation='swiglu'),
                 w8=dg.transform_weights_for_mega_moe(*expanded, mma_type=W8, activation='swiglu'))
+    for key, kind in (('zipnative', 'zip_native'), ('zipbits', 'zip_bits')):
+        if key in extra:
+            packed[key] = dg.transform_w2a8_weights(*raw, weight_format='mxfp2', layout=kind)
+    if 'six' in extra:
+        packed['six'] = dg.transform_weights_for_mega_moe(*fp4, mma_type=W4, w2_variant='six')
+    return packed
 
 
 def _six_expert(dg, gen, shapes):
@@ -60,7 +66,11 @@ def _six_expert(dg, gen, shapes):
 
 def _make_weights(dg, rank, device, experts=LOCAL_EXPERTS, hidden=HIDDEN, intermediate=INTERMEDIATE,
                   w2_variant='paired'):
-    layouts = {'paired': 'striped', 'mul4': 'mul', 'twice4': 'mul', 'zip4': 'zip4', 'zipi': 'zip4', 'zipflow': 'zip4'}
+    layouts = {'paired': 'striped', 'mul4': 'mul', 'twice4': 'mul', 'zip4': 'zip4', 'zipi': 'zip4', 'zipflow': 'zip4',
+               'zipnative': 'zip4', 'zipbits': 'zip4'}
+    extra = w2_variant if isinstance(w2_variant, tuple) else (w2_variant,)
+    if isinstance(w2_variant, tuple):
+        w2_variant = 'zipflow'
     if w2_variant != 'six' and w2_variant not in layouts:
         raise ValueError(f'Unsupported regular W2 variant {w2_variant!r}')
     layout = layouts.get(w2_variant)
@@ -71,7 +81,8 @@ def _make_weights(dg, rank, device, experts=LOCAL_EXPERTS, hidden=HIDDEN, interm
     # Keep only one expert's temporary layouts on the host. Use byte views
     # for transfers so no FP8 or packed scale conversion occurs on the NPU.
     for i in range(experts):
-        packed = _six_expert(dg, gen, shapes) if w2_variant == 'six' else _expert(dg, gen, shapes, tables, layout)
+        packed = _six_expert(dg, gen, shapes) if w2_variant == 'six' else _expert(
+            dg, gen, shapes, tables, layout, extra=extra)
         for name, layers in packed.items():
             if i == 0:
                 routed[name] = tuple(tuple(torch.empty((experts, *src.shape[1:]), dtype=src.dtype,

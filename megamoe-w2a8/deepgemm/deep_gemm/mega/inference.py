@@ -6,17 +6,21 @@ import torch
 import torch.distributed as dist
 
 from .. import _C
-from .w2 import transform_w2a8_weights
+from .w2 import _shape as _w2_shape, transform_w2a8_weights
 
 W2A8 = "fp8xint2+fp8xint2"  # Keep the existing signed mode for compatibility.
 MXFP2_W2A8 = "fp8xmxfp2+fp8xmxfp2"
 # Order is the JIT specialization ID. The default is the validated EP8 implementation.
 _FRONT_VARIANTS = ('front2', 'front3', 'push8', 'direct8', 'frontpipe256')
 _MUL_VARIANTS = ('mul4', 'twice4', 'mul4_balance', 'twice4_balance')
-_ZIP_VARIANTS = ('zip4', 'zipi', 'zipflow')
+_ZIP_BASE_VARIANTS = ('zip4', 'zipi', 'zipflow')
+_ZIP_BITS_VARIANTS = ('zipbits', 'zipahead', 'zipa8')
+_ZIP_LUT_VARIANTS = ('ziplut', 'ziplut6', 'zipnative', *_ZIP_BITS_VARIANTS)
+_ZIP_DECODE_VARIANTS = ('zip6', 'zipauto', 'zipwide', 'zipd', *_ZIP_LUT_VARIANTS)
+_ZIP_VARIANTS = _ZIP_BASE_VARIANTS + _ZIP_DECODE_VARIANTS
 _W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
                 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance',
-                *_MUL_VARIANTS, *_FRONT_VARIANTS, *_ZIP_VARIANTS, 'six')
+                *_MUL_VARIANTS, *_FRONT_VARIANTS, *_ZIP_BASE_VARIANTS, 'six', *_ZIP_DECODE_VARIANTS)
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 _W4_FORMATS = ('fp8xfp4', 'fp8xfp4+fp8xfp4')
 
@@ -29,7 +33,7 @@ def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     if variant == 'six':
         raise ValueError('six requires regular W4A8 without M2 projection')
     if variant in _ZIP_VARIANTS:
-        raise ValueError(f'{variant} requires regular MXFP2 without M2 projection')
+        raise ValueError(f'{variant} requires regular W2 without M2 projection')
     if variant in _FRONT_VARIANTS:
         limit = 8 if variant in ('front2', 'front3', 'frontpipe256') else 2
         if mma_type != MXFP2_W2A8 or model_hidden != 5120 or not 0 <= rows <= limit or burst:
@@ -67,11 +71,19 @@ def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
 def _check_w2_layout(variant, l1, l2):
     # All layouts have equal byte counts and scales. Disambiguate the tiles
     # before enqueueing projections. The native boundary checks exact sizes.
-    tile = (128, 128) if variant in _ZIP_VARIANTS else (64, 256) if variant in _MUL_VARIANTS else None
+    if variant in _ZIP_BITS_VARIANTS:
+        tile, layout = (512, 32), 'zip_bits'
+    elif variant == 'zipnative':
+        tile, layout = (256, 64), 'zip_native'
+    elif variant in _ZIP_VARIANTS:
+        tile, layout = (128, 128), 'zip_lut' if variant in _ZIP_LUT_VARIANTS else 'zip4'
+    elif variant in _MUL_VARIANTS:
+        tile, layout = (64, 256), 'mul'
+    else:
+        tile = None
     for pair in (l1, l2):
         if tile is not None:
             if not pair or pair[0].ndim != 5 or pair[0].shape[-2:] != tile:
-                layout = 'zip4' if variant in _ZIP_VARIANTS else 'mul'
                 raise ValueError(f"{variant} requires both weights packed with layout='{layout}'")
         elif pair and pair[0].ndim == 5:
             raise ValueError(f"{variant} requires both weights packed with layout='striped'")
@@ -134,10 +146,13 @@ class SymmBuffer:
     Use low_latency=True on every rank.
     fp8xmxfp2+fp8xmxfp2 uses project-specific W2 codes (+0.5,+2,-0.5,-2).
     fp8xint2+fp8xint2 uses signed INT2 codes (0,+1,-2,-1). Both require
-    K32 UE8M0 scales, E4M3 inputs, one W8A8 shared expert and EP8 with
-    explicit low_latency=True. Packed uint8 does not identify its codebook.
+    K32 UE8M0 scales, E4M3 inputs, one W8A8 shared expert and explicit
+    low_latency=True. Packed uint8 does not identify its codebook.
     In addition to projected M2, MXFP2 supports regular 5120/1536 SwiGLU
-    with 160 experts, Top-8, one shared expert and paired, mul4, twice4, zip4, zipi or zipflow decoding.
+    with 20 local experts per rank, Top-8, one shared expert and paired, mul4,
+    twice4 or zip decoding. Regular INT2 supports ziplut and ziplut6 with
+    layout='zip_lut', zipnative with layout='zip_native' and zipbits,
+    zipahead or zipa8 with layout='zip_bits'.
     Set hidden=5120 and leave the M2-only model_hidden at its default.
     The M2 projected layer uses one shared expert and defaults to SiTUGLU.
     Other buffer configurations default to SwiGLU.
@@ -368,6 +383,52 @@ def transform_weights_for_mega_moe(
     return (l1_w, l1_sf), (l2_w, l2_sf)
 
 
+@torch.no_grad()
+def transform_mxfp2_for_prefill(
+    l1_weights: tuple[torch.Tensor, torch.Tensor],
+    l2_weights: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """Expand the raw project MXFP2 checkpoint once for W8A8 prefill.
+
+    Each layer takes row-major uint8[E,N,K/4] (four codes, low bits first)
+    and int16[E,N,K/64] K32 UE8M0 pairs. Supply the original checkpoint,
+    before zip4 or other device packing. The result uses the existing
+    'fp8xfp8+fp8xfp8' buffer and kernel, with four times the W2 weight
+    payload and unchanged scales. Run at load time outside graph capture.
+    """
+    l1, l2 = _w2_shape(l1_weights), _w2_shape(l2_weights)
+    if any(pair[0].dtype != torch.uint8 for pair in (l1_weights, l2_weights)):
+        raise ValueError("MXFP2 prefill requires packed uint8 weights for both layers")
+    device = l1_weights[0].device
+    if l1 != (l2[0], 2 * l2[2], l2[1]) or l2_weights[0].device != device:
+        raise ValueError("expected Linear1 [E,2I,H] and Linear2 [E,H,I] on one device")
+
+    # LUT values are the E4M3FN bytes for +0.5, +2, -0.5 and -2. Use one
+    # lookup per checkpoint byte and avoid FP32 conversion or scale bias.
+    codebook = (0x30, 0x40, 0xb0, 0xc0)
+    table = torch.tensor([[codebook[(byte >> shift) & 3] for shift in (0, 2, 4, 6)]
+                          for byte in range(256)], device=device, dtype=torch.uint8)
+
+    def expand(pair, shape, block):
+        raw, sf = pair
+        e, n, k = shape
+        data = torch.empty((e, n // BLOCK_N, BLOCK_N, k), device=device, dtype=torch.uint8)
+        scales = torch.empty((e, n // BLOCK_N, k // 64, BLOCK_N), device=device, dtype=torch.int16)
+        invalid = []
+        for i in range(e):
+            # Each eight-byte packed fragment becomes one K32 NZ fragment.
+            # Reorder before expansion to keep all scratch expert-local.
+            nz = block(raw[i]).reshape(n // BLOCK_N, BLOCK_N, k // 32, 8).transpose(1, 2)
+            data[i].copy_(table[nz.int()].reshape_as(data[i]))
+            scales[i].copy_(block(sf[i]).transpose(-1, -2))
+            invalid.append((scales[i].view(torch.uint8) == 255).any())
+        if torch.stack(invalid).any().item():
+            raise ValueError("UE8M0 exponent 255 is reserved for NaN")
+        return data.view(torch.float8_e4m3fn), scales
+
+    return expand(l1_weights, l1, _interleave_weights), expand(l2_weights, l2, _reshape_weights)
+
+
 def fp8_fp4_mega_moe(y: torch.Tensor,
                      l1_weights: tuple[torch.Tensor, torch.Tensor],
                      l2_weights: tuple[torch.Tensor, torch.Tensor],
@@ -394,7 +455,15 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Regular MXFP2 defaults to paired decoding with striped weights. Pass
     `weight_format='mxfp2'` to `transform_w2a8_weights` for both routed layers.
-    Use `layout='mul'` for mul4 or twice4 and `layout='zip4'` for regular-only zip4, zipi and zipflow.
+    Use `layout='mul'` for mul4 or twice4 and `layout='zip4'` for the regular zip variants.
+    With the same MXFP2 zip4 weights, zip6, zipauto and zipwide use six-lane FP4
+    for experts receiving up to 8, 2 and 4 rows, respectively. Larger experts
+    use FP8. zipd is the single-lane control. ziplut and ziplut6 accept INT2
+    and MXFP2 with `layout='zip_lut'`. zipnative uses `layout='zip_native'`
+    and zipbits, zipahead and zipa8 share `layout='zip_bits'`. Both layouts
+    support INT2 and MXFP2.
+    These decode variants require the same choice on each rank, EP1 M<=64
+    or EP8 M<=8 per rank and no RMSNorm.
     For six-way W4A8, use w2_variant='six' here and when transforming both
     routed weights. Use a regular W4A8 buffer and low_latency=True on every
     rank. Every rank must have 0..8 source tokens with distinct active IDs.
@@ -402,10 +471,20 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     six = w2_variant == 'six' and not sym_buffer.m2_projected and sym_buffer.mma_type in _W4_FORMATS
     if not sym_buffer.m2_projected and sym_buffer.mma_type in _W2_FORMATS:
-        if (sym_buffer.mma_type != MXFP2_W2A8 or w2_variant not in ('auto', 'paired', 'mul4', 'twice4', *_ZIP_VARIANTS) or
+        if sym_buffer.mma_type == W2A8 and w2_variant not in _ZIP_LUT_VARIANTS:
+            raise ValueError(f"Regular W2 with INT2 requires one of {', '.join(_ZIP_LUT_VARIANTS)}")
+        if (w2_variant not in ('auto', 'paired', 'mul4', 'twice4', *_ZIP_VARIANTS) or
                 w2_return_burst or low_latency is not True or y.size(0) > 4096 or
                 (activation or sym_buffer.activation) != 'swiglu'):
-            raise ValueError('Regular W2 requires MXFP2, paired/mul4/twice4/zip4/zipi/zipflow, SwiGLU, M<=4096 and explicit low_latency=True')
+            raise ValueError('Regular W2 requires paired/mul4/twice4 or zip decoding, SwiGLU, M<=4096 and explicit low_latency=True')
+        if w2_variant in _ZIP_DECODE_VARIANTS:
+            ranks = len(sym_buffer.handle.buffer_ptrs)
+            if (ranks not in (1, 8) or y.size(0) > 64 // ranks or sym_buffer.shared_w8a8 or
+                    sym_buffer.num_experts != ranks * 20 or sym_buffer.num_shared_experts != 1 or
+                    sym_buffer.hidden != 5120 or sym_buffer.intermediate_hidden != 1536 or sym_buffer.num_topk != 8 or
+                    y.dtype != torch.bfloat16 or rms_weight is not None):
+                raise ValueError(f'Regular W2 {w2_variant} requires EP1 M<=64 or EP8 M<=8 per rank, H=5120, '
+                                 'I=1536, Top-8, 20 local experts, one W8 shared expert and BF16 without RMSNorm')
         if w2_variant == 'auto':
             w2_variant = 'paired'
     elif six:

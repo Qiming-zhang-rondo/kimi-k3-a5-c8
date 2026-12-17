@@ -33,6 +33,9 @@ namespace py = pybind11;
 // Stable ID in the existing w2_variant launch field. This specialization
 // keeps the W4A8 workspace and uses native FP4 only inside the routed GEMMs.
 constexpr uint32_t kSixLaneW4Variant = 44;
+constexpr uint32_t kZipNativeW2Variant = 51;
+constexpr uint32_t kFirstZipBitsW2Variant = 52;  // zipbits, zipahead, zipa8
+constexpr uint32_t kLastZipBitsW2Variant = 54;
 
 static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
@@ -66,11 +69,11 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     if (routed_w2a8) {
         // The regular EP8 path shares MXFP8 inputs and includes the shared
         // expert in Combine. model_hidden only controls projected M2.
-        const bool regular = w2_lut == layout::kMxFp2Lut and not shared_w8a8 and not m2_projected and
+        const bool regular = not shared_w8a8 and not m2_projected and
             num_experts == num_ranks * 20 and num_topk == 8 and num_shared_experts == 1 and
             hidden == 5120 and intermediate_hidden == 1536;
         DJ_HOST_ASSERT((num_ranks == 8 and (m2_projected or regular)) or (num_ranks == 1 and regular),
-                       "W2A8 requires projected M2 EP8 or regular MXFP2 EP8/EP1 with 20 local experts");
+                       "W2A8 requires projected M2 EP8 or regular W2 EP8/EP1 with 20 local experts");
     }
     DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or routed_w2a8 or routed_w4a8,
                    "Unsupported MegaMoE mma_type: {}", mma_type);
@@ -218,9 +221,12 @@ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch
                        "Native W4 requires both routed weights packed with w2_variant='six'");
     } else if (tile_variant != 0) {
         DJ_HOST_ASSERT(packed_w2 and !is_shared and num_k % 256 == 0);
-        const bool zip = tile_variant >= 41;
-        const int64_t mul_shape[]{num_experts_per_rank, num_n_blocks, num_k / 256, zip ? 128 : 64, zip ? 128 : 256};
-        DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(mul_shape, 5));
+        // Keep distinct layout tags for the four 16 KiB tile encodings.
+        const bool zip_bits = tile_variant >= kFirstZipBitsW2Variant and tile_variant <= kLastZipBitsW2Variant;
+        const int64_t rows = zip_bits ? 512 :
+                             tile_variant == kZipNativeW2Variant ? 256 : tile_variant >= 41 ? 128 : 64;
+        const int64_t tile_shape[]{num_experts_per_rank, num_n_blocks, num_k / 256, rows, 16384 / rows};
+        DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(tile_shape, 5));
     } else {
         DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(weight_shape + is_shared, 4 - is_shared));
     }
@@ -309,11 +315,22 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
                        num_topk == 8 and num_tokens <= 8,
                        "six requires regular W4A8 EP1/EP8 SwiGLU, H=5120, I=1536, Top-8 and M<=8 on every rank");
     }
+    // IDs 45..50 share zip4 weights. IDs 51..54 interleave K32 halves
+    // with two distinct bit encodings. Unique active Top-8 IDs bound each
+    // expert to 64 rows across the rank group. Only the LUT decoders
+    // can also use signed INT2 with the regular workspace.
+    const bool zip_lut = w2_variant >= 49 and w2_variant <= kLastZipBitsW2Variant;
+    const bool zip_decode = (w2_variant >= 45 and w2_variant <= 48) or zip_lut;
+    if (zip_decode) {
+        DJ_HOST_ASSERT(not m2_projected and
+                       ((num_ranks == 1 and num_tokens <= 64) or (num_ranks == 8 and num_tokens <= 8)),
+                       "W2 zip decode requires regular EP1 M<=64 or EP8 M<=8 on every rank");
+    }
     DJ_HOST_ASSERT(not w2_return_burst or w2);
-    DJ_HOST_ASSERT(w2_variant == 0 or six or (w2 and w2_variant <= 43 and !w2_return_burst));
-    DJ_HOST_ASSERT(six or w2_variant < 28 or workspace.config.w2_lut == layout::kMxFp2Lut,
+    DJ_HOST_ASSERT(w2_variant == 0 or six or (w2 and (w2_variant <= 43 or zip_decode) and !w2_return_burst));
+    DJ_HOST_ASSERT(six or zip_lut or w2_variant < 28 or workspace.config.w2_lut == layout::kMxFp2Lut,
                    "hybrid, hybrid8, mask3, balance, mul and front variants require MXFP2 weights");
-    DJ_HOST_ASSERT(w2_variant < 41 or !m2_projected, "zip4 requires the regular MXFP2 kernel");
+    DJ_HOST_ASSERT(w2_variant < 41 or !m2_projected, "zip decoding requires a regular workspace");
     const bool regular_mul = w2 and not m2_projected and (w2_variant == 32 or w2_variant == 33 or w2_variant >= 41);
     DJ_HOST_ASSERT(w2_variant < 32 or w2_variant > 35 or regular_mul or (model_hidden == 5120 and num_tokens <= 64),
                    "Projected mul decoding requires H=5120 and M<=64");
@@ -326,7 +343,9 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
                    "balance requires H=5120 and M<=8");
     if (w2 and not m2_projected) {
         DJ_HOST_ASSERT((w2_variant == 27 or regular_mul) and not situglu,
-                       "Regular MXFP2 requires paired, mul4, twice4, zip4, zipi or zipflow decoding and SwiGLU");
+                       "Regular W2 requires paired, mul4, twice4 or zip decoding and SwiGLU");
+        DJ_HOST_ASSERT(workspace.config.w2_lut != layout::kInt2Lut or zip_lut,
+                       "Regular INT2 requires ziplut, ziplut6, zipnative, zipbits, zipahead or zipa8");
     }
     if (w2 or m2_w4 or six) {
         DJ_HOST_ASSERT(low_latency.value_or(false) and num_tokens <= layout::kNumFastSrcSlotsPerExpert,
@@ -500,7 +519,7 @@ static void regular_prepare_into(const torch::Tensor& x, const torch::Tensor& id
                                  const torch::Tensor& dst_x, const torch::Tensor& dst_sf,
                                  const torch::Tensor& dst_ids, const torch::Tensor& dst_gates) {
     constexpr uint32_t width = 5120, topk = 8;
-    DJ_HOST_ASSERT(x.dim() == 2 and x.size(0) >= 1 and x.size(0) <= 8 and
+    DJ_HOST_ASSERT(x.dim() == 2 and x.size(0) >= 1 and x.size(0) <= 64 and
                    x.device().type() == c10::DeviceType::PrivateUse1);
     const uint32_t rows = x.size(0);
     const c10::DeviceGuard guard(x.device());
@@ -542,7 +561,7 @@ static void __instantiate() {{
         return;
     }
     const auto kernel = jit->compile("regular_prepare", code, options);
-    const int aivs = static_cast<int>((rows * (width / 1024) + 1) / 2 + 1);
+    const int aivs = std::min(64, static_cast<int>((rows * (width / 1024) + 1) / 2 + 1));
     jit->launch(kernel, {.num_blocks = aivs}, gm_ptr<uint8_t>{width, ptr(x)}, ids.data_ptr(), gates.data_ptr(),
                 ptr(dst_x), ptr(dst_sf), dst_ids.data_ptr(), dst_gates.data_ptr(), rows);
 }
@@ -641,7 +660,8 @@ static void __instantiate() {{
 static void w2_aiv_probe(const torch::Tensor& input, const torch::Tensor& output,
                          uint32_t decoder, uint32_t stage) {
     constexpr uint32_t cores = 32, tile = 65536;
-    DJ_HOST_ASSERT(decoder <= 11 and stage <= 24 and !(stage == 8 and decoder == 0));
+    DJ_HOST_ASSERT(decoder <= 19 and stage <= 24 and !(stage == 8 and decoder == 0));
+    DJ_HOST_ASSERT(decoder < 12 or stage == 1 or stage == 4 or stage == 6);
     DJ_HOST_ASSERT(decoder != 11 or stage == 1 or stage == 4 or stage == 6 or stage == 10 or stage == 11);
     DJ_HOST_ASSERT(stage < 15 or (stage <= 18 ? (decoder > 0 and decoder < 8) : decoder == 0 or decoder == 9));
     const uint32_t packed = decoder == 0 ? tile / 2 : tile / 4;

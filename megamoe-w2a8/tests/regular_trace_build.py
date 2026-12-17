@@ -120,7 +120,7 @@ __aicore__ __forceinline__ void probe_fence() {
                 target = change(target, 'while (src != nullptr) {',
                                 'uint32_t trace_fc2 = 0;\n    while (src != nullptr) {\n'
                                 '            if (stripe_tiles == kSecondTiles) ++trace_fc2;')
-                guard = 'stripe_tiles == kSecondTiles && trace_fc2 == 2'
+                guard = 'length == kSecondTiles && trace_fc2 == 2'
                 ordinal = 'tile'
             else:
                 left = change(left, 'uint32_t trace_n = 0,', 'uint32_t trace_fc2 = 0, trace_n = 0,')
@@ -172,11 +172,12 @@ __aicore__ __forceinline__ void probe_fence() {
         # In the original source this wait occurs again for overlap variants.
         pre, post = aic.split('// Rotate A and B', 1)
         token = 'wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);'
-        if mode == 'fc2':
-            pre = sample(pre, token, 'PIPE_MTE1', 1, '!is_shared && !is_linear1 && fc2 == 2',
-                         'k_idx / BLOCK_K == trace_target')
-        else:
-            pre = sample(pre, token, 'PIPE_MTE1', 0)
+        # The early and deferred B waits are mutually exclusive. Probe the
+        # one actually taken, after loading A and its scales on overlap builds.
+        args = ((1, '!is_shared && !is_linear1 && fc2 == 2', 'k_idx / BLOCK_K == trace_target')
+                if mode == 'fc2' else (0,))
+        pre = sample(pre, token, 'PIPE_MTE1', *args)
+        post = sample(post, token, 'PIPE_MTE1', *args)
         aic = pre + '// Rotate A and B' + post
     elif mode == 'inputs':
         aic = sample(aic, 'wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, a_slot);', 'PIPE_MTE1', 0, '!is_shared')

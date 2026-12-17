@@ -135,13 +135,23 @@ variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "comp
             "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith",
             "mask", "flow", "table", "wide", "paired", "hybrid", "mask3", "hybrid8", *small_5120)
 if regular:
-    variants += ("zip4", "zipi", "zipflow", "six")  # IDs 41..43 MXFP2, 44 native W4
-choices = ("paired", "w4", "w8") if regular else (*variants, "burst", "w4", "w8")
+    # Keep the same order as the Python API. Native W4 occupies ID 44.
+    lut_variants = ("ziplut", "ziplut6", "zipnative", "zipbits", "zipahead", "zipa8")
+    regular_only = ("zip4", "zipi", "zipflow", "six", "zip6", "zipauto", "zipwide", "zipd", *lut_variants)
+    variants += regular_only
+    regular_format = os.getenv("W2_PROBE_FORMAT", "mxfp2")
+    if regular_format not in luts:
+        sys.exit("Expected W2_PROBE_FORMAT=mxfp2 or int2")
+    choices = ("ziplut", "ziplut6") if regular_format == "int2" else ("paired", "w4", "w8")
+else:
+    choices = (*variants, "burst", "w4", "w8")
 selected = os.getenv("W2_PROBE_VARIANTS", ",".join(choices)).split(",")
 if regular:
-    meta.update(regular=True, ep=ep, hidden=5120, num_topk=8, num_experts=ep * 20, activation="swiglu")
-    if not set(selected) <= set(choices) | {"mul4", "twice4", "zip4", "zipi", "zipflow", "six"}:
-        sys.exit("Regular EP8 and EP1 probes support paired, mul4, twice4, zip4, zipi, zipflow, six, w4 and w8")
+    meta.update(regular=True, ep=ep, hidden=5120, num_topk=8, num_experts=ep * 20,
+                activation="swiglu", weight_format=regular_format)
+    allowed = lut_variants if regular_format == "int2" else (*choices, "mul4", "twice4", *regular_only)
+    if not set(selected) <= set(allowed):
+        sys.exit("Regular EP8 and EP1 probes support " + ", ".join(allowed))
 if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst", "w4", "w8"}:
     sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")
 if not regular and model_hidden != 5120 and "W2_PROBE_VARIANTS" in os.environ:
@@ -149,7 +159,7 @@ if not regular and model_hidden != 5120 and "W2_PROBE_VARIANTS" in os.environ:
         if name in small_5120:
             sys.exit(f"{name} requires W2_PROBE_MODEL_HIDDEN=5120")
 for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), selected):
-    if regular and (fmt != "mxfp2" or m != 64):
+    if regular and (fmt != regular_format or m != 64):
         continue
     if name in ("hybrid", "mask3", "hybrid8") and fmt != "mxfp2":
         continue

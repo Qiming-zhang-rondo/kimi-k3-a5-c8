@@ -169,9 +169,9 @@ def parse_args(argv=None):
     parser.add_argument('--inner', type=int, default=1, help='Preparation calls captured per graph replay')
     parser.add_argument('--output', type=Path, default=Path('results/regular-prepare.json'))
     args = parser.parse_args(argv)
-    if (not 1 <= min(args.sizes) <= max(args.sizes) <= 8 or len(set(args.sizes)) != len(args.sizes)
+    if (not 1 <= min(args.sizes) <= max(args.sizes) <= 64 or len(set(args.sizes)) != len(args.sizes)
             or not 1 <= args.inner <= 64 or min(args.samples, args.repeats) < 1 or args.device < 0):
-        parser.error('Use unique sizes 1..8, inner 1..64, positive samples and repeats, and a nonnegative device')
+        parser.error('Use unique sizes 1..64, inner 1..64, positive samples and repeats, and a nonnegative device')
     return args
 
 

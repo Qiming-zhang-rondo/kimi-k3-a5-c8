@@ -16,6 +16,10 @@ LOCAL = dict(SHAPE, num_experts=20)
 ACTIVE = {f'active{n}': n for n in (8, 12, 16, 20)}
 
 
+TRACE_BITS = ('zipbits', 'zipahead', 'zipa8')
+TRACE_NATIVE = (*TRACE_BITS, 'zipnative')
+
+
 def make_buffers(dg, capacity):
     group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
     config = dict(num_max_tokens_per_rank=capacity, **LOCAL)
@@ -107,7 +111,7 @@ def trace_replays(torch, ops, buffers, check, gold, expected, args, start):
             runs.append(dict(variant=name, turn=turn, cores=cores))
     for graph in graphs.values():
         graph.reset()
-    return dict(runs=runs, precision={k: dict(exact=True, counts_exact=True) for k in ops})
+    return dict(runs=runs)
 
 
 def measure(torch, dg, buffers, weights, args, size, seed, pattern, start):
@@ -129,7 +133,9 @@ def measure(torch, dg, buffers, weights, args, size, seed, pattern, start):
         return name if name in ('w4', 'w8') else 'w2'
 
     def op(name, fused):
-        return make_op(dg, fmt(name), buffers[fmt(name)], routed, shared, *bound, w2_variant=name, fused=fused)
+        layout = 'zipbits' if name in TRACE_BITS else name
+        layers = {'w2': routed[layout]} if name in TRACE_NATIVE else routed
+        return make_op(dg, fmt(name), buffers[fmt(name)], layers, shared, *bound, w2_variant=name, fused=fused)
 
     def clear(name='w8'):
         # A missed write must not reuse a previous variant's inputs or receive counts.
@@ -140,12 +146,26 @@ def measure(torch, dg, buffers, weights, args, size, seed, pattern, start):
         buf.topk_weights[:size].zero_()
         buf._expert_recv_count.fill_(-1)
 
+    precision, trace_refs = {}, {}
+
     def check(name, y, gold, expected, stage, stats=None, recv=None):
         label = f'{stage} {name}'
         actual = y.cpu()
-        if (actual.dtype != torch.bfloat16 or actual.shape != source[0].shape or
-                not torch.isfinite(actual.float()).all() or not torch.equal(actual, gold)):
+        if getattr(args, 'trace_mode', None) and name in TRACE_NATIVE:
+            from six_decode import errors
+            invalid, differs, worst, max_abs = errors(torch, actual, gold)
+            if invalid or worst > 1e-5:
+                raise AssertionError(f'{label} invalid result or row error {worst}')
+            if stage == 'eager':
+                trace_refs[name] = actual.clone()
+                precision[name] = dict(exact=not differs, max_row_error=worst, max_abs=max_abs, counts_exact=True)
+            elif not torch.equal(actual, trace_refs[name]):
+                raise AssertionError(f'{label} trace replay differs from eager')
+        elif (actual.dtype != torch.bfloat16 or actual.shape != source[0].shape or
+              not torch.isfinite(actual.float()).all() or not torch.equal(actual, gold)):
             raise AssertionError(f'{label} output differs from separate W8')
+        elif stage == 'eager':
+            precision[name] = dict(exact=True, counts_exact=True)
         if recv is None:
             recv = buffers[fmt(name)]._expert_recv_count
         if not torch.equal(recv.cpu().flatten(), expected) or (stats is not None and not torch.equal(stats.cpu(), expected)):
@@ -169,7 +189,7 @@ def measure(torch, dg, buffers, weights, args, size, seed, pattern, start):
     if getattr(args, 'trace_mode', None):
         return dict(size=size, seed=seed, pattern=pattern, counts=expected.tolist(),
                     active_experts=int((expected > 0).sum()),
-                    **trace_replays(torch, ops, buffers, check, gold, expected, args, start))
+                    precision=precision, **trace_replays(torch, ops, buffers, check, gold, expected, args, start))
     bind(changed)
     clear()
     new_gold = reference().cpu().clone()
@@ -251,6 +271,10 @@ def parse_args(argv=None):
         p.error('Use w4, w8 and explicit zip4-compatible W2 variants')
     if min(ACTIVE.get(k, 8) for k in args.patterns) > max(args.sizes) * 8:
         p.error('No requested active count is reachable with these sizes')
+    if not args.cycles and set(TRACE_NATIVE).intersection(args.variants):
+        p.error('Use ziplocal to time six-lane W2 variants')
+    if set(TRACE_NATIVE).intersection(args.variants) and max(args.sizes) > 64:
+        p.error('Native W2 trace requires M<=64')
     if args.cycles and ('w8' in args.variants or args.repeats != 1):
         p.error('Tracing needs --repeats 1 and explicit variants excluding w8')
     return args
@@ -280,7 +304,9 @@ def main():
     stream = torch.npu.Stream()
     with torch.no_grad(), torch.npu.stream(stream):
         buffers = make_buffers(dg, args.capacity)
-        weights = make_weights(0, w2_variant='zip4')
+        layouts = tuple(dict.fromkeys('zipbits' if v in TRACE_BITS else v
+                                      for v in args.variants if v in TRACE_NATIVE))
+        weights = make_weights(0, w2_variant=layouts or 'zip4')
         for seed, size, pattern in itertools.product(args.seeds, args.sizes, args.patterns):
             if ACTIVE.get(pattern, 8) > 8 * size:
                 skipped.append(dict(size=size, seed=seed, pattern=pattern, reason='insufficient_routes'))
@@ -290,7 +316,7 @@ def main():
             row = measure(torch, dg, buffers, weights, args, size, seed, pattern, start)
             records.append(row)
             if args.cycles:
-                print('exact trace', args.trace_mode, len(row['runs']), flush=True)
+                print('checked trace', args.trace_mode, len(row['runs']), flush=True)
                 continue
             print('exact P50/P95 us', {k: (round(v['p50_us'], 2), round(v['p95_us'], 2))
                                        for k, v in row['graph'].items()}, flush=True)
@@ -298,7 +324,7 @@ def main():
         for buf in buffers.values():
             buf.destroy()
     source_id = os.environ.get('W2_SOURCE_ID', '')
-    meta = dict(ep=1, transport='local', dimensions=LOCAL, low_latency=True, weight_layout='zip4',
+    meta = dict(ep=1, transport='local', dimensions=LOCAL, low_latency=True, weight_layout='+'.join(('zip4', *layouts)),
                 reference='separate_equivalent_w8', scope='bf16_quant+route_copy+regular_moe_with_shared',
                 source_id=source_id if re.fullmatch('[0-9a-f]{64}', source_id) else None,
                 args={k: v for k, v in vars(args).items() if k != 'output'})

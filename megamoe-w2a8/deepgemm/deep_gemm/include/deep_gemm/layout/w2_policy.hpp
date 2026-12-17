@@ -10,7 +10,21 @@ namespace deep_gemm::mega_moe {
 // All communication candidates keep the same Cube and weight producer.
 template<unsigned Variant>
 struct W2Policy {
-    static_assert(Variant <= 44);
+    static_assert(Variant <= 54);
+    // One policy is compiled into all four participants (dispatch, weight
+    // producer, Cube and epilogue). "rows" is the locally received expert
+    // count, never the number of tokens on the originating rank.
+    static constexpr bool zip_decode = Variant >= 45 && Variant <= 54;
+    static constexpr bool pair_digits = Variant == 54;
+    static constexpr bool ahead = Variant == 53 || pair_digits;
+    static constexpr bool zip_bits = Variant == 52 || ahead;
+    static constexpr bool zip_native = Variant == 51 || zip_bits;
+    static constexpr bool zip_lut = Variant == 49 || Variant == 50 || zip_native;
+    static constexpr unsigned six_limit = (Variant == 45 || Variant == 50 || zip_native) ? 8 : Variant == 46 ? 2 : Variant == 47 ? 4 : 0;
+    static constexpr bool zip_six = six_limit != 0;
+    static constexpr __aicore__ bool use_six(unsigned rows) {
+        return rows > 0 && rows <= six_limit;
+    }
     static constexpr bool six_lane = Variant == 44;  // regular W4, native FP4 GEMMs
     // 31 keeps paired decoding and changes only the shared L2 assignment.
     // 32/33 decode the alternate MXFP2 layout. 34/35 add the same tail
@@ -27,7 +41,7 @@ struct W2Policy {
     static constexpr unsigned send_rows = Variant == 26 ? 8u : (flow ? 4u : 2u);
     // Regular GLM uses the same packed zip4 layout in all three cases.
     // ID 42 interleaves two NZ buffers. ID 43 also rotates sparse row owners.
-    static constexpr bool sparse_regular = Variant == 43 || six_lane;
+    static constexpr bool sparse_regular = Variant == 43 || six_lane || zip_decode;
     static constexpr unsigned producer = Variant >= 42 ? 19 : Variant == 41 ? 18 : front_waves ? 12 :
         Variant >= 32 ? 16 + (Variant & 1u) : Variant < 5 ? Variant :
         Variant <= 16 ? 3 : Variant <= 22 ? Variant - 12 :
@@ -35,12 +49,12 @@ struct W2Policy {
     // ID 40 keeps the front2 schedule and a single weight producer.
     // For routed tiles it loads A and scales before waiting for B, defers
     // the single L0B wait and returns L1B after the final L0B copy.
-    static constexpr bool overlap = Variant == 40 || (Variant >= 5 && Variant <= 16);
+    static constexpr bool overlap = zip_decode || Variant == 40 || (Variant >= 5 && Variant <= 16);
     static constexpr bool double_b = Variant == 6 || (Variant >= 9 && Variant <= 16);
     static constexpr bool compact = Variant == 7 || (Variant >= 9 && Variant <= 16);
     static constexpr bool two_sf = Variant == 8 || (Variant >= 9 && Variant <= 16);
 
-    static constexpr bool rotate_fix = six_lane || flow || Variant == 11 || Variant == 16;
+    static constexpr bool rotate_fix = six_lane || zip_decode || flow || Variant == 11 || Variant == 16;
     static constexpr bool sparse_dispatch = sparse_regular || flow || Variant == 12 || Variant == 16;
     static constexpr bool batch_reduce = flow || Variant == 13 || Variant == 16;
     static constexpr bool batch_send = flow || Variant == 14 || Variant == 16;

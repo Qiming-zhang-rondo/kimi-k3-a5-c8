@@ -29,7 +29,13 @@ class TestRegularCycles(unittest.TestCase):
             with self.subTest(mode=mode):
                 device = build.instrument(source, mode)
                 self.assertIn('probe_store<kWorkspace>', device)
-                self.assertEqual(device.count('const bool measure = '), 0 if mode == 'window' else 3)
+                probes = {'window': 0, 'edges': 4, 'fc2': 4}.get(mode, 3)
+                self.assertEqual(device.count('const bool measure = '), probes)
+                if mode in ('edges', 'fc2'):
+                    # Measure both paths, preserving the original mutually exclusive guards.
+                    late = device.split('// Rotate A and B', 1)[1].split('for (uint32_t n_idx', 1)[0]
+                    self.assertIn('probe_fence<PIPE_MTE1>();', late)
+                    self.assertIn('wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);', late)
                 for flag in ('(kL1BFull,', '(kL1BEmpty,', '(kNZFull,', '(kNZEmpty,'):
                     self.assertEqual(source.count(flag), device.count(flag))
                 if mode in ('edges', 'fc2'):

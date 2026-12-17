@@ -9,6 +9,8 @@
 #include <deep_gemm/simd/mega_moe.hpp>
 #include <deep_gemm/simd/w2_decode.hpp>
 #include <deep_gemm/simd/six.hpp>
+#include <deep_gemm/simd/w2_six.hpp>
+#include <deep_gemm/simd/w2_native.hpp>
 
 #include <c_api/asc_simd.h>
 #include <c_api/cache_ctrl/cache_ctrl.h>
@@ -585,10 +587,13 @@ __aicore__ inline void aiv0_w2_split_pipeline(__gm__ uint8_t* buffer, uint32_t n
 // regions. All use double-buffered 64 KiB NZ tiles and the same L1B events.
 // Only the paired AIC consumes L1B. Shared GEMMs fetch W8 directly and the
 // AIV1 epilogue advances dispatch and return traffic independently.
-template <const auto& kWorkspace, bool kBalanceDecodeRows, uint32_t kVariant = 0, uint32_t kFrontWaves = 0>
+template <const auto& kWorkspace, bool kBalanceDecodeRows, uint32_t kVariant = 0, uint32_t kFrontWaves = 0,
+          uint32_t kPolicy = 0>
 __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens,
                                                uint32_t num_routed_m_blocks, const layout::Weights& weights,
                                                uint32_t core_idx) {
+    using Policy = W2Policy<kPolicy>;
+    static_assert(!Policy::zip_six or kVariant == 19);
     static_assert(kVariant <= 19);
     constexpr bool kGrouped = kVariant >= 2 and kVariant <= 4;
     constexpr bool kLookahead = kVariant >= 3 and kGrouped;
@@ -601,12 +606,15 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     // One extra expanded tile can absorb a late L1B credit. Only the
     // three-slot packed path uses this layout (48 + 192 KiB per AIV0).
     constexpr uint32_t kNZStages = kVariant == 14 ? 3 : 2;
+    // A cold B tile occupies half an interleaved FP8 slot. Separate credits
+    // let Vector fill both upper halves while MTE3 is waiting for L1 space.
+    constexpr uint32_t kNZCredits = Policy::ahead ? 4 : kNZStages;
     constexpr uint32_t kPackedBytes = BLOCK_N * BLOCK_K / 4;
     static_assert(cfg.w2_lut != 0 and cfg.hidden % BLOCK_K == 0 and cfg.intermediate_hidden % BLOCK_K == 0);
     static_assert(kTiles % kNZStages == 0 and kSecondTiles % kNZStages == 0);
     static_assert(kRegular ? (kTiles == 20 and kSecondTiles == 6 and
                               (kVariant == 12 or kVariant == 16 or kVariant == 17 or kVariant == 18 or kVariant == 19) and
-                              cfg.w2_lut == layout::kMxFp2Lut and kPackedStages == kNumL1BStages) :
+                              (cfg.w2_lut == layout::kMxFp2Lut or Policy::zip_lut) and kPackedStages == kNumL1BStages) :
                              (kTiles == 6 and kSecondTiles == kTiles and kTiles % kNumL1BStages == 0 and
                               (kFIFO or kTiles % kPackedStages == 0)));
     constexpr ub_ptr<uint8_t> packed(1, kPackedBytes);
@@ -614,12 +622,21 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
     static_assert(nz.offset(kNZStages) <= UBSizeBytes, "W2 decode staging exceeds UB");
 
+    // Same compressed stripe for both paths. The shorter FP4 write keeps
+    // the original tile cadence and interleaved buffer ownership intact.
+    constexpr ub_ptr<uint8_t> w2_lut(1, six::kW2TableBytes, nz.offset(kNZStages));
+    static_assert(!(Policy::zip_six || Policy::zip_lut) || w2_lut.offset(1) <= UBSizeBytes);
+    if constexpr (Policy::zip_six || Policy::zip_lut) {
+        six::init_w2_lut<cfg.w2_lut == layout::kInt2Lut, Policy::zip_lut, Policy::zip_bits>(w2_lut.ptr());
+    }
+    bool emit_fp4 = false;
+
     // OffsetsFull (MTE2->V, 0) retired before metadata completion. These
     // events are private to AIV0 and do not intersect the final reduce flags.
     constexpr PipeEvent<PIPE_MTE2, PIPE_V> packed_full{0};
     constexpr PipeEvent<PIPE_V, PIPE_MTE2> packed_empty{0};
     notify<PIPE_V, PIPE_MTE2, kPackedStages>(packed_empty);
-    notify<PIPE_MTE3, PIPE_V, kNZStages>(kNZEmpty);
+    notify<PIPE_MTE3, PIPE_V, kNZCredits>(kNZEmpty);
 
     // Skip shared tasks but retain num_tokens for the same phase offsets
     // and Linear1 lookahead as AIC/AIV1, including the M=64/65 boundary.
@@ -637,7 +654,8 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
         const uint32_t n_blocks = first ? cfg.get_num_linear1_n_blocks() : cfg.get_num_linear2_n_blocks();
         const uint32_t block = task / n_blocks;
         auto& cursor = cursors[first ? 0 : 1];
-        cursor.advance_to(buffer, block);
+        const uint32_t rows = cursor.advance_to(buffer, block);
+        emit_fp4 = Policy::use_six(rows);
         const uint64_t stripe = static_cast<uint64_t>(cursor.local_expert_idx) * n_blocks + task % n_blocks;
         if constexpr (kRegular)
             stripe_tiles = first ? kTiles : kSecondTiles;
@@ -654,31 +672,59 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
         // K5120 task advances it by two modulo three, including across layers.
         // The packed ring follows that index. Both lengths are even, so each
         // stripe starts in NZ slot zero.
-        uint32_t fifo_slot = 0, stripe_slot = 0;
+        uint32_t fifo_slot = 0, stripe_slot = 0, nz_phase = 0;
+        const auto load = [&](uint32_t slot, uint32_t tile) __aicore__ {
+            wait<PIPE_V, PIPE_MTE2>(packed_empty, slot);
+            copy_gm_to_ub(packed[slot], src + tile * kPackedBytes, kPackedBytes, hint);
+            notify<PIPE_MTE2, PIPE_V>(packed_full, slot);
+        };
+        if constexpr (Policy::ahead) {
+            static_assert(kPackedStages == 3 && kNZStages == 2 && kRegular && !kFIFO);
+            if (src != nullptr)
+                for (uint32_t tile = 0; tile < kPackedStages; ++tile)
+                    load(tile, tile);
+        }
         while (src != nullptr) {
+            // next_stripe can cross projections and change the expert count.
+            // Hold the current decode mode and length through all three tail tiles.
+            const bool fp4 = emit_fp4;
+            const uint32_t length = stripe_tiles;
             const auto prefetch = [&](uint32_t tile) __aicore__ {
-                const uint32_t slot = kFIFO ? fifo_slot : (stripe_slot + tile) % kPackedStages;
-                wait<PIPE_V, PIPE_MTE2>(packed_empty, slot);
-                copy_gm_to_ub(packed[slot], src + tile * kPackedBytes, kPackedBytes, hint);
-                notify<PIPE_MTE2, PIPE_V>(packed_full, slot);
+                load(kFIFO ? fifo_slot : (stripe_slot + tile) % kPackedStages, tile);
             };
-            if constexpr (!kFIFO)
+            if constexpr (!kFIFO && !Policy::ahead)
                 for (uint32_t tile = 0; tile < kPackedStages; ++tile)
                     prefetch(tile);
-            for (uint32_t tile = 0; tile < stripe_tiles; ++tile) {
-                // In FIFO mode four independent MTE2/V credits carry across
-                // tasks. Like the FP4 path, issue one load per conversion.
+            for (uint32_t tile = 0; tile < length; ++tile) {
                 if constexpr (kFIFO)
                     prefetch(tile);
                 const uint32_t p = kFIFO ? fifo_slot : (stripe_slot + tile) % kPackedStages;
-                const uint32_t z = tile % kNZStages, b = kRegular ? p : tile % kNumL1BStages;
+                const uint32_t z = Policy::ahead && fp4 ? (nz_phase + tile) % 4 : tile % kNZStages;
+                const uint32_t b = kRegular ? p : tile % kNumL1BStages;
+                const uint32_t offset = Policy::ahead ? (z & 1) * 256 + (z >> 1) * 65536 : z * 256;
                 wait<PIPE_MTE2, PIPE_V>(packed_full, p);
                 wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+                if constexpr (Policy::ahead)
+                    if (!fp4)
+                        wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z + 2);
                 if constexpr (kVariant == 19) {
                     // Alternate 256-byte vectors of two 64 KiB NZ tiles. Keep the
                     // full allocation above, and the same per-slot handshakes.
                     static_assert(kNZStages == 2 and BLOCK_N * BLOCK_K == 65536);
-                    vf_unpack_mxfp2_zip4<BLOCK_N * BLOCK_K, true>(packed[p].ptr(), nz[0].ptr() + 256 * z);
+                    if constexpr (Policy::zip_native) {
+                        if (fp4) {
+                            if constexpr (Policy::zip_bits)
+                                six::unpack_bits4<cfg.w2_lut == layout::kInt2Lut>(packed[p].ptr(), nz[0].ptr() + offset);
+                            else
+                                six::unpack_native4(packed[p].ptr(), nz[0].ptr() + offset, w2_lut.ptr());
+                        } else
+                            six::unpack_native8(packed[p].ptr(), nz[0].ptr() + offset, w2_lut.ptr());
+                    } else if (fp4)
+                        six::unpack_w2(packed[p].ptr(), nz[0].ptr() + offset, w2_lut.ptr());
+                    else if constexpr (Policy::zip_lut)
+                        six::unpack_w2_fp8(packed[p].ptr(), nz[0].ptr() + offset, w2_lut.ptr());
+                    else
+                        vf_unpack_mxfp2_zip4<BLOCK_N * BLOCK_K, true>(packed[p].ptr(), nz[0].ptr() + offset);
                 } else if constexpr (kVariant == 18) {
                     vf_unpack_mxfp2_zip4<BLOCK_N * BLOCK_K>(packed[p].ptr(), nz[z].ptr());
                 } else if constexpr (kVariant >= 16) {
@@ -704,21 +750,35 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
                 notify<PIPE_V, PIPE_MTE3>(kNZFull, z);
                 if constexpr (kFIFO)
                     fifo_slot = (fifo_slot + 1) % kPackedStages;
-                else if (tile + kPackedStages < stripe_tiles)
+                else if (tile + kPackedStages < length)
                     prefetch(tile + kPackedStages);
+                else if constexpr (Policy::ahead) {
+                    // Each released packed slot becomes the corresponding
+                    // head tile of the next stripe, even across FC1 -> FC2.
+                    if (tile + kPackedStages == length)
+                        src = next_stripe();
+                    if (src != nullptr)
+                        load(p, tile + kPackedStages - length);
+                }
                 wait<PIPE_V, PIPE_MTE3>(kNZFull, z);
                 wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, b);
                 if constexpr (kVariant == 19)
-                    // 256 bursts of eight 32-byte units. Skip the other slot, write dense L1B.
-                    asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz[0].ptr() + 256 * z, 256, 8, 8, 0);
+                    // 256 B per burst, 32 KiB for FP4 or 64 KiB for FP8.
+                    asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz[0].ptr() + offset, fp4 ? 128 : 256, 8, 8, 0);
                 else
                     asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz[z].ptr(), BLOCK_K / get_frac_k<uint8_t>(), BLOCK_N, 0, 0);
                 notify_intra_block<PIPE_MTE3, 0>(kL1BFull, b);
                 notify<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
+                if constexpr (Policy::ahead)
+                    if (!fp4)
+                        notify<PIPE_MTE3, PIPE_V>(kNZEmpty, z + 2);
             }
             if constexpr (kRegular)
-                stripe_slot = (stripe_slot + stripe_tiles) % kNumL1BStages;
-            src = next_stripe();
+                stripe_slot = (stripe_slot + length) % kNumL1BStages;
+            if constexpr (Policy::ahead)
+                nz_phase = fp4 ? (nz_phase + length) % 4 : 0;
+            else
+                src = next_stripe();
         }
     } else {
         // Pair: 2+2+2 tiles. Stripe: 1+2+3 tiles to expose the first tile
@@ -771,7 +831,7 @@ __aicore__ inline void aiv0_w2_decode_pipeline(__gm__ uint8_t* buffer, uint32_t 
         }
     }
     // Final Combine aliases UB. Retire even the last asynchronous NZ reads.
-    wait<PIPE_MTE3, PIPE_V, kNZStages>(kNZEmpty);
+    wait<PIPE_MTE3, PIPE_V, kNZCredits>(kNZEmpty);
     wait<PIPE_V, PIPE_MTE2, kPackedStages>(packed_empty);
 }
 
@@ -926,13 +986,16 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     constexpr uint32_t kARows = Policy::six_lane ? six::kFixRows : BLOCK_M;
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(kARows, BLOCK_K, 0);
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, l1a.offset(kStages));
-    constexpr uint32_t kNumSFStages = (Policy::six_lane or Policy::two_sf or kSplitM2Epilogue<kWorkspace, kLowLatency>) ? 2 : 4;
+    constexpr uint32_t kNumSFStages = (Policy::six_lane or Policy::zip_decode or Policy::two_sf or kSplitM2Epilogue<kWorkspace, kLowLatency>) ? 2 : 4;
     static_assert(kStages + kNumSFStages <= 8);
     // Six lanes consume at most 48 A rows per FIX. Reducing the SFA stride
     // leaves room for all 80 K64 pairs in each of two scale buffers.
-    constexpr uint32_t kNumSFPairsPerChunk = Policy::six_lane ? 80 :
+    // Compact W2 still needs three 64 KiB L1B slots at the producer's
+    // original address. Only shrink the scale slots, sized for <=64 rows.
+    constexpr uint32_t kSFRows = Policy::zip_decode ? six::kMaxRows : kARows;
+    constexpr uint32_t kNumSFPairsPerChunk = (Policy::six_lane or Policy::zip_decode) ? 80 :
         (L1SizeBytes - l1b.offset(kStages)) / (kNumSFStages * (BLOCK_M + BLOCK_N) * sizeof(int16_t));
-    constexpr l1_ptr<int16_t> l1_sfa(kARows, kNumSFPairsPerChunk, l1b.offset(kStages));
+    constexpr l1_ptr<int16_t> l1_sfa(kSFRows, kNumSFPairsPerChunk, l1b.offset(kStages));
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kNumSFPairsPerChunk, l1_sfa.offset(kNumSFStages));
     // Small decode uses the full L0B for a single N256 x K256 FP8 tile.
     constexpr uint32_t kNumL0BStages = kBalanceDecodeRows and not Policy::double_b ? 1 : kNumL0Stages;
@@ -948,7 +1011,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     // The last layer on this buffer predicts shared-weight reuse across decode steps.
     // The tag selects an L2 hint only. All loads use the current weight pointers.
     const bool check_shared_reuse = (kBalanceDecodeRows and kConfig.track_shared_reuse(num_tokens)) or
-                                    (Policy::six_lane and num_tokens > 0 and num_tokens <= six::kBatch);
+                                    ((Policy::six_lane or Policy::zip_decode) and num_tokens > 0 and num_tokens <= six::kBatch);
     const uint64_t shared_weights_tag = check_shared_reuse ?
         reinterpret_cast<uintptr_t>(weights.shared_l1.data) ^ (reinterpret_cast<uintptr_t>(weights.shared_l2.data) >> 7) : 0;
     const bool reuse_shared_weights = num_shared_m_blocks > 1 or
@@ -1017,7 +1080,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         // Hand L1B to AIV0 only for weights supplied by its staging pipeline.
         // Six digit rows share one native NZ B tile. The two shared GEMMs
         // continue to use the ordinary MXFP8 input/weight path.
-        const bool six_routed = Policy::six_lane and not is_shared;
+        const bool six_routed = !is_shared && (Policy::six_lane || Policy::use_six(valid_m));
         const bool direct_weights = Policy::six_lane or kConfig.routed_w8a8 or kDirectRoutedFP4 or (is_shared and (is_linear1 or not kConfig.shared_l2_needs_dequant()));
         if (not direct_weights and not routed_l1b_initialized) {
             l1_stage_idx = 0;
@@ -1057,7 +1120,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             const auto input_sf = scale_base + first_row * six::kDigits * (is_linear1 ? num_sf_pairs : 1u);
             using operand_t = std::conditional_t<kNativeFP4, float4_e2m1x2_t, float8_e4m3_t>;
             constexpr uint32_t pack = kNativeFP4 ? 2 : 1;
-            constexpr uint32_t tile_k = kShortRoutedK ? BLOCK_K : BLOCK_K * pack;
+            constexpr uint32_t tile_k = (kShortRoutedK or Policy::zip_six) ? BLOCK_K : BLOCK_K * pack;
             static_assert(kNumSFPairsPerChunk % (tile_k / MX_SF_DIVISOR) == 0);
             constexpr uint32_t kFullNDepth = L0BSizeBytes / kNumL0BStages / BLOCK_N;
             constexpr uint32_t MAD_K = kNativeFP4 ? 256 : (kFullN ? kFullNDepth : MMAConfig<MAD_M>::MAD_K);
@@ -1185,13 +1248,20 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                                                              num_shared_m_blocks + block_end - 1, kNumAICores);
                         }
                         if constexpr (kSix) {
-                            // FIX to AIV0 for both layers. Never round a digit separately.
+                            // W2 keeps AIV0 on weights. AIV1 folds both
+                            // projections using the same UB credits as FC1.
                             const uint32_t slot = (num_issued_gemms + first_row / six::kBatch) % kNumEpilogueStages;
                             static_assert(MAD_N == BLOCK_N && six::kFixRows * BLOCK_N * sizeof(float) <= ub_accum.size_per_stage());
-                            wait_intra_block<PIPE_FIX, 0>(kLinear1Empty0, slot);
+                            if constexpr (Policy::zip_six)
+                                wait_intra_block<PIPE_FIX, 1>(kLinear1Empty, slot);
+                            else
+                                wait_intra_block<PIPE_FIX, 0>(kLinear1Empty0, slot);
                             copy_l0c_to_ub(ub_ptr<float>(six::kFixRows, BLOCK_N, ub_accum[slot].addr),
-                                           l0c_mad, valid_m, BLOCK_N, asc_dual_dst_mode::DUAL_DST_DISABLE, 0);
-                            notify_intra_block<PIPE_FIX, 0>(kLinear1Full0, slot);
+                                           l0c_mad, valid_m, BLOCK_N, asc_dual_dst_mode::DUAL_DST_DISABLE, Policy::zip_six ? 1 : 0);
+                            if constexpr (Policy::zip_six)
+                                notify_intra_block<PIPE_FIX, 1>(kLinear1Full, slot);
+                            else
+                                notify_intra_block<PIPE_FIX, 0>(kLinear1Full0, slot);
                             continue;
                         }
                         // One epilogue credit covers BLOCK_N columns
@@ -1246,7 +1316,18 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
             }
         };
-        if constexpr (Policy::six_lane) {
+        if constexpr (Policy::zip_decode) {
+            // A hot expert stays on one K sweep in FP8. Cold experts
+            // share a decoded FP4 B tile across all six activation rows.
+            if constexpr (Policy::zip_six) {
+                if (six_routed)
+                    compute.template operator()<128, true, true, true>();
+                else
+                    compute.template operator()<128>();
+            } else {
+                compute.template operator()<128>();
+            }
+        } else if constexpr (Policy::six_lane) {
             if (six_routed) {
                 // M<=8 per rank, at most 64 rows for a hot EP8 expert. Publish
                 // the first FIX before issuing more than two slots of data.
@@ -1347,7 +1428,9 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
 
     // Only the throughput split moves pulls to AIV0 and reclaims AIV1 pull space for returns.
     constexpr bool kSplitEpilogue = kSplitM2Epilogue<kWorkspace, kLowLatency>;
-    constexpr bool kSix = W2Policy<kW2Variant>::six_lane;
+    using Policy = W2Policy<kW2Variant>;
+    constexpr bool kSix = Policy::six_lane;
+    constexpr bool kSplitDigits = kSix || Policy::zip_six;
     constexpr bool kAssist = kSix or kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>;
     constexpr bool kEarlyM2 = kPipelineM2Combine<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type>;
     constexpr uint32_t kOffsetsStart = kEarlyM2 and not kAiv0 ? ub_pull_token.addr : ub_pull_sf.offset(kNumPullStages);
@@ -1366,7 +1449,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
     constexpr bool kCanLookup = (kSplitEpilogue or W2Policy<kW2Variant>::activation_table) and kSiTUGLU;
     // Decode reserves 69 KiB for the two tables below the ready sentinel.
     // Early reduction also needs a 36 KiB Top-12 row, leaving seven return slots.
-    constexpr uint32_t kDecodePushStages = kSix ? 4u : W2Policy<kW2Variant>::push8 ? 8u : kDecodeLookup ? 16u :
+    constexpr uint32_t kDecodePushStages = kSplitDigits ? 4u : W2Policy<kW2Variant>::push8 ? 8u : kDecodeLookup ? 16u :
         (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages);
     constexpr uint32_t num_push_stages = kLowLatency ? kDecodePushStages :
         (kEarlyM2 ? 7u : (kSplitEpilogue ? 8u : kNumPushStagesWithEarlyReduce));
@@ -1374,11 +1457,11 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
     constexpr uint32_t kTableStart = kEarlyM2 and kAiv0 ? ub_push_token.addr : ub_push_token.offset(num_push_stages);
     constexpr ub_ptr<uint8_t> six_lut(1, six::kTableBytes, aligned(kTableStart, 256));
     constexpr ub_ptr<uint8_t> six_pull(six::kDigits, kConfig.hidden / 2, six_lut.offset(1));
-    static_assert(!kSix || six_pull.offset(kNumPullStages) <= ub_ready_sentinel.addr);
+    static_assert(!kSplitDigits || six_pull.offset(kNumPullStages) <= ub_ready_sentinel.addr);
     constexpr PipeEvent<PIPE_MTE2, PIPE_V> six_input{2};
     constexpr PipeEvent<PIPE_V, PIPE_MTE3> six_ready{1};
-    if constexpr (kSix) {
-        six::init_lut<0>(six_lut.template ptr<uint64_t>());
+    if constexpr (kSplitDigits) {
+        six::init_lut<0, Policy::pair_digits>(six_lut.template ptr<uint64_t>());
         asc_sync_data_barrier(DSB_UB);
     }
     constexpr ub_ptr<float> ub_table(1, 2 * kActSize, aligned(kTableStart, 256));
@@ -1429,11 +1512,11 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
         notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
         wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
     }
-    const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
+    const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx, bool folded = false) __aicore__ {
         const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % kProgressShards, kWorkspace.num_max_progress_blocks));
-        // Only direct FIX output can use scalar publication. AIV0 folds
-        // the six routed results and must retire its MTE3 store first.
-        if (stage == layout::kLinear2Ready and (!kSix or !kAiv0)) {
+        // Only direct FIX output can use scalar publication. Folded
+        // results must retire the AIV store before publishing.
+        if (stage == layout::kLinear2Ready and !folded) {
             asc_atomic_add(progress, uint32_t{1});
             return;
         }
@@ -1565,13 +1648,13 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
                           kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
                           1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
                           kBypassInputCache ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-            if constexpr (kSix) {
+            if (kSix || Policy::use_six(pull.valid_m)) {
                 // Keep peer traffic at one MXFP8 row. Split exactly once per
                 // received row, before the twelve FC1 column tiles fan out.
                 assert(m_idx_in_block < six::kMaxRows);
                 notify<PIPE_MTE2, PIPE_V>(six_input, stage_idx);
                 wait<PIPE_MTE2, PIPE_V>(six_input, stage_idx);
-                six::split<5120>(ub_pull_token[stage_idx].template ptr<uint8_t>(), six_pull[stage_idx].ptr(),
+                six::split<5120, Policy::pair_digits>(ub_pull_token[stage_idx].template ptr<uint8_t>(), six_pull[stage_idx].ptr(),
                                  six_lut.ptr(), 1);
                 notify<PIPE_V, PIPE_MTE3>(six_ready, stage_idx);
                 wait<PIPE_V, PIPE_MTE3>(six_ready, stage_idx);
@@ -1736,12 +1819,13 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
             }
         }
 
-        if constexpr (kSix && kAiv0) {
-            // AIV0 owns the two routed epilogues. AIV1 can keep pulling
-            // and returning tokens while AIV0 waits for the next FIX slot.
-            if (epi.m_idx_in_block == 0)
+        if constexpr ((kSix && kAiv0) || Policy::zip_six) {
+            if (!is_shared && epi.m_idx_in_block == 0)
                 epi.valid_m = is_linear1 ? epi.expert.advance_to(buffer, pool_block_idx)
                                          : six_fc2_cursor.advance_to(buffer, pool_block_idx);
+        }
+        const bool fold_digits = !is_shared && ((kSix && kAiv0) || Policy::use_six(epi.valid_m));
+        if (fold_digits) {
             const uint32_t begin = epi.m_idx_in_block;
             const uint32_t rows = min(six::kBatch, epi.valid_m - begin);
             const uint32_t slot = (epi.num_completed_gemms + begin / six::kBatch) % kNumEpilogueStages;
@@ -1754,10 +1838,13 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
                     1, rows, rows * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 notify<PIPE_MTE2, PIPE_V>(kTopkFull);
             }
-            wait_intra_block<PIPE_V, 0>(kLinear1Full0, slot);
+            if constexpr (kAiv0)
+                wait_intra_block<PIPE_V, 0>(kLinear1Full0, slot);
+            else
+                wait_intra_block<PIPE_V, 1>(kLinear1Full, slot);
             const uint32_t off = ub_accum[slot].addr;
             const ub_ptr<bfloat16_t> merged(six::kBatch, BLOCK_N, off + six::kReduced);
-            six::fold(ub_accum[slot].template ptr<float>(), merged.ptr(), rows);
+            six::fold<Policy::zip_bits && kConfig.w2_lut == layout::kMxFp2Lut>(ub_accum[slot].template ptr<float>(), merged.ptr(), rows);
             if (is_linear1) {
                 wait<PIPE_MTE2, PIPE_V>(kTopkFull);
                 // Reuse the consumed FIX rows for FP8, keeping the BF16
@@ -1771,7 +1858,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
                 constexpr uint32_t cols = kConfig.intermediate_hidden;
                 constexpr uint32_t stripe = BLOCK_N / 4;
                 const ub_ptr<uint8_t> packed(six::kFixRows, stripe, off + six::kQuantized);
-                six::split<128>(ub_accum[slot].template ptr<uint8_t>(), packed.ptr(), six_lut.ptr(), rows);
+                six::split<128, Policy::pair_digits>(ub_accum[slot].template ptr<uint8_t>(), packed.ptr(), six_lut.ptr(), rows);
                 notify<PIPE_V, PIPE_MTE3>(kQuantFull);
                 wait<PIPE_V, PIPE_MTE3>(kQuantFull);
                 auto block = kWorkspace.routed.l2_acts.data.template get_ptr<uint8_t>(buffer, base * cols);
@@ -1787,7 +1874,10 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
                 copy_ub_to_gm(routed_output + (base + begin) * kConfig.hidden + col * BLOCK_N,
                               merged, rows, BLOCK_N, kConfig.hidden * sizeof(bfloat16_t), kWriteThroughShare);
             }
-            notify_intra_block<PIPE_MTE3, 0>(kLinear1Empty0, slot);
+            if constexpr (kAiv0)
+                notify_intra_block<PIPE_MTE3, 0>(kLinear1Empty0, slot);
+            else
+                notify_intra_block<PIPE_MTE3, 1>(kLinear1Empty, slot);
             epi.m_idx_in_block += rows;
             if (epi.m_idx_in_block < epi.valid_m)
                 return;
@@ -1804,7 +1894,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
                                                         kConfig.get_num_linear2_n_blocks()))
                 return;
 
-            if (epi.m_idx_in_block == 0)
+            if (epi.m_idx_in_block == 0 && (!Policy::zip_six || is_shared))
                 epi.valid_m = is_shared ? min(num_tokens - pool_block_idx * BLOCK_M, BLOCK_M) :
                     epi.expert.advance_to(buffer, pool_block_idx);
             const uint32_t stage_m_begin = epi.m_idx_in_block;
@@ -1896,7 +1986,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
         if (is_linear1) {
             publish_block_progress(layout::kLinear1Ready, (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx);
         } else if (not is_shared) {
-            publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx);
+            publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx, fold_digits);
         } else {
             const uint32_t local_n = num_n_blocks / kNumLocalityDomains;
             const uint32_t local_task_idx = pool_block_idx * local_n + (epi.task_idx % num_n_blocks) % local_n;
@@ -2240,14 +2330,14 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
     constexpr bool kSix = W2Policy<kW2Variant>::six_lane;
-    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 43) or kSix);
+    static_assert(kW2Variant == 0 or (kRoutedW2A8 and (kW2Variant <= 43 or W2Policy<kW2Variant>::zip_decode)) or kSix);
     static_assert(!kSix || (kLowLatency && (kNumRanks == 1 || kNumRanks == 8) && kNumExperts == kNumRanks * 20 &&
         kNumSharedExperts == 1 && kNumTopk == 8 && kHidden == 5120 && kIntermediateHidden == 1536 &&
         !kSiTUGLU && !kM2Projected && !kW2Lut && !kLinear1FP4 && !kLinear2FP4 && !kRoutedW8A8 && !kSharedW8A8 &&
         !kShortRoutedK && !kDirectRoutedFP4 && !kBalanceDecodeRows && !kPeerReturn && !kRMSNorm));
     constexpr bool kRegularW2 = not kM2Projected and kHidden == 5120 and kNumTopk == 8 and
         (kNumRanks == 1 or kNumRanks == 8) and kNumExperts == kNumRanks * 20 and
-        not kSiTUGLU and kW2Lut == layout::kMxFp2Lut and
+        not kSiTUGLU and (kW2Lut == layout::kMxFp2Lut or W2Policy<kW2Variant>::zip_lut) and
         (kW2Variant == 27 or kW2Variant == 32 or kW2Variant == 33 or kW2Variant >= 41) and
         not kW2ReturnBurst and not kPeerReturn;
     static_assert(kW2Variant < 41 or kRegularW2 or kSix);
@@ -2338,7 +2428,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                 buffer, num_tokens, num_routed_m_blocks, weights, core_idx);
         } else if constexpr (kRoutedW2A8)
             aiv0_w2_decode_pipeline<kWorkspace, kBalanceDecodeRows, W2Policy<kW2Variant>::producer,
-                                    W2Policy<kW2Variant>::front_waves>(buffer, num_tokens, num_routed_m_blocks, weights, core_idx);
+                                    W2Policy<kW2Variant>::front_waves, kW2Variant>(buffer, num_tokens, num_routed_m_blocks, weights, core_idx);
         else if constexpr (not kDirectRoutedFP4 and not kRoutedW8A8)
             aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
         if constexpr (kLowLatency) {

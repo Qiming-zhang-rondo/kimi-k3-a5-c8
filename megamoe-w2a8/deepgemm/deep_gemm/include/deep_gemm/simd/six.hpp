@@ -18,48 +18,74 @@ constexpr uint32_t kQuantized = kReduced + kBatch * 256 * sizeof(bfloat16_t);
 static_assert(kScaleStart + kScaleRows / 32 <= 256);
 static_assert(kQuantized + kBatch * 128 * 3 <= 64 * 1024);
 
-// Construct six register-sized lookup tables once per vector core, outside
-// the route loop. Signed zero is harmless, NaN is not a valid routed input.
+// Construct six single-digit tables or three two-digit tables per vector
+// core outside the route loop. NaN is not a valid routed input.
 // Materialize the table from compile-time constants. No SIMT accesses
 // to high UB addresses, no global memory table load.
-__aicore__ constexpr uint64_t lut_word(uint32_t index) {
-    const uint32_t digit = index / 32, base = (index % 32) * 8;
+__aicore__ constexpr uint64_t lut_word(uint32_t index, bool paired = false) {
+    const uint32_t shift = (index / 32) * (paired ? 8 : 4);
+    const uint32_t base = (index % 32) * 8;
     uint64_t word = 0;
     for (uint32_t j = 0; j < 8; ++j)
-        word |= uint64_t{(six_bits(base + j) >> (4 * digit)) & 15u} << (j * 8);
+        word |= uint64_t{(six_bits(base + j) >> shift) & (paired ? 255u : 15u)} << (j * 8);
     return word;
 }
-template <uint32_t Word>
+template <uint32_t Word, bool kPaired = false>
 __aicore__ inline void init_lut(__ubuf__ uint64_t* table) {
-    constexpr uint64_t value = lut_word(Word);
+    constexpr uint64_t value = lut_word(Word, kPaired);
     table[Word] = value;
-    if constexpr (Word + 1 < kTableBytes / 8)
-        init_lut<Word + 1>(table);
+    if constexpr (Word + 1 < kTableBytes / (kPaired ? 16 : 8))
+        init_lut<Word + 1, kPaired>(table);
 }
 
 // K=5120 at dispatch, K=128 at the SwiGLU exit. Gather all digits from
 // the same input vector. The odd byte lands in bits 4..7 of each pair.
-template <uint32_t K>
+template <uint32_t K, bool kPaired = false>
 __simd_vf__ inline void split(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst, __ubuf__ uint8_t* table, uint32_t rows) {
     static_assert(K == 128 || K == 5120);
     auto all = asc_create_mask_b16(PAT_ALL);
     auto active = K == 128 ? asc_create_mask_b8(PAT_VL64) : asc_create_mask_b8(PAT_VL128);
-    vector_uint8_t lut[kDigits];
+    constexpr uint32_t tables = kPaired ? kDigits / 2 : kDigits;
+    vector_uint8_t lut[tables];
     #pragma unroll
-    for (uint32_t i = 0; i < kDigits; ++i)
+    for (uint32_t i = 0; i < tables; ++i)
         asc_loadalign(lut[i], table + i * 256);
+    vector_uint16_t low_mask, high_mask;
+    if constexpr (kPaired) {
+        asc_duplicate_scalar(low_mask, uint16_t{0x0f0f});
+        asc_duplicate_scalar(high_mask, uint16_t{0xf0f0});
+    }
     for (uint32_t j = 0; j < rows * ((K + 255) / 256); ++j) {
         vector_uint8_t a;
         asc_loadalign(a, src + j * (K == 128 ? 128 : 256));
         #pragma unroll
-        for (uint32_t i = 0; i < kDigits; ++i) {
+        for (uint32_t i = 0; i < tables; ++i) {
             vector_uint8_t nibbles, packed;
-            vector_uint16_t shifted, together;
             asc_gather(nibbles, lut[i], a);
-            asc_shiftright_scalar(shifted, reinterpret_cast<vector_uint16_t&>(nibbles), 4, all);
-            asc_or(together, shifted, reinterpret_cast<vector_uint16_t&>(nibbles), all);
-            asc_pack_to_low(packed, together);
-            asc_storealign(dst + (K == 128 ? j * kDigits * 64 : j * 128) + i * (K / 2), packed, active);
+            if constexpr (kPaired) {
+                // Two K-adjacent bytes give [A,B,C,D] from low to high
+                // nibble. Duplicate the masked fields by multiplying by 17.
+                // [A,A,C,C] >> 4 and [0,B,B,D] >> 8 yield AC and BD.
+                vector_uint16_t low, high;
+                vector_uint8_t second;
+                asc_and(low, reinterpret_cast<vector_uint16_t&>(nibbles), low_mask, all);
+                asc_and(high, reinterpret_cast<vector_uint16_t&>(nibbles), high_mask, all);
+                asc_mul_scalar(low, low, uint16_t{17}, all);
+                asc_mul_scalar(high, high, uint16_t{17}, all);
+                asc_shiftright_scalar(low, low, 4, all);
+                asc_shiftright_scalar(high, high, 8, all);
+                asc_pack_to_low(packed, low);
+                asc_pack_to_low(second, high);
+                auto out = dst + (K == 128 ? j * kDigits * 64 : j * 128) + i * K;
+                asc_storealign(out, packed, active);
+                asc_storealign(out + K / 2, second, active);
+            } else {
+                vector_uint16_t shifted, together;
+                asc_shiftright_scalar(shifted, reinterpret_cast<vector_uint16_t&>(nibbles), 4, all);
+                asc_or(together, shifted, reinterpret_cast<vector_uint16_t&>(nibbles), all);
+                asc_pack_to_low(packed, together);
+                asc_storealign(dst + (K == 128 ? j * kDigits * 64 : j * 128) + i * (K / 2), packed, active);
+            }
         }
     }
 }
@@ -85,7 +111,9 @@ __simd_vf__ inline void repeat_scales(__ubuf__ uint16_t* scale) {
 // FIX delivers six FP32 rows per token. Weight and activation K32 scales
 // have already been applied by Cube. Reconstruct by scaling and adding
 // in pairs, rounding to BF16 only once, before SwiGLU or the return store.
+template <bool Twice = false>
 __simd_vf__ inline void fold(__ubuf__ float* src, __ubuf__ bfloat16_t* dst, uint32_t rows) {
+    constexpr float correction = Twice ? 0.5f : 1.0f;
     const auto all = asc_create_mask_b32(PAT_ALL);
     for (uint32_t j = 0; j < rows * 4; ++j) {
         auto base = src + (j / 4) * kDigits * 256 + (j % 4) * 64;
@@ -93,12 +121,12 @@ __simd_vf__ inline void fold(__ubuf__ float* src, __ubuf__ bfloat16_t* dst, uint
         #pragma unroll
         for (uint32_t i = 0; i < kDigits; ++i)
             asc_loadalign(v[i], base + i * 256);
-        asc_mul_scalar(v[0], v[0], 0.00390625f, all);
-        asc_mul_scalar(v[1], v[1], 0.03125f, all);
-        asc_mul_scalar(v[2], v[2], 0.25f, all);
-        asc_mul_scalar(v[3], v[3], 2.0f, all);
-        asc_mul_scalar(v[4], v[4], 16.0f, all);
-        asc_mul_scalar(v[5], v[5], 128.0f, all);
+        asc_mul_scalar(v[0], v[0], correction * 0.00390625f, all);
+        asc_mul_scalar(v[1], v[1], correction * 0.03125f, all);
+        asc_mul_scalar(v[2], v[2], correction * 0.25f, all);
+        asc_mul_scalar(v[3], v[3], correction * 2.0f, all);
+        asc_mul_scalar(v[4], v[4], correction * 16.0f, all);
+        asc_mul_scalar(v[5], v[5], correction * 128.0f, all);
         asc_add(v[0], v[0], v[1], all);
         asc_add(v[2], v[2], v[3], all);
         asc_add(v[4], v[4], v[5], all);

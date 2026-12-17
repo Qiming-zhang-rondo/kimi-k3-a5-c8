@@ -57,9 +57,24 @@ void asc_gather(vector_uint8_t& d, const vector_uint8_t& t, const vector_uint8_t
     ++gathers;
     for (int i=0;i<256;++i) d[i]=t[v[i]];
 }
-void asc_storealign_postupdate(uint8_t*& p, const vector_uint8_t& v, int n, int) {
-    deep_gemm::mega_moe::check_vf_write(p,n);
-    memcpy(p,v.data(),n); p+=n;
+void asc_storealign_postupdate(uint8_t*& p, const vector_uint8_t& v, int n, int m) {
+    // Native FP4 advances over the neighbouring NZ slot, but writes one vector.
+    assert(m==PAT_ALL && (n==256 || n==512));
+    deep_gemm::mega_moe::check_vf_write(p,sizeof(v));
+    memcpy(p,v.data(),sizeof(v)); p+=n;
+}
+void asc_duplicate_scalar(vector_uint8_t& d, uint8_t u) { d.fill(u); }
+void asc_and(vector_uint8_t& d, const vector_uint8_t& a, const vector_uint8_t& b, int m) {
+    assert(m==PAT_ALL);
+    for (int i=0;i<256;++i) d[i]=a[i]&b[i];
+}
+void asc_or(vector_uint8_t& d, const vector_uint8_t& a, const vector_uint8_t& b, int m) {
+    assert(m==PAT_ALL);
+    for (int i=0;i<256;++i) d[i]=a[i]|b[i];
+}
+void asc_xor(vector_uint8_t& d, const vector_uint8_t& a, const vector_uint8_t& b, int m) {
+    assert(m==PAT_ALL);
+    for (int i=0;i<256;++i) d[i]=a[i]^b[i];
 }
 void asc_duplicate_scalar(vector_uint16_t& d, uint16_t u) { d.fill(u); }
 void asc_loadalign_postupdate(vector_uint16_t& v, uint16_t*& p, int n) {
@@ -110,6 +125,21 @@ void asc_storealign_postupdate(uint16_t*& p, const vector_uint16_t& v, int n, in
     deep_gemm::mega_moe::check_vf_write(reinterpret_cast<uint8_t*>(p),sizeof(v));
     memcpy(p,v.data(),sizeof(v)); p+=n;
 }
+constexpr int DSB_UB = 1;
+void asc_loadalign(vector_uint8_t& v, uint8_t* src) { std::memcpy(v.data(), src, 256); }
+void asc_storealign(uint8_t* dst, const vector_uint8_t& v, int mask) {
+    assert(mask == PAT_ALL);
+    std::memcpy(dst, v.data(), 256);
+}
+void asc_intlv(vector_uint8_t& lo, vector_uint8_t& hi, const vector_uint8_t& a, const vector_uint8_t& b) {
+    for (unsigned i=0; i<256; ++i) {
+        auto& result = i < 128 ? lo : hi;
+        result[2*i%256] = a[i];
+        result[2*i%256+1] = b[i];
+    }
+}
+#include <deep_gemm/simd/w2_six.hpp>
+#include <deep_gemm/simd/w2_native.hpp>
 #include <deep_gemm/simd/w2_decode.hpp>
 #include <deep_gemm/scheduler/mega_moe.hpp>
 
@@ -150,8 +180,13 @@ template<Pipe S,Pipe D,int N=1> void wait(PipeEvent<S,D> e,int i=0) {
 constexpr int kL1BEmpty=1, kL1BFull=2;
 std::vector<const uint8_t*> expected;
 std::vector<unsigned> expected_k_tile;
+std::vector<bool> expected_cold;
+unsigned nz_phase, half_slots;
+
+
 size_t loads, reads, writes, stores, transfers, max_read_ahead;
 unsigned variant, l1_state;
+bool ahead() { return variant >= 53; }
 bool grouped() { return variant>=2 && variant<=4; }
 bool fifo() { return variant>=8 && variant<=10; }
 bool zip_decode() { return variant==18 || variant==19; }
@@ -187,7 +222,9 @@ void copy_gm_to_ub(ub_ptr<uint8_t> dst, uint8_t* src, uint64_t stride, asc_load_
     assert((loads+tiles)*tile_bytes<=reads+slots*tile_bytes);
     if(variant==2 && loads%6==0) assert(reads==loads*tile_bytes);
     if((variant==3 || variant==4) && loads>=6) assert(reads==(loads+tiles-6)*tile_bytes);
-    if(fifo()) {
+    if (ahead()) {
+        assert(reads==(loads<3 ? 0 : loads-2)*tile_bytes);
+    } else if(fifo()) {
         assert(reads==loads*tile_bytes && stores==loads);
         assert(!credits[PIPE_V][PIPE_MTE2][loads%4] && !credits[PIPE_MTE2][PIPE_V][loads%4]);
     } else if(!grouped()) {
@@ -202,6 +239,14 @@ void copy_gm_to_ub(ub_ptr<uint8_t> dst, uint8_t* src, uint64_t stride, asc_load_
 }
 void check_vf_read(uint8_t* p, int n) {
     const size_t slots=packed_slots();
+    if(ahead()) {
+        const auto slot=stores%3;
+        assert(n==256 && stores<loads && reads/tile_bytes==stores);
+        assert(!credits[PIPE_MTE2][PIPE_V][slot] && !credits[PIPE_V][PIPE_MTE2][slot]);
+        assert(p==ub+reads%(3*tile_bytes));
+        reads+=n;
+        return;
+    }
     if(mul_decode()) {
         // Physical UB scans and packed slot retirement are different counts.
         // The two-pass decoder must restart at byte zero of the same slot.
@@ -226,6 +271,14 @@ void check_vf_read(uint8_t* p, int n) {
 }
 void check_vf_write(uint8_t* p, int n) {
     const auto base=ub+packed_slots()*tile_bytes;
+    if(ahead()) {
+        assert(expected_cold.at(stores) && n==256);
+        const auto z=nz_phase;
+        assert(!credits[PIPE_MTE3][PIPE_V][z] && !credits[PIPE_V][PIPE_MTE3][z]);
+        assert(p==base+(z%2)*256+(z/2)*65536+2*(writes%32768));
+        writes+=n;
+        return;
+    }
     if(mul_decode()) {
         const auto slot=stores%nz_slots();
         const auto within=writes%(4*tile_bytes);
@@ -251,6 +304,40 @@ template<Pipe,int> void wait_intra_block(int e,uint32_t slot) {
 }
 void asc_copy_ub2l1(uint8_t* out, uint8_t* in, int k, int n, int src_gap, int dst_gap) {
     assert(out==l1+(3+stores%3)*65536);
+    if(ahead()) {
+        const bool cold=expected_cold.at(stores);
+        const auto z=cold ? nz_phase : stores%2;
+        assert(!credits[PIPE_MTE3][PIPE_V][z] && !credits[PIPE_V][PIPE_MTE3][z]);
+        if(!cold) assert(!credits[PIPE_MTE3][PIPE_V][z+2]);
+        assert(l1_state==1 && stores<loads && reads==(stores+1)*tile_bytes);
+        assert(n==8 && src_gap==8 && dst_gap==0 && k==(cold?128:256));
+        assert(in==ub+3*tile_bytes+(z%2)*256+(z/2)*65536);
+        assert(writes==(half_slots+unsigned(cold))*32768);
+        auto src=expected.at(stores);
+        if(cold) {
+            ++half_slots;
+            nz_phase=(nz_phase+1)%4;
+            for(unsigned i=0;i<tile_bytes;i+=31) {
+                const auto row=in+(i/256)*1024+(i%256);
+                for(unsigned side=0;side<2;++side) {
+                    const unsigned x=src[i]>>(2*side);
+                    assert(row[side*512]==(0x22|((x&0x33)<<2)));
+                }
+            }
+        } else {
+            nz_phase=0;
+            // A K64 vector now expands to four K32 NZ vectors.
+            for(unsigned i=0;i<tile_bytes;i+=31) {
+                const unsigned v=i/256, x=i%256;
+                const auto row=in+(v/16)*32768+(v%16)*1024+(x/16%2)*16384+2*(x/32*16+x%16);
+                for(unsigned side=0;side<2;++side)
+                    for(unsigned lane=0;lane<2;++lane)
+                        assert(row[side*512+lane]==mxfp2_bytes[(src[i]>>(2*side+4*lane))&3]);
+            }
+        }
+        l1_state=2;
+        return;
+    }
     assert(l1_state==1 && stores<loads && reads==(stores+1)*tile_bytes && writes==4*reads);
     l1_state=2;
     if(variant==19) {
@@ -462,7 +549,7 @@ static_assert(!W2Policy<42>::split && !W2Policy<42>::overlap && !W2Policy<42>::r
 static_assert(!W2Policy<42>::sparse_regular && W2Policy<43>::sparse_regular && W2Policy<43>::sparse_dispatch);
 static_assert(W2Policy<43>::producer==19 && !W2Policy<43>::balance_tail && !W2Policy<43>::front_waves);
 
-template<bool Balance, uint32_t Lut, uint32_t Variant, uint32_t FrontWaves=0, bool Regular=false, bool Local=false>
+template<bool Balance, uint32_t Lut, uint32_t Variant, uint32_t FrontWaves=0, bool Regular=false, bool Local=false, unsigned Policy=0>
 void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights& weights) {
     constexpr bool mul=Variant==16 || Variant==17 || Variant==18 || Variant==19;
     static_assert(!mul || Lut==layout::kMxFp2Lut);
@@ -471,7 +558,7 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
     constexpr auto& ws = Local ? glm_local : Regular ? glm : (mul || FrontWaves) ? wide : w2<Lut>;
     constexpr unsigned experts=Regular ? 20 : 64;
     assert(rows.size()==experts);
-    variant=Variant;
+    variant=Policy ? Policy : Variant;
     e4m3 = Lut == layout::kMxFp2Lut ? mxfp2_bytes : int2_bytes;
     std::vector<uint8_t> metadata(ws.expert_src_m_end.offset + experts*ws.config.src_m_end_gm_stride*4);
     std::vector<uint32_t> owners;
@@ -484,6 +571,8 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
     for(uint32_t core=0;core<32;++core) {
         expected.clear();
         expected_k_tile.clear();
+        expected_cold.clear();
+        nz_phase=half_slots=0;
         // Consumer starts with shared Linear1 and waits for metadata, unlike the producer.
         sched::LinearTaskState state{};
         bool ready=false;
@@ -501,19 +590,28 @@ void check(uint32_t m, const std::vector<uint32_t>& rows, const layout::Weights&
             for(unsigned k=0;k<k_tiles;++k) {
                 expected.push_back(base+k*tile_bytes);
                 expected_k_tile.push_back(k);
+                expected_cold.push_back(rows.at(owners.at(task/n))<=8);
             }
         }
         loads=reads=writes=stores=transfers=aranges=shifts=word_loads=max_read_ahead=0;
         word_ands=word_muls=word_adds=word_scalar_adds=gathers=upsample_loads=0;
         memset(signals,0,sizeof(signals));
-        aiv0_w2_decode_pipeline<ws,Balance,Variant,FrontWaves>(metadata.data(),m,owners.size(),weights,core);
+        aiv0_w2_decode_pipeline<ws,Balance,Variant,FrontWaves,Policy>(metadata.data(),m,owners.size(),weights,core);
         assert(loads==expected.size() && stores==loads && !l1_state);
         constexpr bool tables=(Variant>=1 && Variant<=6) || Variant==9;
         constexpr bool int2_bits=Variant==7 && Lut==layout::kInt2Lut;
         constexpr bool bits=int2_bits || ((Variant==7 || Variant==10 || Variant==11 || Variant==12 || Variant==14) && Lut==layout::kMxFp2Lut);
         constexpr unsigned unroll=Variant==5 ? 2 : (Variant==6 || Variant==9) ? 4 : 1;
         constexpr bool hybrid=(Variant==13 || Variant==15) && Lut==layout::kMxFp2Lut;
-        if constexpr (mul) {
+        if constexpr (Policy>=53) {
+            assert(transfers==loads && reads==loads*tile_bytes && writes==half_slots*32768);
+            assert(signals[PIPE_MTE2][PIPE_V]==loads && signals[PIPE_V][PIPE_MTE2]==loads+3);
+            assert(signals[PIPE_V][PIPE_MTE3]==stores);
+            assert(signals[PIPE_MTE3][PIPE_V]==4+2*stores-half_slots);
+            for(auto& a:credits) for(auto& b:a) for(bool full:b) assert(!full);
+            count+=stores;
+            continue;
+        } else if constexpr (mul) {
             assert(packed_slots()==3 && nz_slots()==2 && transfers==loads);
             assert(upsample_loads==loads*(Variant==17 ? 256 : 128));
             assert(!aranges && !shifts && !gathers && !word_loads && !word_adds);
@@ -599,6 +697,11 @@ int main() {
     raw.resize(20*(12*20+20*6)*tile_bytes);
     for(size_t i=0;i<raw.size();++i) raw[i]=static_cast<uint8_t>(i*29+i/256+i/tile_bytes);
     const layout::Weights regular{{raw.data(),nullptr},{raw.data()+20*12*20*tile_bytes,nullptr},{},{}};
+    // Cross all FP4/FP8 mode transitions, both projections and the final drain.
+    const std::vector<uint32_t> mixed{1,9,2,16,8,0,8,9,1,8,9,2,0,0,16,8,9,0,1,1};
+    check<false,layout::kMxFp2Lut,19,0,true,true,53>(16,mixed,regular);
+    check<false,layout::kMxFp2Lut,19,0,true,false,54>(8,mixed,regular);
+    check<false,layout::kMxFp2Lut,19,0,true,true,53>(0,std::vector<uint32_t>(20),regular);
     for (unsigned m : {0,1,2,8,257}) {
         std::vector<uint32_t> rows(20,0);
         if (m==257) rows.assign(20,513);

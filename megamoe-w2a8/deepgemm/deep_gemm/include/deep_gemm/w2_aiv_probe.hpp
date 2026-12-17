@@ -147,8 +147,11 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
     static_assert(6 % nz_slots == 0);
     constexpr uint32_t elems = BLOCK_N * BLOCK_K, bytes = elems / (fp4 ? 2 : 4);
     constexpr uint32_t slots = fp4 ? kNumFP4Stages : 3;
-    constexpr bool zipi = Decoder == 11;
-    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 11 and Stage <= 24);
+    constexpr bool zipi = Decoder >= 11;
+    constexpr bool lut = Decoder >= 12;
+    constexpr bool native4 = Decoder == 12 || Decoder == 13 || Decoder >= 16;
+    static_assert(!lut || Stage == 1 || Stage == 4 || Stage == 6);
+    static_assert(elems == 65536 and kNumL1BStages == 3 and Decoder <= 19 and Stage <= 24);
     static_assert(!zipi || Stage == 1 || Stage == 4 || Stage == 6 || Stage == 10 || Stage == 11);
     static_assert(!zipi || (slots == 3 && nz_slots == 2 && vec_parts == 4 && copy_parts == 4));
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
@@ -184,6 +187,11 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
     constexpr ub_ptr<uint8_t> packed(1, bytes);
     constexpr ub_ptr<uint8_t> nz(1, elems, packed.offset(slots));
     static_assert(nz.offset(nz_slots) <= UBSizeBytes);
+    constexpr ub_ptr<uint8_t> tables(1, six::kW2TableBytes, nz.offset(nz_slots));
+    if constexpr (lut) {
+        static_assert(tables.offset(1) <= UBSizeBytes);
+        six::init_w2_lut<(Decoder & 1) != 0, true, (Decoder >= 18)>(tables.ptr());
+    }
     // Both zipi slots occupy the full 128 KiB. Offset the starting
     // vector by 256 bytes and use a 512-byte pitch within each slot.
     const auto nz_ptr = [&](uint32_t z) __aicore__ {
@@ -201,7 +209,7 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
             wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, b);
         if constexpr (zipi)
             // UB -> L1 uses lengths and gaps in 32-byte blocks.
-            asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz_ptr(z), 256, 8, 8, 0);
+            asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz_ptr(z), native4 ? 128 : 256, 8, 8, 0);
         else
             asc_copy_ub2l1(l1b[b].template ptr<uint8_t>(), nz[z].ptr(),
                            (BLOCK_K / get_frac_k<uint8_t>()) * copy_parts / 4, BLOCK_N, 0, 0);
@@ -275,7 +283,15 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
                     wait<PIPE_MTE2, PIPE_V>(kFP4Full, p);
                 if constexpr (write)
                     wait<PIPE_MTE3, PIPE_V>(kNZEmpty, z);
-                if constexpr (vec_parts == 4)
+                if constexpr (Decoder >= 18)
+                    six::unpack_bits4<(Decoder & 1) != 0>(packed[p].ptr(), nz_ptr(z));
+                else if constexpr (Decoder >= 16)
+                    six::unpack_native4(packed[p].ptr(), nz_ptr(z), tables.ptr());
+                else if constexpr (native4)
+                    six::unpack_w2(packed[p].ptr(), nz_ptr(z), tables.ptr());
+                else if constexpr (lut)
+                    six::unpack_w2_fp8(packed[p].ptr(), nz_ptr(z), tables.ptr());
+                else if constexpr (vec_parts == 4)
                     probe_decode<Decoder, elems>(packed[p].ptr(), nz_ptr(z));
                 else if constexpr (fp4)
                     vf_cast_fp4_to_fp8_scaled<elems * vec_parts / 4>(packed[p].ptr(), nz[z].ptr());
@@ -307,7 +323,7 @@ __global__ __mix__(1, 2) void w2_aiv_probe_impl(__gm__ uint8_t* input, __gm__ ui
         wait<PIPE_V, PIPE_MTE3>(kNZFull);
         if constexpr (zipi)
             // UB -> GM takes full pitches in bytes. Export only the last slot.
-            asc_copy_ub2gm_align(out, nz_ptr(nz_slots-1), 256, 256,
+            asc_copy_ub2gm_align(out, nz_ptr(nz_slots-1), native4 ? 128 : 256, 256,
                                  asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 256, 512);
         else
             copy_ub_to_gm(out, nz[nz_slots-1].ptr(), 1, elems, elems);

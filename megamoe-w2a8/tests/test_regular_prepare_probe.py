@@ -13,7 +13,7 @@ class TestPrepareProbe(unittest.TestCase):
     def test_cli_and_summary(self):
         self.assertEqual(probe.parse_args([]).sizes, list(range(1, 9)))
         with redirect_stderr(io.StringIO()):
-            for args in (['--sizes', '0'], ['--sizes', '9'], ['--sizes', '2', '2'],
+            for args in (['--sizes', '0'], ['--sizes', '65'], ['--sizes', '2', '2'],
                          ['--samples', '0'], ['--repeats', '-1'], ['--inner', '0'], ['--inner', '65']):
                 with self.assertRaises(SystemExit):
                     probe.parse_args(args)

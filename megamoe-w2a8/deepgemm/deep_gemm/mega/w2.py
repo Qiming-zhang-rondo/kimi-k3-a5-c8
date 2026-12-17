@@ -172,7 +172,8 @@ def _transform(pair, shape, gate_up, layout, mul_encoding):
     if layout == "striped":
         output_shape = (e, n // 256, 256, k // 4)
     else:
-        tile_shape = (128, 128) if layout == "zip4" else (64, 256)
+        tile_shape = {"zip_bits": (512, 32), "zip_native": (256, 64),
+                      "zip4": (128, 128), "mul": (64, 256)}[layout]
         output_shape = (e, n // 256, k // 256, *tile_shape)
     weights = torch.empty(output_shape, dtype=torch.uint8, device=q.device)
     scales = torch.empty((e, n // 256, k // 64, 256), dtype=torch.int16, device=q.device)
@@ -196,10 +197,18 @@ def _transform(pair, shape, gate_up, layout, mul_encoding):
         else:
             # Each byte encodes an adjacent pair and a second pair in
             # the next 256 B NZ vector (zip4) or 32 KiB tile half (mul).
-            span = 128 if layout == "zip4" else 16384
+            span = 16384 if layout == "mul" else 128
             lo, hi = nz.reshape(-1, 2, span, 2).unbind(1)
-            keys = _pack_codes(lo[..., 0], lo[..., 1], hi[..., 0], hi[..., 1])
-            packed = mul_encoding[keys.long()]
+            a, b, c, d = lo[..., 0], lo[..., 1], hi[..., 0], hi[..., 1]
+            if layout == "zip_bits":
+                # a | (b << 4) | (c << 2) | (d << 6), no mul encoding.
+                packed = _pack_codes(a, c, b, d)
+            else:
+                packed = mul_encoding[_pack_codes(a, b, c, d).long()]
+            if layout in ("zip_native", "zip_bits"):
+                # Within each K256 tile, pair the two K32 fragments of
+                # each row before transfer. All code bytes stay intact.
+                packed = packed.view(-1, 4, 2, 16, 8, 16).permute(0, 1, 3, 4, 2, 5).contiguous()
         weights[batch].copy_(packed.reshape_as(weights[batch]))
         scales[batch].copy_(_blocks(sf[batch], gate_up).transpose(-1, -2))
     if invalid and torch.stack(invalid).any().item():
@@ -221,18 +230,27 @@ def transform_w2a8_weights(l1_weights, l2_weights, *, weight_format="int2", layo
     For a logical [E,N,K] weight, "striped" returns [E,N/256,256,K/4].
     MXFP2-only "mul" returns [E,N/256,K/256,64,256] for the mul decoder.
     MXFP2-only "zip4" returns [E,N/256,K/256,128,128] for the zip4 decoder.
+    "zip_lut" uses identical packing for INT2 and MXFP2. It preserves raw
+    two-bit codes. The runtime buffer's mma_type selects their interpretation.
+    "zip_native" pairs the two K32 fragments of a K64 group in the zip4
+    stream and returns [E,N/256,K/256,256,64] for INT2 or MXFP2.
+    "zip_bits" keeps that K32 pairing with raw two-bit fields in a,c,b,d
+    order and returns [E,N/256,K/256,512,32] for INT2 or MXFP2. This
+    layout is shared by zipbits, zipahead and zipa8.
     All preserve the [E,N/256,K/64,256] scale layout.
     """
     l1, l2 = _shape(l1_weights), _shape(l2_weights)
     if weight_format not in ("int2", "mxfp2"):
         raise ValueError("expected weight_format='int2' or 'mxfp2'")
-    if layout not in ("striped", "mul", "zip4"):
-        raise ValueError("expected layout='striped', 'mul' or 'zip4'")
-    if layout != "striped" and weight_format != "mxfp2":
+    if layout not in ("striped", "mul", "zip4", "zip_lut", "zip_native", "zip_bits"):
+        raise ValueError("expected layout='striped', 'mul', 'zip4', 'zip_lut', 'zip_native' or 'zip_bits'")
+    if layout in ("mul", "zip4") and weight_format != "mxfp2":
         raise ValueError(f"layout={layout!r} requires weight_format='mxfp2'")
+    if layout == "zip_lut":
+        layout = "zip4"
     if weight_format == "mxfp2" and any(pair[0].dtype != torch.uint8 for pair in (l1_weights, l2_weights)):
         raise ValueError("MXFP2 requires packed uint8 weights for both layers")
     if l1 != (l2[0], 2 * l2[2], l2[1]) or l1_weights[0].device != l2_weights[0].device:
         raise ValueError("expected Linear1 [E,2I,H] and Linear2 [E,H,I] on one device")
-    encoding = _mul_encoding(l1_weights[0].device) if layout != "striped" else None
+    encoding = _mul_encoding(l1_weights[0].device) if layout not in ("striped", "zip_bits") else None
     return _transform(l1_weights, l1, True, layout, encoding), _transform(l2_weights, l2, False, layout, encoding)

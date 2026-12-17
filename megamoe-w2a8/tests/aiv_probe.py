@@ -7,7 +7,9 @@ import statistics
 from pathlib import Path
 
 # The order matches the w2_aiv_probe_impl template specializations.
-DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut', 'hybrid', 'hybrid8', 'mul4', 'twice4', 'zip4', 'zipi')
+DECODERS = ('w4', 'mask', 'fast', 'paired', 'bits', 'lut', 'hybrid', 'hybrid8', 'mul4', 'twice4', 'zip4', 'zipi',
+            'mx_lut4', 'int_lut4', 'mx_lut8', 'int_lut8', 'mx_native4', 'int_native4', 'mx_bits4', 'int_bits4')
+CODEBOOK_STAGES = ('decode', 'decode_write', 'credits')
 ZIPI_STAGES = ('decode', 'decode_write', 'credits', 'l0', 'l0_resident')
 SWEEP = ('vector25', 'vector50', 'vector75', 'copy25', 'copy50', 'copy75')
 STAGES = ('read', 'decode', 'write', 'read_decode', 'decode_write', 'pipe', 'credits', 'credits1', 'credits3',
@@ -28,6 +30,11 @@ def parse_args(argv=None):
     p.add_argument('--output', type=Path, default=Path('results/aiv.json'))
     p.add_argument('--profile', action='store_true', help='one eager call for msprof op')
     args = p.parse_args(argv)
+    if set(args.decoders).intersection(DECODERS[12:]):
+        if args.stages is None:
+            args.stages = list(CODEBOOK_STAGES)
+        if set(args.stages) - set(CODEBOOK_STAGES):
+            p.error('LUT decoder supports decode, decode_write, credits')
     if args.stages is None:
         args.stages = list(ZIPI_STAGES if 'zipi' in args.decoders else STAGES[:7])
     if 'zipi' in args.decoders and set(args.stages) - set(ZIPI_STAGES):
@@ -50,6 +57,32 @@ def parse_args(argv=None):
 def reference(src, d, stage):
     # Independent E4M3 bytes from the packed NZ stream, before Cube applies SF.
     import torch
+    if d in DECODERS[12:]:
+        if stage not in CODEBOOK_STAGES:
+            raise ValueError('Unsupported LUT stage')
+        if 'bits' in d:
+            # Undo the nibble packing independently of the SIMD bit masks.
+            stripes = src.reshape(-1, CORES, 6, TILE // 4)
+            x = stripes[0, :, 0] if stage != 'credits' else stripes[-1, :, -1]
+            x = x.reshape(CORES, -1, 256)
+            codes = torch.stack((x & 3, (x >> 4) & 3, (x >> 2) & 3, x >> 6), 2)
+            table = [0, 2, 12, 10] if d.startswith('int') else [2, 6, 10, 14]
+            v = torch.tensor(table, dtype=torch.uint8)[codes.long()]
+            return (v[:, :, 0::2] | (v[:, :, 1::2] << 4)).reshape(CORES, -1)
+        if 'native' in d:
+            src = src.reshape(-1, 4, 16, 8, 2, 16).permute(0, 1, 4, 2, 3, 5).contiguous().reshape(-1)
+        decoded = reference(src, 'zip4', stage)
+        lookup = torch.zeros(256, dtype=torch.uint8)
+        if d.endswith('4'):
+            table = [0, 2, 12, 10] if d.startswith('int') else [1, 4, 9, 12]
+        else:
+            table = [0, 0x38, 0xc0, 0xb8] if d.startswith('int') else [0x30, 0x40, 0xb0, 0xc0]
+        lookup[[0x30, 0x40, 0xb0, 0xc0]] = torch.tensor(table, dtype=torch.uint8)
+        vals = lookup[decoded.long()]
+        if d.endswith('8'):
+            return vals
+        native = vals.reshape(CORES, 4, 2, 256, 32).transpose(2, 3).reshape(CORES, -1)
+        return native[:, ::2] | (native[:, 1::2] << 4)
     if d == 'zipi':
         if stage not in ZIPI_STAGES:
             raise ValueError(f'Unsupported zipi stage {stage}')
