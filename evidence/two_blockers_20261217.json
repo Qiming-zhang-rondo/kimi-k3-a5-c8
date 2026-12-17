@@ -1,0 +1,49 @@
+{
+  "issue": "Two blockers for full 1P1D testing this afternoon: (1) D-node needs prolog producer build, (2) benchmark container needs ais_bench/aiperf",
+  "reported_date": "2026-12-17 14:06",
+
+  "blocker_1_d_node_prolog_producer": {
+    "status": "CONFIRMED BLOCKING, all workarounds failed",
+    "root_cause_chain": [
+      "D (decode/KV consumer) auto-selects PROLOG_V3 preprocessing: sfa_v1.py _fused_preprocess_type -> is_kv_consumer=true -> prolog_v3_eligible",
+      "serving_runtime.py:258 -> producer_kind='prolog' -> install_prolog_route()",
+      "serving_prolog.py:70 -> _provider_capability requires cloud_ops_turbo.cloud_mla_prolog_v3_recent128 with recent128_abi_version=1",
+      "Module NOT present on P or D images (ModuleNotFoundError on both); no /tmp/cloudops vendor build dir; TORCH_EXTENSIONS_DIR has no prolog entries",
+      "Error: 'Build/register the explicit private Prolog producer variant in the isolated vendor first; the standalone ring-writer smoke is not this producer'"
+    ],
+    "evidence_2026_11_28": "experimental/single_pass/evidence/native_vs_prolog_v3_root_cause.json in repo already documented this architectural tension: production uses NATIVE+DSA-CP on P; ring write lives in PROLOG_V3; P (dsa_cp route) gets NATIVE and works; D (KV consumer) gets PROLOG_V3 and needs the vendor producer",
+    "workarounds_tried_and_failed": [
+      "Attempt A: replace D overlay with P overlay (cc828ab) -> same PrologProviderError (16 occurrences)",
+      "Attempt B: restore D original Dec-10 overlay -> same PrologProviderError (24 occurrences) 鈥?original overlay has same requirement",
+      "Attempt C: no-op sfa_recent128/hooks.py install() -> workers crash with NEW error: 'recent128 serving state has not been allocated by model weight initialization' (middleware patch_sfa_v1_mxfp4.py:228 imports capture_native_kv from hooks and wraps exec paths that expect the runtime state)",
+      "Attempt D: also no-op middleware patch_sfa_recent128.py _install_late() -> model loads 102/102 but health never 200 (same serving-state error); patched files were then REVERTED to keep environment clean"
+    ],
+    "model_loads_fine": "All attempts reached 'Loading weights took 65-76 seconds' + 102/102 shards 鈥?only the post-load ServingRuntime init fails",
+    "what_we_need": "Either (a) the vendor build/registration steps for cloud_ops_turbo.cloud_mla_prolog_v3_recent128 (recent128_abi_version=1) 鈥?where is the vendor source and the build command (ninja into TORCH_EXTENSIONS_DIR per KV_WINDOW_LAUNCHER_README?), or (b) a supported config to run D-side KV consumer with native producer instead, or (c) a corrected D launch env that avoids PROLOG_V3 selection",
+    "d_machine_ready": "NPU clean (zombies only, no resources), D image + candidate .so (fcec538f) + P2PHANDSHAKE mooncake + DP_ADDRESS=self all in place; will start D immediately once the producer question is answered"
+  },
+
+  "blocker_2_benchmark_tools": {
+    "status": "ais_bench + aiperf UNAVAILABLE on new machines",
+    "situation": [
+      "Benchmark container (from our cc828ab image) has python3.12 + requests + numpy + curl 鈥?custom perf/accuracy scripts deployed",
+      "ais_bench/aiperf are NOT on pip: mirrors.tools.huawei.com returns 'Could not find a version that satisfies the requirement ais_bench (from versions: none)'",
+      "SWR search: z00957521-dev/llm-test-tool, llm_test_tool, benchmark, ais-bench, aiperf, and same names under infer-turbo/llm-test/a5 namespaces 鈥?ALL MISSING",
+      "OBS obs://a5-inference/ 鈥?z00957521/ prefix is EMPTY (0 files); full-bucket search finds only other teams' bench artifacts",
+      "Old machines 2001-2004 (which had the working llm-test-tool image with ais_bench) are unreachable (SSH timeout)",
+      "DNS on new machines is broken (all nameservers unreachable); /etc/hosts manually covers only mirrors.tools.huawei.com + registry-cbu + obs endpoints"
+    ],
+    "what_we_need": "The exact SWR path of the benchmark image (llm-test-tool or equivalent) that contains ais_bench + aiperf, or the ais_bench/aiperf wheel/source location (internal index URL, OBS path, or git repo) so we can install into the benchmark container"
+  },
+
+  "current_working_state": {
+    "P_3009": "health=200, serving glm on 8666, candidate .so fcec538f live, mooncake P2PHANDSHAKE+ascend master on 50088",
+    "benchmark_container": "perf_test.py (TTFT/TPOT/throughput) + acc_test.py (30-question accuracy) deployed on 3009 鈥?usable for single-node P testing NOW",
+    "single_node_testing_possible": "Yes, against P on 3009 while blockers are resolved"
+  },
+
+  "machine_access": {
+    "P_3009": "10.83.99.185 root/Huawei@123, containers hot128 + benchmark",
+    "D_3011": "10.83.60.202 root/Huawei@321, container hot128 (idle, clean)"
+  }
+}
