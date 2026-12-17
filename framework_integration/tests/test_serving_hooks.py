@@ -29,6 +29,7 @@ class ServingHookTest(unittest.TestCase):
             def _fused_preprocess_type(impl):
                 events.append("original_selection");return "PROLOG_V3"
             def process_weights_after_loading(impl,*args,**kwargs):
+                impl.preprocess_type = impl._fused_preprocess_type() or "NATIVE"
                 events.append(("weights",args,kwargs));impl.weights_done=True
                 return impl.weight_result
             def exec_kv(impl,*args):
@@ -47,8 +48,10 @@ class ServingHookTest(unittest.TestCase):
         class ServingRuntime:
             def __init__(runtime,impl,config):
                 assert impl.weights_done
-                assert impl._recent128_prolog_hook_available
+                if impl.preprocess_type == "PROLOG_V3":
+                    assert impl._recent128_prolog_hook_available
                 events.append("serving_created")
+                runtime.producer_kind = impl.preprocess_type.lower()
                 runtime.impl=impl;runtime.config=config;runtime.read_result=object()
             @contextmanager
             def prolog_scope(runtime,metadata,rows):
@@ -136,6 +139,21 @@ class ServingHookTest(unittest.TestCase):
             Framework(SimpleNamespace(enabled=True,execution="serving",preprocess="preserve"))
         self.assertNotIn("serving_runtime",imports);self.assertNotIn("serving_runner",imports)
         self.assertEqual(sum(isinstance(x,tuple) and x[0]=="weights" for x in events),1)
+
+    def test_serving_native_selects_native_weights_without_prolog_entry(self):
+        Framework, events, _ = self.setup_hooks(prolog_available=False)
+        impl = Framework(SimpleNamespace(enabled=True, execution="serving",
+                                          preprocess="serving_native"))
+        self.assertIs(impl.process_weights_after_loading("weights"), impl.weight_result)
+        self.assertNotIn("original_selection", events)
+        self.assertEqual(impl.preprocess_type, "NATIVE")
+        self.assertEqual(impl._recent128_runtime.producer_kind, "native")
+        self.assertFalse(impl._recent128_prolog_hook_available)
+        native_cp = ModuleType("sfa_recent128.native_cp")
+        native_cp.capture_native = lambda *args: events.append(("native_capture", *args)) or True
+        with patch.dict(sys.modules, {native_cp.__name__: native_cp}):
+            self.assertIs(impl.exec_kv(*(object() for _ in range(6))), impl.exec_result)
+        self.assertIn(("native_capture", impl, "latent", "rope"), events)
 
 
 if __name__=="__main__":unittest.main()

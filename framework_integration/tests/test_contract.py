@@ -62,6 +62,21 @@ class Recent128ContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "serving requires"):
             Recent128Config(preprocess="native_accuracy", execution="serving")
 
+    def test_serving_native_requires_an_active_window_and_actual_native_route(self):
+        for kwargs in ({}, {"execution": "serving"}, {"window": 128}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ContractError, "window=128"):
+                Recent128Config(preprocess="serving_native", **kwargs)
+        cfg = config(window=128, execution="serving", reader="single_pass",
+            single_pass_kernel="batched_v4", preprocess="serving_native",
+            source_root="/operator", library_dir="/isolated/library")
+        with self.assertRaisesRegex(ContractError, "prepare NATIVE weights"):
+            validate_runtime_contract(cfg, preprocess_type="PROLOG_V3", max_num_seqs=8)
+        with self.assertRaisesRegex(ContractError, "wired NATIVE BF16 producer"):
+            validate_runtime_contract(cfg, preprocess_type="NATIVE", max_num_seqs=8)
+        validate_runtime_contract(cfg, preprocess_type="NATIVE", max_num_seqs=8,
+            native_producer_available=True, enforce_eager=False, capturing=True,
+            speculative_enabled=True, prefix_caching=True, pd_enabled=True)
+
     def test_serving_accepts_production_flags_without_claiming_device_support(self):
         cfg = config(window=128, execution="serving", reader="single_pass",
             single_pass_kernel="batched_v4", preprocess="preserve", max_query_chunk=32,

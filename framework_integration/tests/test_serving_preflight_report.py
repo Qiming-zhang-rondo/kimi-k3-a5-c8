@@ -100,6 +100,29 @@ class ServingPreflightReportTests(unittest.TestCase):
         self.assertEqual(checks["host.ninja"]["status"], "BLOCKED")
         self.assertEqual(checks["producer.first_call"]["status"], "PENDING")
 
+    def test_explicit_native_consumer_checks_native_writer_and_reader_without_prolog(self):
+        self.engine["additional_config"]["enable_dsa_cp"] = False
+        self.engine["additional_config"]["sfa_recent128"]["preprocess"] = "serving_native"
+        before = json.dumps(self.engine, sort_keys=True)
+        with patch.object(MODULE, "_probe_provider") as provider, \
+             patch.object(MODULE, "_probe_original_prolog_exports") as original, \
+             patch.object(MODULE, "_probe_native_runtime", return_value="Triton discoverable") as writer, \
+             patch.object(MODULE, "_probe_library", return_value="reader ABI verified") as reader, \
+             patch.object(MODULE.shutil, "which", return_value="/fixture/executable"):
+            report = MODULE.build_report(self.engine, check_host=True, environ={})
+        provider.assert_not_called()
+        original.assert_not_called()
+        writer.assert_called_once_with()
+        reader.assert_called_once_with(self.lib / MODULE.LIBRARY_NAME, "batched_v4")
+        self.assertEqual(json.dumps(self.engine, sort_keys=True), before)
+        self.assertEqual(report["status"], "HOST_CONFIG_CHECKED_RUNTIME_PENDING")
+        checks = self.by_name(report)
+        self.assertEqual(checks["config.preprocess"]["status"], "PASS")
+        self.assertEqual(checks["host.native_writer_runtime"]["status"], "PASS")
+        self.assertEqual(checks["host.provider_function_abi"]["status"], "PENDING")
+        self.assertEqual(checks["host.original_prolog_exports"]["status"], "PENDING")
+        self.assertIn("Native ring write", checks["producer.first_call"]["detail"])
+
     def test_cli_writes_aggregate_reports_and_refuses_existing_output(self):
         engine = self.root / "engine.json"
         engine.write_text(json.dumps(self.engine))

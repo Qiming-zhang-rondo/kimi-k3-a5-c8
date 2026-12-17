@@ -133,6 +133,18 @@ class TestVaToday(unittest.TestCase):
         with self.assertRaises(ValueError):
             va.staged(result, Path("/tmp/new"), Path("/tmp/d"), 256)
 
+    def test_preprocessing_override_applies_only_to_the_staged_copy(self):
+        library, diagnostics = Path("/tmp/new"), Path("/tmp/d")
+        base = {"attention_config": {"mla_kv_quant_mode": "MXFP4"}}
+        original = va.staged(base, library, diagnostics, 512)
+        explicit = va.staged(original, library, diagnostics, preprocess="serving_native")
+        self.assertEqual(va.engine_options(original)[1]["preprocess"], "preserve")
+        self.assertEqual(va.engine_options(explicit)[1]["preprocess"], "serving_native")
+        self.assertEqual(va.staged(explicit, library, diagnostics), explicit)
+        self.assertEqual(va.staged(explicit, library, diagnostics, preprocess="preserve"), original)
+        with self.assertRaisesRegex(ValueError, "preprocessing"):
+            va.staged(original, library, diagnostics, preprocess="native_accuracy")
+
     def test_variant_required_before_weights(self):
         config = SimpleNamespace(source_root="src", library_dir="lib", single_pass_kernel="batched_kv_split4")
         env = dict(SFA_RECENT128_EXPECT_B_READER="1", SFA_RECENT128_DIRECT_QUERY="1")
@@ -211,8 +223,12 @@ class TestVaToday(unittest.TestCase):
             raw.write_text(json.dumps(report("candidate")))
             va.write(args.engine_json, dict(additional_config=dict(sfa_recent128=dict(
                 execution="serving", window=128, reader="single_pass", max_query_chunk=4, single_pass_kernel="batched_v4"))))
+            args.preprocess = "serving_native"
             va.stage(args)
             self.assertTrue((args.dest/"candidate.json").is_file())
+            for arm in va.VARIANTS:
+                config = json.loads((args.dest / (arm + ".json")).read_text())
+                self.assertEqual(va.engine_options(config)[1]["preprocess"], "serving_native")
             (root/"baseline"/va.LIB).write_text("updated")
             with self.assertRaisesRegex(ValueError, "changed"):
                 va.stage(args)

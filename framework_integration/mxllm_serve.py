@@ -78,7 +78,7 @@ def merge(args, argv):
     else:
         init = args.query_limit
     config = va.staged(dict(attention_config=attn, additional_config=extra),
-                       args.out / args.arm, args.diagnostics, init)
+                       args.out / args.arm, args.diagnostics, init, preprocess=args.preprocess)
     extra["sfa_recent128"] = config["additional_config"]["sfa_recent128"]
     save_extra()
     return argv
@@ -125,6 +125,8 @@ def main(argv=None):
                         help="Require this SHA256 for the selected library in preflight and every worker")
     parser.add_argument("--diagnostics", required=True, type=Path)
     parser.add_argument("--query-limit", required=True, type=int)
+    parser.add_argument("--preprocess", choices=va.SERVING_PREPROCESS,
+                        help="Explicitly select preprocessing; otherwise keep the input configuration")
     parser.add_argument("--enable-main-mxfp4", action="store_true",
                         help="Add main MLA MXFP4 only if there is no explicit mode in --attention-config")
     parser.add_argument("--execute", action="store_true", help="Run the explicit test launch on assigned resources")
@@ -150,7 +152,10 @@ def main(argv=None):
         env = launch_env(args.mxllm_root, args.arm, os.environ, library_sha256=expected)
         cli = shutil.which("vllm")
         va.require(cli, "vllm CLI not found in this environment")
-        print("MXLLM_ARGV_OK arm=" + args.arm + " mode=mxfp4 window=128 execute=" + str(args.execute), flush=True)
+        extra, _ = json_option(cmd, "--additional-config")
+        preprocess = extra["sfa_recent128"].get("preprocess", "preserve")
+        print(f"MXLLM_ARGV_OK arm={args.arm} mode=mxfp4 window=128 preprocess={preprocess} "
+              f"execute={args.execute}", flush=True)
         if args.execute:
             # Same interpreter used for metadata checks. No shell expansion.
             os.execve(sys.executable, [sys.executable, cli, *cmd[1:]], env)

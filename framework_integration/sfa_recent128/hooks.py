@@ -3,7 +3,7 @@
 Window zero never imports the NPU runtime or loads a candidate library. The
 write tap is inside the original native RMSNorm/RoPE implementation, before
 MXFP4 quantization. A packed-cache copy is never used as high precision KV.
-Serving uses the explicit Prolog producer scope instead of this native tap.
+Prolog serving uses its own scoped producer.
 """
 from functools import wraps
 import os
@@ -52,7 +52,7 @@ def install():
                     or not getattr(impl, "enable_mxfp4_kv", False)):
                 raise RuntimeError("MXLLM test launch lost its MXFP4/Recent128 configuration before SFA init")
         if impl._recent128_config.enabled and impl._recent128_config.execution == "serving":
-            if not callable(original_prolog):
+            if impl._recent128_config.preprocess != "serving_native" and not callable(original_prolog):
                 raise RuntimeError("Serving recent128 requires the real _sfa_preprocess_prolog_v3 entry before loading weights")
             from .serving_runtime import preflight_serving
             impl._recent128_serving_preflight = preflight_serving(impl._recent128_config)
@@ -62,7 +62,7 @@ def install():
         result = original_weights(impl, *args, **kwargs)
         if impl._recent128_config.enabled:
             if impl._recent128_config.execution == "serving":
-                if not callable(original_prolog):
+                if impl._recent128_config.preprocess != "serving_native" and not callable(original_prolog):
                     raise RuntimeError("Serving recent128 requires the real _sfa_preprocess_prolog_v3 entry")
                 from .serving_runner import install_runner_hooks
                 from .serving_runtime import ServingRuntime
@@ -75,10 +75,11 @@ def install():
 
     @wraps(original_fused_type)
     def fused_type(impl):
-        # Explicit OFF/ON accuracy experiment only, BEFORE fused weight
-        # conversion. Preserve is the default; no runtime type switch after
-        # weights have been transformed is allowed.
-        if impl._recent128_config.preprocess == "native_accuracy":
+        preprocess = impl._recent128_config.preprocess
+        if preprocess == "serving_native":
+            # VA resolves None to NATIVE before deciding how to prepare weights.
+            return None
+        if preprocess == "native_accuracy":
             vc = impl.vllm_config
             if vc.model_config.enforce_eager is not True or vc.scheduler_config.max_num_seqs != 1:
                 raise RuntimeError("native_accuracy preprocessing is only for the explicit single-request eager experiment")

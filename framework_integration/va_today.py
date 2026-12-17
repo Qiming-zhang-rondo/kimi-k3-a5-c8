@@ -22,6 +22,7 @@ LIB = "libqsfa_recent128_direct.so"
 SPLIT = "qsfa_recent128_batched_kv_split_attention_nopack"
 S1 = "qsfa_recent128_batched_serving_nopack"
 VARIANTS = ("baseline", "candidate")
+SERVING_PREPROCESS = ("preserve", "serving_native")
 CASES = {"b1_q1": 4, "b1_q4": 4, "b2_q4": 2, "b1_q16": 1}
 MULTI_REQUEST_CASES = {"b2_q2": 4, "b8_q1": 2, "b8_q4": 1}
 FLAGS = ("BUILD_KV_SPLIT", "BUILD_BATCHED_SERVING", "BUILD_BATCHED_KV_SPLIT",
@@ -144,10 +145,12 @@ def engine_options(doc):
     return extra, recent
 
 
-def staged(doc, libdir, diag, init_on_query_limit=None):
+def staged(doc, libdir, diag, init_on_query_limit=None, *, preprocess=None):
     result = copy.deepcopy(doc)
     extra, recent = engine_options(result)
     options = result.get("engine_options", result)
+    require(preprocess is None or preprocess in SERVING_PREPROCESS,
+            "Serving preprocessing must be preserve or serving_native")
     if init_on_query_limit is not None:
         # Explicitly create both W128 arms from a C4 service. Do not change
         # cache format or silently activate a missing C4 path.
@@ -162,11 +165,13 @@ def staged(doc, libdir, diag, init_on_query_limit=None):
         extra["sfa_recent128"] = recent = dict(window=128, execution="serving", reader="single_pass",
             single_pass_kernel="batched_kv_split4", preprocess="preserve", max_query_chunk=init_on_query_limit)
     require(recent.get("window") == 128 and recent.get("execution") == "serving"
-            and recent.get("reader") == "single_pass" and recent.get("preprocess", "preserve") == "preserve"
+            and recent.get("reader") == "single_pass" and recent.get("preprocess", "preserve") in SERVING_PREPROCESS
             and recent.get("single_pass_kernel") in ("batched_v4", "batched_kv_split4"),
             "Need the actual BF16 Recent128 ON serving engine JSON. Check writer, PD and C4 path first.")
     require(type(recent.get("max_query_chunk")) is int and 1 <= recent["max_query_chunk"] <= 65536,
             "Supply the actual per-request query bound")
+    if preprocess is not None:
+        recent["preprocess"] = preprocess
     recent.update(single_pass_kernel="batched_kv_split4", source_root=str(ROOT),
                   library_dir=str(libdir), diagnostics_path=str(diag))
     options["additional_config"] = (json.dumps(extra, ensure_ascii=False)
@@ -282,7 +287,8 @@ def stage(args):
     for name in VARIANTS:
         library = args.out / name
         require(check["libraries"][name] == digest(library / LIB), "Library changed since gate")
-        configs[name] = staged(doc, library, args.dest / (name + "-diagnostics"), args.init_on_query_limit)
+        configs[name] = staged(doc, library, args.dest / (name + "-diagnostics"),
+                               args.init_on_query_limit, preprocess=args.preprocess)
     args.dest.mkdir(mode=0o700)
     for name, config in configs.items():
         write(args.dest / (name + ".json"), config)
@@ -315,6 +321,8 @@ def main():
             p.add_argument("--dest", type=Path, required=True, help="New private engine config directory")
             p.add_argument("--init-on-query-limit", type=int,
                            help="Only for C4-only input. Supply actual per-request scheduler query upper bound")
+            p.add_argument("--preprocess", choices=SERVING_PREPROCESS,
+                           help="Explicitly select preprocessing for both arms; otherwise keep the input configuration")
     args = parser.parse_args()
     for key in ("out", "dest"):
         if hasattr(args, key):

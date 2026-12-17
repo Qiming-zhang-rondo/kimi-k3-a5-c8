@@ -2,8 +2,8 @@
 """Aggregate serving checks before model loading; never launch a device kernel.
 
 Default mode reads JSON and local paths only, without Torch/vendor imports.
---check-host additionally imports the provider, queries reader host ABI symbols
-and locates build tools. It does not install routes, compile a bridge, allocate
+--check-host additionally checks the producer dependency, queries reader host
+ABI symbols and locates build tools. It does not install routes, compile a bridge, allocate
 NPU tensors, load model weights, or change any engine setting.
 Existing provider module/extension initialization may execute during its import;
 this command makes no explicit Torch/NPU API call or provider invocation.
@@ -185,15 +185,17 @@ def build_report(engine, *, check_host=False, environ=None):
                 "Serving requires the original MLA KV mode mxfp4; checked only the explicit known key", mode)
     require("config.keys", not (set(config) - CONFIG_KEYS), "Only implemented configuration fields are accepted",
             sorted(set(config) - CONFIG_KEYS))
-    for field, expected in (("window", 128), ("execution", "serving"), ("preprocess", "preserve"),
-                            ("reader", "single_pass")):
+    for field, expected in (("window", 128), ("execution", "serving"), ("reader", "single_pass")):
         # Config defaults match contract.py; this command checks the serving arm.
-        default = {"window": 0, "execution": "accuracy_eager", "preprocess": "preserve",
-                   "reader": "native", "single_pass_kernel": "overlay"}[field]
+        default = {"window": 0, "execution": "accuracy_eager", "reader": "native"}[field]
         actual = config.get(field, default)
         require("config." + field, actual == expected and
                 (type(actual) is int if field == "window" else isinstance(actual, str)),
                 "Serving requires " + field + "=" + str(expected), actual)
+    preprocess = config.get("preprocess", "preserve")
+    require("config.preprocess", preprocess in ("preserve", "serving_native"),
+            "Serving preprocessing must be preserve or serving_native", preprocess)
+    native_route = preprocess == "serving_native" or dsa_cp is True
     kernel = config.get("single_pass_kernel", "overlay")
     require("config.single_pass_kernel", kernel in ("batched_v4", "batched_kv_split4"),
             "Explicit original batched V4 or isolated batched KV-split candidate required", kernel)
@@ -381,20 +383,26 @@ def build_report(engine, *, check_host=False, environ=None):
                 _positive(max_q) and draft + 1 <= max_q,
                 "Target speculative query width (draft+1) must fit max_query_chunk", draft)
 
+    producer_first_call = (
+        "Verify the pre-quant BF16 tap, exactly one Native ring write, the BF16/KR reference, and OFF/ON query+C4 packed/scale byte controls"
+        if native_route else
+        "Actual TBE compilation, exactly one in-Prolog side-write, OFF/ON query+C4 packed/scale byte controls and BF16/KR references remain required"
+    )
     for name, detail in (
-        ("model.runtime_format", "Verify actual PROLOG_V3/MXFP4, D512/R64/KV-head1, BF16 Q, contiguous page128/packed400, INT32 TopK2048 and positive scale"),
-        ("runtime.hooks", "Verify actual installed overlay/source hashes and runner/builder/Prolog/read signatures before model execution"),
+        ("model.runtime_format", "Verify actual preprocessing, MXFP4, D512/R64/KV-head1, BF16 Q, contiguous page128/packed400, INT32 TopK2048 and positive scale"),
+        ("runtime.hooks", "Verify the installed overlay/source hashes and runner, builder, producer and reader signatures before model execution"),
         ("runtime.budgets", "Resolve all target/draft layers and TP ranks, full sidecar/reader scratch memory and producer UB/event budgets"),
-        ("producer.first_call", "Actual TBE compilation, exactly one in-Prolog side-write, OFF/ON query+C4 packed/scale byte controls and BF16/KR references remain required"),
+        ("producer.first_call", producer_first_call),
         ("device.matrix", "Run the required B1/B8, padding/reorder/epoch, wrap/rollback, Graph and enabled lifecycle cases; drain sticky reader faults"),
         ("service.validation", "Model task accuracy, TTFT/TPOT, concurrency and memory costs require real paired measurements"),
     ):
         add(name, "PENDING", detail)
     if check_host:
-        if dsa_cp is True:
+        if native_route:
             run("host.native_writer_runtime", _probe_native_runtime)
-            add("host.provider_function_abi", "PENDING", "DSACP Native does not require the Prolog writer; verify it only for actually selected Prolog layers")
-            add("host.original_prolog_exports", "PENDING", "Original Prolog exports do not enable DSACP Native; the Native tap/TP route is checked at layer initialization")
+            detail = "Native path selected for host preflight; confirm the real Native tap at layer initialization"
+            add("host.provider_function_abi", "PENDING", detail)
+            add("host.original_prolog_exports", "PENDING", detail)
         else:
             run("host.provider_function_abi", _probe_provider)
             run("host.original_prolog_exports", _probe_original_prolog_exports)
@@ -408,7 +416,7 @@ def build_report(engine, *, check_host=False, environ=None):
         require("host.ninja", shutil.which("ninja") is not None, "Ninja must be available for the Torch bridge")
         add("host.python", "PASS", "Current Python executable; Torch/NPU ABI compatibility remains a runtime prerequisite", sys.executable)
     else:
-        for name in ("provider_function_abi", "original_prolog_exports", "reader_abi", "cxx_compiler", "ninja"):
+        for name in ("provider_function_abi", "original_prolog_exports", "native_writer_runtime", "reader_abi", "cxx_compiler", "ninja"):
             add("host." + name, "PENDING", "Not requested; use --check-host for independent host capability checks")
     add("host.bridge_compilation", "PENDING", "No Torch bridge is compiled/loaded by this command; matched SDK/Torch ABI must be verified before weights")
     counts = {status.lower(): sum(check["status"] == status for check in checks)

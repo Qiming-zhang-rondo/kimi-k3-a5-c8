@@ -14,7 +14,7 @@ import mxllm_serve as serve
 class LaunchTests(unittest.TestCase):
     def setUp(self):
         self.params = SimpleNamespace(out=Path("/pair"), arm="candidate", diagnostics=Path("/diag"),
-                                      query_limit=512, enable_main_mxfp4=False)
+                                      query_limit=512, enable_main_mxfp4=False, preprocess=None)
         self.args = ["vllm", "serve", "glm", "--kv-cache-dtype", "fp8", "--attention-config",
                      '{"indexer_kv_dtype":"fp8","mla_kv_quant_mode":"mxfp4"}',
                      "--additional_config", '{"enable_dsa_cp":true,"other":{"a":7}}',
@@ -31,6 +31,7 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(cfg["sfa_recent128"]["library_dir"], "/pair/candidate")
         self.assertEqual(cfg["sfa_recent128"]["single_pass_kernel"], "batched_kv_split4")
         self.assertEqual(cfg["sfa_recent128"]["max_query_chunk"], 512)
+        self.assertEqual(cfg["sfa_recent128"]["preprocess"], "preserve")
 
     def test_indexer_only_is_not_main_c4(self):
         args = ["vllm","serve","glm",'--attention_config={"indexer_kv_dtype":"fp8"}']
@@ -91,6 +92,20 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(command[:4],[sys.executable,"/venv/bin/vllm","serve","glm"])
             cfg=json.loads(command[command.index("--additional_config")+1])
             self.assertEqual(cfg["sfa_recent128"]["window"],128)
+
+    def test_explicit_serving_native_reaches_both_decode_arms(self):
+        for arm in serve.va.VARIANTS:
+            argv = ["--mxllm-root", "/new", "--out", "/pair", "--arm", arm, "--diagnostics", "/diag",
+                    "--query-limit", "512", "--heads", "64", "--preprocess", "serving_native", "--", *self.args]
+            with patch.object(serve, "check_install"), patch.object(serve.va, "verify"), \
+                    patch.object(serve, "launch_env", return_value={}), \
+                    patch.object(serve.shutil, "which", return_value="/venv/bin/vllm"), \
+                    patch.object(serve.os, "execve") as execute:
+                serve.main(["--execute", *argv])
+                command = execute.call_args.args[1]
+            extra = json.loads(command[command.index("--additional_config") + 1])
+            self.assertEqual(extra["sfa_recent128"]["preprocess"], "serving_native")
+            self.assertEqual(extra["sfa_recent128"]["library_dir"], "/pair/" + arm)
 
     def test_shared_library_pin_rejects_mismatch_and_reaches_worker(self):
         candidate_hash = "a" * 64

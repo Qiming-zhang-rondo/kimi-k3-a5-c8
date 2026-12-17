@@ -1,8 +1,4 @@
-"""CPU contracts for the explicitly eager, single-request accuracy experiment.
-
-This module has no Torch/NPU dependency and never changes preprocessing,
-quantization or TopK selection. It is not a serving lifecycle implementation.
-"""
+"""CPU configuration and runtime contracts for Recent128."""
 from dataclasses import dataclass
 from collections.abc import Mapping
 
@@ -48,15 +44,17 @@ class Recent128Config:
             raise ContractError("max_query_chunk must be <=" + str(query_limit) + " for the selected reader's static query bound")
         if self.execution not in ("accuracy_eager", "serving"):
             raise ContractError("execution must be accuracy_eager or serving")
-        if self.preprocess not in ("preserve", "native_accuracy"):
-            raise ContractError("preprocess must be preserve or native_accuracy; the explicit override is offline accuracy only")
+        if self.preprocess not in ("preserve", "native_accuracy", "serving_native"):
+            raise ContractError("preprocess must be preserve, native_accuracy or serving_native")
+        if self.preprocess == "serving_native" and (self.execution != "serving" or not self.enabled):
+            raise ContractError("preprocess=serving_native requires execution=serving and window=128")
         if self.reader not in ("native", "fused_eligible", "fused_required", "single_pass"):
             raise ContractError("reader must be native, fused_eligible, fused_required or single_pass")
         if self.single_pass_kernel not in ("overlay", "fast_pair", "load_tile4", "kv_split4", "batched_v4", "batched_kv_split4"):
             raise ContractError("Unsupported single_pass_kernel")
         if self.execution == "serving":
-            if self.preprocess != "preserve" or self.reader != "single_pass" or self.single_pass_kernel not in ("batched_v4", "batched_kv_split4"):
-                raise ContractError("serving requires preprocess=preserve, reader=single_pass, single_pass_kernel=batched_v4 or batched_kv_split4")
+            if self.preprocess == "native_accuracy" or self.reader != "single_pass" or self.single_pass_kernel not in ("batched_v4", "batched_kv_split4"):
+                raise ContractError("serving requires preprocess=preserve or serving_native, reader=single_pass, single_pass_kernel=batched_v4 or batched_kv_split4")
         elif self.single_pass_kernel in ("batched_v4", "batched_kv_split4"):
             raise ContractError(self.single_pass_kernel + " requires execution=serving")
         for name in ("library_dir", "source_root", "diagnostics_path"):
@@ -111,6 +109,8 @@ def validate_runtime_contract(config, *, preprocess_type=None, max_num_seqs=None
         return
     if config.execution == "serving":
         name = getattr(preprocess_type, "name", str(preprocess_type)).upper().rsplit(".", 1)[-1]
+        if config.preprocess == "serving_native" and name != "NATIVE":
+            raise ContractError("preprocess=serving_native requires VA to prepare NATIVE weights; actual=" + name)
         if name != "PROLOG_V3" and not (name == "NATIVE" and native_producer_available is True):
             raise ContractError("serving recent128 requires selected PROLOG_V3 or a wired NATIVE BF16 producer; actual=" + name +
                 ". This checks the framework route, not a TBE path or lazy compilation; provider ABI is checked separately")
