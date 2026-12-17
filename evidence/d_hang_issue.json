@@ -1,0 +1,68 @@
+{
+  "issue": "D node (3011) hangs during DP8 worker init 鈥?py-spy stack shows TCP rendezvous; partial fix found (DP_ADDRESS must be self); still blocked before model loading",
+  "reported_date": "2026-12-17",
+  "setup": {
+    "P": "3009 (10.83.99.185), NPU IP 172.16.0.42, TP8, port 8666, HEALTHY (health=200, serves glm, curl verified)",
+    "D": "3011 (10.83.60.202), NPU IP 172.16.0.59, DP8xTP1, port 8667, HANGS before model loading",
+    "images": "D uses glm_poc:v0.30.0_hot128_d_20261210 base + candidate .so (SHA fcec538faa5fabc10eeaf31d898f8a509ccf39c8a51676cc525899c323518172, same as P)",
+    "mooncake": "metadata_server=P2PHANDSHAKE, protocol=ascend, master=172.16.0.42:50088 (P runs mooncake_master, listening, TCP reachable from D)",
+    "model": "/data/models/GLM-5.3-w4a4c4-mxfp4-0902 on both machines"
+  },
+
+  "hang_history": [
+    {
+      "attempt": 1,
+      "config": "P-image base (v0.30.0_hot128_p_cc828ab), DP_ADDRESS=172.16.0.42 (P), two duplicate EngineCore sets",
+      "symptom": "Log stops at 'FlashComm1 is disabled' (ascend_config.py:769). Only 1/8 cards have processes. EngineCores at 1% CPU in nanosleep polling loop.",
+      "py_spy_stack": [
+        "_create_c10d_store (torch/distributed/rendezvous.py:200)",
+        "_tcp_rendezvous_handler (torch/distributed/rendezvous.py:233)",
+        "stateless_init_torch_distributed_process_group (vllm/distributed/utils.py:645)",
+        "ParallelConfig.stateless_init_dp_group (vllm/config/parallel.py:685)",
+        "DPEngineCoreProc._init_data_parallel (vllm/v1/engine/core.py:2061)",
+        "EngineCoreProc.__init__ (vllm/v1/engine/core.py:1083)"
+      ],
+      "root_cause": "vllm command has --data-parallel-address 172.16.0.42 (P's IP, set from DP_ADDRESS env). The 8 local DP workers try to TCP-rendezvous with a c10d store at P's address, which does not exist on P 鈥?they poll forever. DP_ADDRESS is consumed as --data-parallel-address (DP group rendezvous), NOT as the KV peer address."
+    },
+    {
+      "attempt": 2,
+      "config": "Proper D-image base (glm_poc:v0.30.0_hot128_d_20261210) + same candidate .so, DP_ADDRESS still 172.16.0.42",
+      "symptom": "Same hang (0 Loading lines, 1/8 cards). Confirms image was not the issue; rendezvous address was."
+    },
+    {
+      "attempt": 3,
+      "config": "DP_ADDRESS changed to 172.16.0.59 (D itself) so the DP group rendezvous is local",
+      "symptom": "BIG PROGRESS: 8/8 (now 7/8 after some churn) cards have EngineCore processes. Device init passed. BUT still 0 'Loading safetensors' lines, health=000, and last log line is Python resource_tracker warning: 'There appear to be %d leaked semaphore objects'. Workers no longer polling TCP but stuck between device init and model load."
+    }
+  ],
+
+  "current_state": {
+    "health": "000",
+    "loading_lines": 0,
+    "cards_with_processes": "7/8",
+    "last_log": "warnings.warn('resource_tracker: There appear to be %d leaked semaphore objects')",
+    "engine_cores": "8 spawned, on devices, but not loading model"
+  },
+
+  "key_configs": {
+    "D_launch_env": "DP_SIZE=8, DP_SIZE_LOCAL=8, TP_SIZE=1, LOCAL_IP=172.16.0.59, DP_ADDRESS=172.16.0.59 (self), KV_PORT=30300, KV_PREFILL_DP_SIZE=1, KV_PREFILL_TP_SIZE=8, KV_DECODE_DP_SIZE=8, KV_DECODE_TP_SIZE=1, ENGINE_ID=3, NUM_SPECULATIVE_TOKENS=3, VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1, ASCEND_LOCAL_COMM_RES={\"version\":\"1.3\"}",
+    "P_launch_env": "KV_PORT=30100 (mismatch with D's 30300?), LOCAL_IP=DP_ADDRESS=172.16.0.42 (self)",
+    "vllm_command_highlights": "--data-parallel-size 8 --data-parallel-size-local 8 --data-parallel-start-rank 0 --data-parallel-address 172.16.0.42 (attempt 1) 鈫?changed to self; --kv-transfer-config MultiConnector [MooncakeConnectorV1 prefill dp1/tp8, decode dp8/tp1, use_ascend...]; --async-scheduling --enable-expert-parallel --speculative-config deepseek_mtp 3 tokens; --compilation-config FULL_DECODE_ONLY"
+  },
+
+  "questions_for_codex": [
+    "Attempt-3 state: DP workers passed rendezvous and are on devices (7/8 cards) but never start 'Loading safetensors'. What blocks between device init and model load? Suspects: (a) the resource_tracker leaked-semaphore warning indicating shared-memory IPC damage, (b) the KV/MultiConnector init running before model load and blocking on P, (c) HCCL/all2all local init for DP8 with VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1, (d) speculative MTP or FULL_DECODE_ONLY graph config.",
+    "P's KV_PORT=30100 vs D's KV_PORT=30300 鈥?is this port supposed to match across P and D for the KV transfer, and who listens on it? P currently listens ONLY on 8666 (no 30100).",
+    "Should DP_ADDRESS on D be self (172.16.0.59) as we now set, given the py-spy evidence that it feeds --data-parallel-address? Then how does D learn P's address for KV transfer 鈥?is it only via mooncake.json master_server_address, or is there a separate env var we must set to 172.16.0.42?",
+    "Is the resource_tracker leaked-semaphore warning benign for vllm DP8 spawn, or does it indicate the workers must be reaped and restarted?",
+    "Any known-good env set for DP8xTP1 D-node with --async-scheduling + deepseek_mtp + MultiConnector(MooncakeV1) on this vllm-ascend commit c09d3e20b9c45c80b34ae3781440d90904a44023 + GLM-5.3 hot128 A5?"
+  ],
+
+  "machine_access": {
+    "P_3009": "10.83.99.185 root/Huawei@123, container hot128",
+    "D_3011": "10.83.60.202 root/Huawei@321, container hot128",
+    "py_spy": "installed on 3011 host at /usr/local/bin/py-spy (can attach to container PIDs from host)"
+  },
+
+  "evidence_of_partial_fix": "Changing DP_ADDRESS from P-IP to self unblocked rendezvous: cards with EngineCore processes went 1/8 鈫?8/8. Model loading still not started."
+}
