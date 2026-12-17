@@ -20,8 +20,8 @@ case "$task" in
   cycles|localcycles)
     [[ -f regular_trace.json ]] || { echo 'Run tests/regular_trace_build.py to create a separate diagnostic tree first.' >&2; exit 2; }
     ;;
-  prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|localmoe|sixlocal|sixep8|ziplocal|zipep8|zipcodes|hadlocal|hadep8|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
-  *) echo 'Usage: bash run.sh [cpu|compile|prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|localmoe|sixlocal|sixep8|ziplocal|zipep8|zipcodes|hadlocal|hadep8|localcycles|cycles|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
+  prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|localmoe|sixlocal|sixep8|ziplocal|zipep8|zipcodes|hadlocal|hadep8|prefill1|prefill8|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases) ;;
+  *) echo 'Usage: bash run.sh [cpu|compile|prepare|aiv|aivprof|build|hccl|smoke|regular|regularprep|localmoe|sixlocal|sixep8|ziplocal|zipep8|zipcodes|hadlocal|hadep8|prefill1|prefill8|localcycles|cycles|precision|perf|tune|cube|comm|vector|speed|decode5120|check5120|phases|int2_5120] [test flags]' >&2; exit 2 ;;
 esac
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}"
@@ -112,6 +112,9 @@ fi
 if [[ "$task" == localmoe ]]; then
     exec "$py" tests/regular_local.py "$@"
 fi
+if [[ "$task" == prefill1 ]]; then
+    exec "$py" tests/regular_prefill.py "$@"
+fi
 if [[ "$task" == zipcodes ]]; then
     exec "$py" tests/zip_codebooks.py "$@"
 fi
@@ -146,6 +149,9 @@ if [[ "$task" == cycles ]]; then
 fi
 if [[ "$task" == regular ]]; then
     exec "$py" -m torch.distributed.run --standalone --nproc-per-node=8 tests/ep8_regular.py "$@"
+fi
+if [[ "$task" == prefill8 ]]; then
+    exec "$py" -m torch.distributed.run --standalone --nproc-per-node=8 tests/regular_prefill.py --ep8 "$@"
 fi
 if [[ "$task" == zipep8 ]]; then
     exec "$py" -m torch.distributed.run --standalone --nproc-per-node=8 tests/zip_six.py --ep8 "$@"

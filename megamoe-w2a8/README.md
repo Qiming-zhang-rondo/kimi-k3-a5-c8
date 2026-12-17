@@ -10,6 +10,31 @@
 
 ## 常规 MoE 对照实验
 
+### EP8 整层验收
+
+先验收常规 Prefill，再单独看 Decode 和可选的 H64。三组使用同一专家形状。先确认单机八卡健康且空闲，在宿主机通过 `tests/with_idle_ep8.sh` 和同机约定的 `NPU_EP8_LOCK` 持锁。若通过容器运行，由宿主机包裹前台容器命令。下列命令在已配置 CANN 的独立工作目录中执行，每轮使用新结果路径。
+
+```bash
+# P 先做精度检查，覆盖偏斜和环形缓冲复用
+bash run.sh prefill8 --eager-only --sizes 128 512 4096 --seeds 3053 \
+    --patterns uniform skew --output results/p-check.json
+# 正式对照使用相同输入和外部路由。默认 24 个样本，每个样本回放 4 次
+bash run.sh prefill8 --variants w4 zipflow zipi zip4 --sizes 128 256 512 1024 2048 4096 \
+    --patterns uniform skew --seeds 3053 7879 --output results/p-layer.json
+python3 tests/zip_report.py results/p-layer.json --base w4 --max-m 4096 --pattern uniform
+python3 tests/zip_report.py results/p-layer.json --base w4 --max-m 4096 --pattern skew
+# D 单独对照六路，H64 的四组图见 W2A8_SIX.md
+bash run.sh zipep8 --compare-six --variants zipahead --sizes 2 4 8 --patterns uniform mixed hot \
+    --seeds 9013 1423 --samples 24 --repeats 5 --output results/d-layer.json
+python3 tests/zip_report.py results/d-layer.json --base six --pattern uniform
+```
+
+- P 主对照为 `zipflow` 和常规 `w4`，额外两种 W2 调度使用相同的打包权重。两侧都用相同的独立输入量化和路由复制。偏斜路由提高每卡两个专家及前两个目的 rank 的采样权重，每个 token 不放回选 8 个专家。原始记录保留逐卡收行数与最重卡相对平均值，按分布和 M 分开解读。
+- P 要求与等值 W8 输出逐元素一致。D 六路允许合并顺序造成的 BF16 舍入，按[六路说明](W2A8_SIX.md)检查最差行误差。每组要求路由计数正确、换输入回放和恢复后回放都与各自的 eager 结果逐元素一致。W8 来自同一份合成 MXFP2 权重，仅作实现正确性参考。
+- 计时从 BF16 输入准备到共享专家与路由专家合并，含跨卡分发、两段 GEMM、SwiGLU 和回传。路由器打分、Top-K 选择和权重离线打包在范围外。每个样本先取各 rank 的连续回放平均耗时，再取八卡最大值，最后计算 P50 和 P95。保留原始样本，逐个种子配对计算耗时降幅。整层数据不能推定整模型速度或量化精度。
+
+### 布局与基础复测
+
 `regular` 采用 GLM-4.5 的专家形状。H=5120，专家中间宽度 1536，160 个路由专家，Top-8，1 个 W8A8 共享专家。各卡输入只量化一次，专家外没有降维和升维。SwiGLU 后做第二次矩阵乘，核内合并 8 路路由结果和共享输出。M2 的自动策略保持原样。
 
 已有的 `striped` 权重默认走 `paired`。常规小批量解码的 EP8 旧基线为 `--w2-variant twice4`。它与 `mul4` 共用 `layout='mul'`，两个路由层都要重新打包。详见[常规 D 的设备打点和整层对照](REGULAR_AIV0.md)。
