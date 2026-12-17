@@ -135,13 +135,13 @@ variants = ("base", "lut", "pair", "ahead", "stripe", "overlap", "double", "comp
             "fix", "dispatch", "reduce", "send", "early", "comm", "unroll2", "unroll4", "bits", "fifo", "pipe", "arith",
             "mask", "flow", "table", "wide", "paired", "hybrid", "mask3", "hybrid8", *small_5120)
 if regular:
-    variants += ("zip4", "zipi", "zipflow")  # IDs 41..43, only supported by the regular MXFP2 pipeline.
+    variants += ("zip4", "zipi", "zipflow", "six")  # IDs 41..43 MXFP2, 44 native W4
 choices = ("paired", "w4", "w8") if regular else (*variants, "burst", "w4", "w8")
 selected = os.getenv("W2_PROBE_VARIANTS", ",".join(choices)).split(",")
 if regular:
     meta.update(regular=True, ep=ep, hidden=5120, num_topk=8, num_experts=ep * 20, activation="swiglu")
-    if not set(selected) <= set(choices) | {"mul4", "twice4", "zip4", "zipi", "zipflow"}:
-        sys.exit("Regular EP8 and EP1 probes support paired, mul4, twice4, zip4, zipi, zipflow, w4 and w8")
+    if not set(selected) <= set(choices) | {"mul4", "twice4", "zip4", "zipi", "zipflow", "six"}:
+        sys.exit("Regular EP8 and EP1 probes support paired, mul4, twice4, zip4, zipi, zipflow, six, w4 and w8")
 if len(set(selected)) != len(selected) or not set(selected) <= set(variants) | {"burst", "w4", "w8"}:
     sys.exit("Unknown or duplicate W2_PROBE_VARIANTS")
 if not regular and model_hidden != 5120 and "W2_PROBE_VARIANTS" in os.environ:
@@ -159,7 +159,7 @@ for (fmt, lut), m, name in itertools.product(luts.items(), (64, 65, 129), select
         m = small_5120[name]
     burst = name == "burst"
     # W4 uses E2M1 weights with both activations kept at MXFP8.
-    if name in ("w4", "w8"):
+    if name in ("w4", "w8", "six"):
         if fmt != "mxfp2":
             continue
         fmt, lut = "ref", 0

@@ -16,7 +16,7 @@ _MUL_VARIANTS = ('mul4', 'twice4', 'mul4_balance', 'twice4_balance')
 _ZIP_VARIANTS = ('zip4', 'zipi', 'zipflow')
 _W2_VARIANTS = ('base', 'lut', 'pair', 'ahead', 'stripe', 'overlap', 'double', 'compact', 'scales', 'combo', 'peer',
                 'fix', 'dispatch', 'reduce', 'send', 'early', 'comm', 'unroll2', 'unroll4', 'bits', 'fifo', 'pipe', 'arith', 'mask', 'flow', 'table', 'wide', 'paired', 'hybrid', 'mask3', 'hybrid8', 'balance',
-                *_MUL_VARIANTS, *_FRONT_VARIANTS, *_ZIP_VARIANTS)
+                *_MUL_VARIANTS, *_FRONT_VARIANTS, *_ZIP_VARIANTS, 'six')
 _W2_FORMATS = {W2A8: "int2", MXFP2_W2A8: "mxfp2"}
 _W4_FORMATS = ('fp8xfp4', 'fp8xfp4+fp8xfp4')
 
@@ -26,6 +26,8 @@ BLOCK_N = _C._mega_moe_block_n
 def _select_w2_variant(mma_type, rows, variant, burst, model_hidden=3072):
     # A local choice only. The collective template, route metadata and final
     # retirement handshake are identical across all automatic choices.
+    if variant == 'six':
+        raise ValueError('six requires regular W4A8 without M2 projection')
     if variant in _ZIP_VARIANTS:
         raise ValueError(f'{variant} requires regular MXFP2 without M2 projection')
     if variant in _FRONT_VARIANTS:
@@ -314,9 +316,20 @@ def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
     activation: str = 'swiglu',
-    mma_type: str = 'fp8xfp4'
+    mma_type: str = 'fp8xfp4',
+    *, w2_variant: str = 'base'
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    """Pack routed or shared (weight, scale) pairs for the given SymmBuffer MMA mode."""
+    """Pack routed or shared (weight, scale) pairs for the given SymmBuffer MMA mode.
+
+    For regular W4A8 Decode with w2_variant='six', pack both routed layers
+    from the original E2M1 checkpoint. Native FP4 uses 32-byte NZ fragments
+    and the original UE8M0 exponents. Keep shared experts on the W8 path.
+    """
+    if w2_variant not in ('base', 'six'):
+        raise ValueError("Weight packing accepts 'base' or 'six'")
+    six = w2_variant == 'six'
+    if six and (mma_type not in _W4_FORMATS or activation != 'swiglu'):
+        raise ValueError("six requires W4A8 routed weights and SwiGLU")
     assert activation in ('swiglu', 'situglu'), f'Unsupported activation: {activation}'
     if mma_type in _W2_FORMATS:
         return transform_w2a8_weights(l1_weights, l2_weights, weight_format=_W2_FORMATS[mma_type])
@@ -324,6 +337,8 @@ def transform_weights_for_mega_moe(
     assert len(l1_weights) == len(l2_weights) == 2
     l1_w, l1_sf = l1_weights
     l2_w, l2_sf = l2_weights
+    if six and any(w.dtype != torch.int8 or w.ndim != 3 for w in (l1_w, l2_w)):
+        raise ValueError("six requires raw int8 E2M1 weights [experts, N, K/2] for both layers")
     assert l1_w.shape[:-2] == l1_sf.shape[:-2] and l1_w.size(-2) == l1_sf.size(-2)
     assert l2_w.shape[:-2] == l2_sf.shape[:-2] and l2_w.size(-2) == l2_sf.size(-2)
     assert l1_w.dtype == l2_w.dtype
@@ -338,6 +353,13 @@ def transform_weights_for_mega_moe(
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
+    if six:
+        # Give native K64 tiles a distinct shape. Baseline W4 uses the same
+        # number of bytes but different K32 ordering and a +6 scale bias.
+        def native(w):
+            return _transform_weight_nz(w, True).view(*w.shape[:-2], w.size(-1) // 32, BLOCK_N, 32)
+
+        return (native(l1_w), l1_sf), (native(l2_w), l2_sf)
     l1_w, l2_w = _transform_weight_nz(l1_w, linear1_fp4), _transform_weight_nz(l2_w, linear2_fp4)
     if l1_w.dtype == torch.int8 and not linear1_fp4:
         l1_sf = _scale_fp4_weight_sf(l1_sf)
@@ -373,8 +395,12 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Regular MXFP2 defaults to paired decoding with striped weights. Pass
     `weight_format='mxfp2'` to `transform_w2a8_weights` for both routed layers.
     Use `layout='mul'` for mul4 or twice4 and `layout='zip4'` for regular-only zip4, zipi and zipflow.
+    For six-way W4A8, use w2_variant='six' here and when transforming both
+    routed weights. Use a regular W4A8 buffer and low_latency=True on every
+    rank. Every rank must have 0..8 source tokens with distinct active IDs.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    six = w2_variant == 'six' and not sym_buffer.m2_projected and sym_buffer.mma_type in _W4_FORMATS
     if not sym_buffer.m2_projected and sym_buffer.mma_type in _W2_FORMATS:
         if (sym_buffer.mma_type != MXFP2_W2A8 or w2_variant not in ('auto', 'paired', 'mul4', 'twice4', *_ZIP_VARIANTS) or
                 w2_return_burst or low_latency is not True or y.size(0) > 4096 or
@@ -382,13 +408,28 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
             raise ValueError('Regular W2 requires MXFP2, paired/mul4/twice4/zip4/zipi/zipflow, SwiGLU, M<=4096 and explicit low_latency=True')
         if w2_variant == 'auto':
             w2_variant = 'paired'
+    elif six:
+        ranks = sym_buffer.group.size()
+        if (sym_buffer.shared_w8a8 or low_latency is not True or w2_return_burst or
+                ranks not in (1, 8) or sym_buffer.num_experts != ranks * 20 or sym_buffer.num_shared_experts != 1 or
+                sym_buffer.hidden != 5120 or sym_buffer.intermediate_hidden != 1536 or sym_buffer.num_topk != 8 or
+                y.size(0) > 8 or y.dtype != torch.bfloat16 or rms_weight is not None or
+                (sym_buffer.activation if activation is None else activation) != 'swiglu'):
+            raise ValueError("six requires regular W4A8 SwiGLU, EP1/8, H=5120, I=1536, Top-8, M<=8, "
+                             "one W8 shared expert, low_latency=True and BF16 output without RMSNorm or burst")
+        for pair in (l1_weights, l2_weights):
+            if not pair or pair[0].ndim != 5 or pair[0].shape[-2:] != (BLOCK_N, 32) or pair[0].dtype != torch.int8:
+                raise ValueError("six requires both routed layers packed with w2_variant='six'")
     else:
         w2_variant = _select_w2_variant(sym_buffer.mma_type, y.size(0), w2_variant, w2_return_burst, sym_buffer.model_hidden)
-    if w2_variant not in _W2_VARIANTS or (w2_variant != 'base' and
+    if w2_variant not in _W2_VARIANTS or (not six and w2_variant != 'base' and
                                           (sym_buffer.mma_type not in _W2_FORMATS or w2_return_burst)):
         raise ValueError('Choose one valid W2 decode variant, independently of burst')
     if sym_buffer.mma_type in _W2_FORMATS:
         _check_w2_layout(w2_variant, l1_weights, l2_weights)
+    elif sym_buffer.mma_type in _W4_FORMATS and not six:
+        if any(pair and pair[0].ndim == 5 for pair in (l1_weights, l2_weights)):
+            raise ValueError("Native six-lane W4 weights require w2_variant='six'")
     return _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,

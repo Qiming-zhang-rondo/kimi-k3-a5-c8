@@ -52,7 +52,8 @@ def inputs(rank, size, seed, pattern):
 
 def make_op(dg, name, buf, routed, shared, x, ids, gates, w2_variant=VARIANT['w2'], fused=False):
     m = x.size(0)
-    variant = w2_variant if name == 'w2' else VARIANT[name]
+    # 'six' uses the ordinary W4A8 buffer and a distinct native E2M1 packing.
+    variant = 'six' if name == 'six' else (w2_variant if name == 'w2' else VARIANT[name])
 
     def op(stats=None):
         if m and fused:

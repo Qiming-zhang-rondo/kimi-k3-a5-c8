@@ -8,6 +8,7 @@
 #include <deep_gemm/scheduler/mega_moe.hpp>
 #include <deep_gemm/simd/mega_moe.hpp>
 #include <deep_gemm/simd/w2_decode.hpp>
+#include <deep_gemm/simd/six.hpp>
 
 #include <c_api/asc_simd.h>
 #include <c_api/cache_ctrl/cache_ctrl.h>
@@ -51,8 +52,8 @@ constexpr PipeEvent<PIPE_M, PIPE_MTE1> kL0Empty{0};
 
 // Shared B uses A's ready/free credits on the same pipes.
 constexpr uint32_t kNumL1AStages = 3, kNumL1BStages = kNumL1AStages;
-constexpr PipeEvent<PIPE_MTE2, PIPE_MTE1> kL1AFull{0}, kSFFull{kNumL1AStages};
-constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kL1AEmpty{0}, kSFEmpty{kNumL1AStages};
+constexpr PipeEvent<PIPE_MTE2, PIPE_MTE1> kL1AFull{0};
+constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kL1AEmpty{0};
 // AIC/AIV0 L1B: MTE3 -> MTE1 full, MTE1 -> MTE3 empty, flags 0–2
 constexpr IntraBlockEvent<0> kL1BFull{0}, kL1BEmpty{0};
 
@@ -916,15 +917,22 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kProgressShards = comm::kActiveProgressShards<kBalanceDecodeRows || W2Policy<kW2Variant>::sparse_regular>;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
-    constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(BLOCK_M, BLOCK_K, 0);
-    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, l1a.offset(kNumL1AStages));
-    // Two stages fit 64 scale pairs each. This covers the shared expert's
-    // entire K=3072 (48 pairs) with one load per operand instead of two.
     using Policy = W2Policy<kW2Variant>;
-    constexpr uint32_t kNumSFStages = (Policy::two_sf or kSplitM2Epilogue<kWorkspace, kLowLatency>) ? 2 : 4;
-    static_assert(kNumL1AStages + kNumSFStages <= 8);
-    constexpr uint32_t kNumSFPairsPerChunk = (L1SizeBytes - l1b.offset(kNumL1BStages)) / (kNumSFStages * (BLOCK_M + BLOCK_N) * sizeof(int16_t));
-    constexpr l1_ptr<int16_t> l1_sfa(BLOCK_M, kNumSFPairsPerChunk, l1b.offset(kNumL1BStages));
+    // In Decode, at most 48 rows of 256 bytes each feed the six-lane
+    // pipeline. The smaller A slots free space for two more B tiles.
+    constexpr uint32_t kStages = Policy::six_lane ? 5 : kNumL1AStages;
+    constexpr PipeEvent<PIPE_MTE2, PIPE_MTE1> kSFFull{kStages};
+    constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kSFEmpty{kStages};
+    constexpr uint32_t kARows = Policy::six_lane ? six::kFixRows : BLOCK_M;
+    constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(kARows, BLOCK_K, 0);
+    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, l1a.offset(kStages));
+    constexpr uint32_t kNumSFStages = (Policy::six_lane or Policy::two_sf or kSplitM2Epilogue<kWorkspace, kLowLatency>) ? 2 : 4;
+    static_assert(kStages + kNumSFStages <= 8);
+    // Six lanes consume at most 48 A rows per FIX. Reducing the SFA stride
+    // leaves room for all 80 K64 pairs in each of two scale buffers.
+    constexpr uint32_t kNumSFPairsPerChunk = Policy::six_lane ? 80 :
+        (L1SizeBytes - l1b.offset(kStages)) / (kNumSFStages * (BLOCK_M + BLOCK_N) * sizeof(int16_t));
+    constexpr l1_ptr<int16_t> l1_sfa(kARows, kNumSFPairsPerChunk, l1b.offset(kStages));
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kNumSFPairsPerChunk, l1_sfa.offset(kNumSFStages));
     // Small decode uses the full L0B for a single N256 x K256 FP8 tile.
     constexpr uint32_t kNumL0BStages = kBalanceDecodeRows and not Policy::double_b ? 1 : kNumL0Stages;
@@ -939,7 +947,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
     // The last layer on this buffer predicts shared-weight reuse across decode steps.
     // The tag selects an L2 hint only. All loads use the current weight pointers.
-    const bool check_shared_reuse = kBalanceDecodeRows and kConfig.track_shared_reuse(num_tokens);
+    const bool check_shared_reuse = (kBalanceDecodeRows and kConfig.track_shared_reuse(num_tokens)) or
+                                    (Policy::six_lane and num_tokens > 0 and num_tokens <= six::kBatch);
     const uint64_t shared_weights_tag = check_shared_reuse ?
         reinterpret_cast<uintptr_t>(weights.shared_l1.data) ^ (reinterpret_cast<uintptr_t>(weights.shared_l2.data) >> 7) : 0;
     const bool reuse_shared_weights = num_shared_m_blocks > 1 or
@@ -950,7 +959,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     // Initialize reuse credits
     asc_set_mmad_direction_n();
     notify<PIPE_M, PIPE_MTE1, kNumL0BStages>(kL0Empty);
-    notify<PIPE_MTE1, PIPE_MTE2, kNumL1AStages>(kL1AEmpty);
+    notify<PIPE_MTE1, PIPE_MTE2, kStages>(kL1AEmpty);
     notify<PIPE_MTE1, PIPE_MTE2, kNumSFStages>(kSFEmpty);
 
     sched::LinearTaskState schedule;
@@ -1006,7 +1015,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         const auto task_weights = is_linear1 ? (is_shared ? weights.shared_l1 : weights.l1) : (is_shared ? weights.shared_l2 : weights.l2);
 
         // Hand L1B to AIV0 only for weights supplied by its staging pipeline.
-        const bool direct_weights = kConfig.routed_w8a8 or kDirectRoutedFP4 or (is_shared and (is_linear1 or not kConfig.shared_l2_needs_dequant()));
+        // Six digit rows share one native NZ B tile. The two shared GEMMs
+        // continue to use the ordinary MXFP8 input/weight path.
+        const bool six_routed = Policy::six_lane and not is_shared;
+        const bool direct_weights = Policy::six_lane or kConfig.routed_w8a8 or kDirectRoutedFP4 or (is_shared and (is_linear1 or not kConfig.shared_l2_needs_dequant()));
         if (not direct_weights and not routed_l1b_initialized) {
             l1_stage_idx = 0;
             notify_intra_block<PIPE_MTE1, 0, kNumL1BStages>(kL1BEmpty);
@@ -1021,9 +1033,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             (is_shared ? kWorkspace.shared_l1_acts : kWorkspace.routed.l1_acts) :
             (is_shared ? kWorkspace.shared_l2_acts : kWorkspace.routed.l2_acts);
         const uint64_t input_m_idx = static_cast<uint64_t>(input_block_idx) * BLOCK_M;
-        const bool native_fp4 = (is_linear1 ? kConfig.linear1_fp4 : kConfig.linear2_fp4) and not (is_shared and kConfig.shared_w8a8);
-        const auto input = input_layout.data.get_ptr(buffer, input_m_idx * (num_k / (native_fp4 ? 2 : 1)));
-        const auto input_sf = input_layout.sf.get_ptr(buffer, input_m_idx * num_sf_pairs);
+        const bool native_fp4 = six_routed or ((is_linear1 ? kConfig.linear1_fp4 : kConfig.linear2_fp4) and not (is_shared and kConfig.shared_w8a8));
+        const auto input_base = input_layout.data.get_ptr(buffer, input_m_idx * (num_k / (native_fp4 and !six_routed ? 2 : 1)));
+        const auto scale_base = six_routed ? reinterpret_cast<__gm__ int16_t*>(input_base + six::kScaleStart * num_k)
+                                           : input_layout.sf.get_ptr(buffer, input_m_idx * num_sf_pairs);
 
         constexpr bool kAssist = kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>;
         const bool to_aiv0 = (kSplitM2Epilogue<kWorkspace, kLowLatency> or kAssist) and
@@ -1035,7 +1048,13 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         const bool compact_a = Policy::compact_a(direct_weights, aligned_valid_m, num_k);
         const bool overlap_b = Policy::overlap and !direct_weights;
         const bool defer_l0b = overlap_b and kNumL0BStages == 1 and kNumL0Stages == 2;
-        const auto compute = [&]<uint32_t MAD_M, bool kNativeFP4 = false, bool kFullN = false>() __aicore__ {
+        const uint32_t task_rows = valid_m;
+        const auto compute = [&]<uint32_t MAD_M, bool kNativeFP4 = false, bool kFullN = false, bool kSix = false>
+                              (uint32_t first_row = 0) __aicore__ {
+            const uint32_t valid_m = kSix ? min(six::kBatch, task_rows - first_row) * six::kDigits : task_rows;
+            const uint32_t aligned_valid_m = aligned(valid_m, FRAC_MN);
+            const auto input = input_base + first_row * six::kDigits * num_k / 2;
+            const auto input_sf = scale_base + first_row * six::kDigits * (is_linear1 ? num_sf_pairs : 1u);
             using operand_t = std::conditional_t<kNativeFP4, float4_e2m1x2_t, float8_e4m3_t>;
             constexpr uint32_t pack = kNativeFP4 ? 2 : 1;
             constexpr uint32_t tile_k = kShortRoutedK ? BLOCK_K : BLOCK_K * pack;
@@ -1053,7 +1072,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 const uint32_t num_chunk_pairs = min(kNumSFPairsPerChunk, num_sf_pairs - sf_pair_idx);
                 // AIV0 publishes fixed-size L1 slots even when a packed tile uses only half a slot.
                 const uint32_t a_slot = compact_a ? 0 : l1_stage_idx;
-                const l1_ptr<operand_t, Major::K> a_stage(compact_a ? aligned_valid_m : BLOCK_M,
+                const l1_ptr<operand_t, Major::K> a_stage(compact_a ? aligned_valid_m : kARows,
                                                          compact_a ? num_k : tile_k, l1a.offset(a_slot));
                 const l1_ptr<operand_t, Major::K> b_stage(BLOCK_N, tile_k, l1b.offset(l1_stage_idx));
 
@@ -1078,7 +1097,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
 
                 // Prefetch independent weights before waiting for activations
-                if (k_idx == 0 and (not is_shared or not is_linear1))
+                if (k_idx == 0 and first_row == 0 and (not is_shared or not is_linear1))
                     comm::wait_for_block<kWorkspace, kProgressShards>(buffer, rank_idx,
                                                      is_linear1 ? layout::kDispatched : layout::kLinear1Ready,
                                                      (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx,
@@ -1101,7 +1120,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                                          valid_m, num_chunk_pairs, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                     } else {
                         copy_gm_to_l1_mx(l1_sfa[sf_stage_idx],
-                                         gm_ptr<int16_t, Major::MN>(BLOCK_M, reinterpret_cast<uintptr_t>(input_sf + sf_pair_idx * BLOCK_M)),
+                                         gm_ptr<int16_t, Major::MN>(kSix ? six::kScaleRows : BLOCK_M,
+                                             reinterpret_cast<uintptr_t>(input_sf + sf_pair_idx * (kSix ? six::kScaleRows : BLOCK_M))),
                                          valid_m, num_chunk_pairs, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                     }
 
@@ -1164,6 +1184,16 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                             comm::wait_for_block<kWorkspace, kProgressShards>(buffer, rank_idx, layout::kCombineSent,
                                                              num_shared_m_blocks + block_end - 1, kNumAICores);
                         }
+                        if constexpr (kSix) {
+                            // FIX to AIV0 for both layers. Never round a digit separately.
+                            const uint32_t slot = (num_issued_gemms + first_row / six::kBatch) % kNumEpilogueStages;
+                            static_assert(MAD_N == BLOCK_N && six::kFixRows * BLOCK_N * sizeof(float) <= ub_accum.size_per_stage());
+                            wait_intra_block<PIPE_FIX, 0>(kLinear1Empty0, slot);
+                            copy_l0c_to_ub(ub_ptr<float>(six::kFixRows, BLOCK_N, ub_accum[slot].addr),
+                                           l0c_mad, valid_m, BLOCK_N, asc_dual_dst_mode::DUAL_DST_DISABLE, 0);
+                            notify_intra_block<PIPE_FIX, 0>(kLinear1Full0, slot);
+                            continue;
+                        }
                         // One epilogue credit covers BLOCK_N columns
                         const uint32_t fix_step_m = is_linear1 ? STORE_BLOCK_M : valid_m;
                         for (uint32_t m_idx_in_block = 0; m_idx_in_block < valid_m; m_idx_in_block += fix_step_m) {
@@ -1209,14 +1239,28 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
                 if (!compact_a or k_idx + valid_k == num_k)
                     notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, a_slot);
-                l1_stage_idx = (l1_stage_idx + 1) % kNumL1AStages;
+                l1_stage_idx = (l1_stage_idx + 1) % kStages;
                 if ((sf_pair_idx + tile_k / MX_SF_DIVISOR) % kNumSFPairsPerChunk == 0 or k_idx + valid_k == num_k) {
                     notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
                     sf_stage_idx = (sf_stage_idx + 1) % kNumSFStages;
                 }
             }
         };
-        if (kDirectRoutedFP4 and not is_shared) {
+        if constexpr (Policy::six_lane) {
+            if (six_routed) {
+                // M<=8 per rank, at most 64 rows for a hot EP8 expert. Publish
+                // the first FIX before issuing more than two slots of data.
+                assert(task_rows <= six::kMaxRows);
+                for (uint32_t first = 0; first < task_rows; first += six::kBatch) {
+                    compute.template operator()<128, true, true, true>(first);
+                    if (first == 0)
+                        asc_store_dev(num_issued_gemms_ptr, num_issued_gemms + 1);
+                }
+                ++num_issued_gemms;
+                continue;
+            }
+            compute.template operator()<128>();
+        } else if (kDirectRoutedFP4 and not is_shared) {
             if (valid_m <= 128)
                 compute.template operator()<128, true, true>();
             else
@@ -1303,7 +1347,8 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
 
     // Only the throughput split moves pulls to AIV0 and reclaims AIV1 pull space for returns.
     constexpr bool kSplitEpilogue = kSplitM2Epilogue<kWorkspace, kLowLatency>;
-    constexpr bool kAssist = kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>;
+    constexpr bool kSix = W2Policy<kW2Variant>::six_lane;
+    constexpr bool kAssist = kSix or kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>;
     constexpr bool kEarlyM2 = kPipelineM2Combine<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type>;
     constexpr uint32_t kOffsetsStart = kEarlyM2 and not kAiv0 ? ub_pull_token.addr : ub_pull_sf.offset(kNumPullStages);
     constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(kOffsetsStart, kNumUBAlignmentBytes));
@@ -1321,12 +1366,21 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
     constexpr bool kCanLookup = (kSplitEpilogue or W2Policy<kW2Variant>::activation_table) and kSiTUGLU;
     // Decode reserves 69 KiB for the two tables below the ready sentinel.
     // Early reduction also needs a 36 KiB Top-12 row, leaving seven return slots.
-    constexpr uint32_t kDecodePushStages = W2Policy<kW2Variant>::push8 ? 8u : kDecodeLookup ? 16u :
+    constexpr uint32_t kDecodePushStages = kSix ? 4u : W2Policy<kW2Variant>::push8 ? 8u : kDecodeLookup ? 16u :
         (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages);
     constexpr uint32_t num_push_stages = kLowLatency ? kDecodePushStages :
         (kEarlyM2 ? 7u : (kSplitEpilogue ? 8u : kNumPushStagesWithEarlyReduce));
     // AIV0 never pushes rows, so its unused push area can hold the lookup table.
     constexpr uint32_t kTableStart = kEarlyM2 and kAiv0 ? ub_push_token.addr : ub_push_token.offset(num_push_stages);
+    constexpr ub_ptr<uint8_t> six_lut(1, six::kTableBytes, aligned(kTableStart, 256));
+    constexpr ub_ptr<uint8_t> six_pull(six::kDigits, kConfig.hidden / 2, six_lut.offset(1));
+    static_assert(!kSix || six_pull.offset(kNumPullStages) <= ub_ready_sentinel.addr);
+    constexpr PipeEvent<PIPE_MTE2, PIPE_V> six_input{2};
+    constexpr PipeEvent<PIPE_V, PIPE_MTE3> six_ready{1};
+    if constexpr (kSix) {
+        six::init_lut<0>(six_lut.template ptr<uint64_t>());
+        asc_sync_data_barrier(DSB_UB);
+    }
     constexpr ub_ptr<float> ub_table(1, 2 * kActSize, aligned(kTableStart, 256));
     constexpr ub_ptr<bfloat16_t> ub_early(kConfig.num_topk, kConfig.hidden, ub_table.offset(1));
     static_assert(not kEarlyM2 or ub_early.offset(1) <= UBSizeBytes);
@@ -1377,8 +1431,9 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
     }
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
         const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % kProgressShards, kWorkspace.num_max_progress_blocks));
-        // FIX has retired; only the other stages need to follow MTE3 stores.
-        if (stage == layout::kLinear2Ready) {
+        // Only direct FIX output can use scalar publication. AIV0 folds
+        // the six routed results and must retire its MTE3 store first.
+        if (stage == layout::kLinear2Ready and (!kSix or !kAiv0)) {
             asc_atomic_add(progress, uint32_t{1});
             return;
         }
@@ -1510,16 +1565,36 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
                           kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
                           1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
                           kBypassInputCache ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-            notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
-
-            // Stage routed inputs
-            wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
-            copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kInputRowBytes),
-                          ub_pull_token[stage_idx].ptr(), 1, kInputRowBytes,
-                          kInputRowBytes, kWriteThroughShare);
-            copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
-                          ub_pull_sf[stage_idx].ptr(), 1, kConfig.num_input_sf_pairs,
-                          kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+            if constexpr (kSix) {
+                // Keep peer traffic at one MXFP8 row. Split exactly once per
+                // received row, before the twelve FC1 column tiles fan out.
+                assert(m_idx_in_block < six::kMaxRows);
+                notify<PIPE_MTE2, PIPE_V>(six_input, stage_idx);
+                wait<PIPE_MTE2, PIPE_V>(six_input, stage_idx);
+                six::split<5120>(ub_pull_token[stage_idx].template ptr<uint8_t>(), six_pull[stage_idx].ptr(),
+                                 six_lut.ptr(), 1);
+                notify<PIPE_V, PIPE_MTE3>(six_ready, stage_idx);
+                wait<PIPE_V, PIPE_MTE3>(six_ready, stage_idx);
+                const auto block = kWorkspace.routed.l1_acts.data.template get_ptr<uint8_t>(
+                    buffer, (ring_m_idx - m_idx_in_block) * kInputRowBytes);
+                const uint32_t digit_row = m_idx_in_block * six::kDigits;
+                auto sf = reinterpret_cast<__gm__ int16_t*>(block + six::kScaleStart * kInputRowBytes);
+                copy_ub_to_gm(block + digit_row * (kInputRowBytes / 2), six_pull[stage_idx].ptr(),
+                              1, 3 * kInputRowBytes, 3 * kInputRowBytes, kWriteThroughShare);
+                constexpr uint32_t pairs = kConfig.num_input_sf_pairs;
+                copy_ub_to_gm<six::kDigits>(sf + digit_row * pairs, ub_pull_sf[stage_idx],
+                                            1, pairs, pairs * sizeof(int16_t), kWriteThroughShare,
+                                            pairs * sizeof(int16_t), 0);
+            } else {
+                notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+                wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kInputRowBytes),
+                              ub_pull_token[stage_idx].ptr(), 1, kInputRowBytes,
+                              kInputRowBytes, kWriteThroughShare);
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
+                              ub_pull_sf[stage_idx].ptr(), 1, kConfig.num_input_sf_pairs,
+                              kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+            }
             notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
 
             const uint64_t combine_m_idx = kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
@@ -1555,6 +1630,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
         uint32_t num_completed_gemms = 0;  // Advanced by epilogue, paired with num_issued_gemms
     };
     EpilogueState epi{};
+    sched::ExpertCursor<kWorkspace, kLowLatency, kBalanceDecodeRows> six_fc2_cursor{};
     struct DirectState {
         sched::ExpertCursor<kWorkspace, kLowLatency, kBalanceDecodeRows> cursors[2]{};
         bool staged = false, active = false;
@@ -1653,14 +1729,70 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, const layout::W
         const uint32_t pool_block_idx = epi.task_idx / num_n_blocks;
         if constexpr (kSplitEpilogue or kAssist) {
             // Only the owner consumes FIX events and publishes block progress.
-            if (kAiv0 != aiv0_owns_gemm<kAssist>(is_linear1, is_shared, epi.schedule)) {
+            if (kAiv0 != (kSix ? !is_shared : aiv0_owns_gemm<kAssist>(is_linear1, is_shared, epi.schedule))) {
                 ++epi.num_completed_gemms;
                 epi.phase = sched::BlockPhase::kNone;
                 return;
             }
         }
 
-        if (not is_linear1) {
+        if constexpr (kSix && kAiv0) {
+            // AIV0 owns the two routed epilogues. AIV1 can keep pulling
+            // and returning tokens while AIV0 waits for the next FIX slot.
+            if (epi.m_idx_in_block == 0)
+                epi.valid_m = is_linear1 ? epi.expert.advance_to(buffer, pool_block_idx)
+                                         : six_fc2_cursor.advance_to(buffer, pool_block_idx);
+            const uint32_t begin = epi.m_idx_in_block;
+            const uint32_t rows = min(six::kBatch, epi.valid_m - begin);
+            const uint32_t slot = (epi.num_completed_gemms + begin / six::kBatch) % kNumEpilogueStages;
+            const uint32_t col = epi.task_idx % num_n_blocks;
+            const uint64_t base = kConfig.get_ring_m_idx(pool_block_idx);
+            if (is_linear1) {
+                wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+                copy_gm_to_ub(ub_route_weights.ptr(), kWorkspace.routed.topk_weights.get_ptr(
+                    buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + begin),
+                    1, rows, rows * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                notify<PIPE_MTE2, PIPE_V>(kTopkFull);
+            }
+            wait_intra_block<PIPE_V, 0>(kLinear1Full0, slot);
+            const uint32_t off = ub_accum[slot].addr;
+            const ub_ptr<bfloat16_t> merged(six::kBatch, BLOCK_N, off + six::kReduced);
+            six::fold(ub_accum[slot].template ptr<float>(), merged.ptr(), rows);
+            if (is_linear1) {
+                wait<PIPE_MTE2, PIPE_V>(kTopkFull);
+                // Reuse the consumed FIX rows for FP8, keeping the BF16
+                // source and the six packed rows in separate slot regions.
+                auto q = ub_accum[slot].template ptr<float8_e4m3_t>();
+                vf_swiglu_quant<true, STORE_BLOCK_M>(
+                    merged.ptr(), q, ub_output_sf[slot].ptr(), ub_route_weights.ptr(),
+                    rows, activation_clamp, gate_beta, up_beta, nullptr);
+                notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+                six::repeat_scales(ub_output_sf[slot].template ptr<uint16_t>());
+                constexpr uint32_t cols = kConfig.intermediate_hidden;
+                constexpr uint32_t stripe = BLOCK_N / 4;
+                const ub_ptr<uint8_t> packed(six::kFixRows, stripe, off + six::kQuantized);
+                six::split<128>(ub_accum[slot].template ptr<uint8_t>(), packed.ptr(), six_lut.ptr(), rows);
+                notify<PIPE_V, PIPE_MTE3>(kQuantFull);
+                wait<PIPE_V, PIPE_MTE3>(kQuantFull);
+                auto block = kWorkspace.routed.l2_acts.data.template get_ptr<uint8_t>(buffer, base * cols);
+                auto sf = reinterpret_cast<__gm__ int16_t*>(block + six::kScaleStart * cols);
+                copy_ub_to_gm(block + begin * six::kDigits * (cols / 2) + col * stripe,
+                              packed, rows * six::kDigits, stripe, cols / 2, kWriteThroughShare);
+                copy_ub_to_gm(sf + col * kNumOutputSFPairs * six::kScaleRows + begin * six::kDigits,
+                              ub_output_sf[slot], kNumOutputSFPairs, rows * six::kDigits,
+                              six::kScaleRows * sizeof(int16_t), kWriteThroughShare);
+            } else {
+                notify<PIPE_V, PIPE_MTE3>(kQuantFull);
+                wait<PIPE_V, PIPE_MTE3>(kQuantFull);
+                copy_ub_to_gm(routed_output + (base + begin) * kConfig.hidden + col * BLOCK_N,
+                              merged, rows, BLOCK_N, kConfig.hidden * sizeof(bfloat16_t), kWriteThroughShare);
+            }
+            notify_intra_block<PIPE_MTE3, 0>(kLinear1Empty0, slot);
+            epi.m_idx_in_block += rows;
+            if (epi.m_idx_in_block < epi.valid_m)
+                return;
+            epi.m_idx_in_block = 0;
+        } else if (not is_linear1) {
             // Wait for Linear2 stores and return FIX credit
             wait_intra_block<PIPE_S, 1>(kLinear2Full, epi.num_completed_gemms % kNumEpilogueStages);
             notify_intra_block<PIPE_S, 1>(kLinear2Empty, epi.num_completed_gemms % kNumEpilogueStages);
@@ -2107,13 +2239,18 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr bool kRoutedW2A8 = kW2Lut != 0;
     static_assert(!kRoutedW2A8 or kW2Lut == layout::kMxFp2Lut or kW2Lut == layout::kInt2Lut);
     static_assert(not kW2ReturnBurst or kRoutedW2A8);
-    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 43));
+    constexpr bool kSix = W2Policy<kW2Variant>::six_lane;
+    static_assert(kW2Variant == 0 or (kRoutedW2A8 and kW2Variant <= 43) or kSix);
+    static_assert(!kSix || (kLowLatency && (kNumRanks == 1 || kNumRanks == 8) && kNumExperts == kNumRanks * 20 &&
+        kNumSharedExperts == 1 && kNumTopk == 8 && kHidden == 5120 && kIntermediateHidden == 1536 &&
+        !kSiTUGLU && !kM2Projected && !kW2Lut && !kLinear1FP4 && !kLinear2FP4 && !kRoutedW8A8 && !kSharedW8A8 &&
+        !kShortRoutedK && !kDirectRoutedFP4 && !kBalanceDecodeRows && !kPeerReturn && !kRMSNorm));
     constexpr bool kRegularW2 = not kM2Projected and kHidden == 5120 and kNumTopk == 8 and
         (kNumRanks == 1 or kNumRanks == 8) and kNumExperts == kNumRanks * 20 and
         not kSiTUGLU and kW2Lut == layout::kMxFp2Lut and
         (kW2Variant == 27 or kW2Variant == 32 or kW2Variant == 33 or kW2Variant >= 41) and
         not kW2ReturnBurst and not kPeerReturn;
-    static_assert(kW2Variant < 41 or kRegularW2);
+    static_assert(kW2Variant < 41 or kRegularW2 or kSix);
     constexpr bool kProjectedW2 = kM2Projected and kNumRanks == 8 and kHidden == 1536 and kNumExperts == 512 and kNumTopk == 12;
     static_assert(not kRoutedW2A8 or ((kProjectedW2 or kRegularW2) and kLowLatency and
                   kNumSharedExperts == 1 and kIntermediateHidden == 1536 and
@@ -2175,7 +2312,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         notify<PIPE_MTE3, PIPE_MTE2, kNumReduceStages>(kReduceEmpty);
     }
 
-    // AIV0: metadata, then M2 Linear1 (also dispatch in throughput mode) or routed weight unpacking
+    // AIV0: metadata, then the routed six-lane epilogue, M2 Linear1
+    // (also dispatch in throughput mode), or routed weight unpacking.
     if (subblock_idx == 0) {
         notify<PIPE_V, PIPE_S>(kMetadataDone);
         wait<PIPE_V, PIPE_S>(kMetadataDone);
@@ -2189,7 +2327,11 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                       kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>)
             aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, true>(
                 buffer, weights, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
-        if constexpr (W2Policy<kW2Variant>::split) {
+        if constexpr (kSix) {
+            aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows,
+                              kPeerReturn, true, false, kW2Variant>(
+                buffer, weights, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
+        } else if constexpr (W2Policy<kW2Variant>::split) {
             static_assert(kRoutedW2A8 && kLowLatency && kBalanceDecodeRows && kModelHidden == 5120 &&
                           kW2Lut == layout::kMxFp2Lut && !kOverlapSharedDispatch && !kLinear1FP4);
             aiv0_w2_split_pipeline<kWorkspace, kBalanceDecodeRows, W2Policy<kW2Variant>::front_waves>(
