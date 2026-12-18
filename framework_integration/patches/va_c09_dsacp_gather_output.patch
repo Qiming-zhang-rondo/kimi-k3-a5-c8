@@ -1,0 +1,32 @@
+diff --git a/vllm_ascend/attention/context_parallel/sfa_cp.py b/vllm_ascend/attention/context_parallel/sfa_cp.py
+--- a/vllm_ascend/attention/context_parallel/sfa_cp.py
++++ b/vllm_ascend/attention/context_parallel/sfa_cp.py
+@@ -880,7 +880,27 @@
+                     if local_end > local_start:
+                         output[local_start:local_end] = local_output[: local_end - local_start]
+                 else:
+-                    full_output = tp_group.all_gather(local_output.contiguous(), dim=0)
++                    local_output = local_output.contiguous()
++                    gathered_shape = (
++                        tp_group.world_size * local_output.shape[0],
++                        *local_output.shape[1:],
++                    )
++                    kv_transfer = self.vllm_config.kv_transfer_config
++                    if (
++                        self.vllm_config.model_config.enforce_eager
++                        and kv_transfer is not None
++                        and kv_transfer.is_kv_producer
++                        and tp_group.world_size > 1
++                        and output.shape == gathered_shape
++                        and output.is_contiguous()
++                        and output.dtype == local_output.dtype
++                        and output.device == local_output.device
++                    ):
++                        # When there are no extra TP padding rows to trim, the
++                        # replica can receive directly into the caller's output.
++                        all_gather_async(local_output, tp_group, output=output, async_op=False)
++                        return output
++                    full_output = tp_group.all_gather(local_output, dim=0)
+                     if full_output.shape[0] < output.shape[0] or full_output.shape[1:] != output.shape[1:]:
+                         raise RuntimeError(
+                             "SFA DSA-CP gathered output does not match the replicated "

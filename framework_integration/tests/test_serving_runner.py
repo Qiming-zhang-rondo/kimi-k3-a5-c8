@@ -8,6 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sfa_recent128 import serving_runner
 from sfa_recent128.serving_state import ServingState
+from test_prefix_transport import fixture as prefix_fixture
 from test_serving_state_lifecycle import HostTorch, Tensor
 
 
@@ -59,6 +60,9 @@ class ServingRunnerTests(unittest.TestCase):
 
             def execute_model(runner, scheduler_output, *args, **kwargs):
                 events.append(("execute_original", scheduler_output))
+                failure = getattr(runner, "execute_failure", None)
+                if failure is not None:
+                    raise failure
                 return "original-execute-result"
 
         self.runner_class, self.builder_class = Runner, Builder
@@ -123,6 +127,38 @@ class ServingRunnerTests(unittest.TestCase):
         off, original_spec = self.runner._build_attention_metadata(2, 2, 4)
         self.assertFalse(hasattr(off, "recent128_state"))
         self.assertEqual(original_spec, "original-spec-result")
+
+    def test_runner_failure_aborts_only_queued_prefix_work_for_the_active_child(self):
+        from sfa_recent128 import pd_mooncake
+
+        _, connector, _, _ = prefix_fixture()
+        worker = connector._recent128_prefix_worker
+        group = SimpleNamespace(_connectors=[object(), connector])
+        unrelated = SimpleNamespace(recent128_prefix_ops=("unrelated",))
+        own = SimpleNamespace(recent128_prefix_ops=("own",))
+        scheduled = SimpleNamespace(
+            kv_connector_metadata=SimpleNamespace(metadata=(unrelated, own)))
+        self.vc.kv_transfer_config = SimpleNamespace()
+        self.vc.additional_config["sfa_recent128"]["prefix_cache_slots"] = 2
+        failure = RuntimeError("Synthetic forward failure")
+        self.runner.execute_failure = failure
+        transfer = SimpleNamespace(get_kv_transfer_group=lambda: group)
+        with (patch.dict(sys.modules, {"vllm.distributed.kv_transfer": transfer}),
+              patch.object(pd_mooncake, "pin_finished_tails")):
+            with self.assertRaises(RuntimeError) as caught:
+                self.runner.execute_model(scheduled)
+            self.assertIs(caught.exception, failure)
+            self.assertEqual(worker.calls, [("begin", ("own",)), "abort"])
+            with (patch.object(worker, "abort_step", side_effect=ValueError("cleanup failed")),
+                  self.assertLogs(serving_runner.__name__, level="ERROR") as logs):
+                with self.assertRaises(RuntimeError) as caught:
+                    self.runner.execute_model(scheduled)
+                self.assertIs(caught.exception, failure)
+                self.assertIn("cleanup failed", logs.output[0])
+            self.runner.execute_failure = None
+            self.assertEqual(self.runner.execute_model(scheduled), "original-execute-result")
+            self.assertEqual(worker.calls, [("begin", ("own",)), "abort",
+                                            ("begin", ("own",)), ("begin", ("own",))])
 
 
 if __name__ == "__main__":

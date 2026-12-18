@@ -41,6 +41,9 @@ class FakePrefixWorker:
     def begin_step(self, ops):
         self.calls.append(("begin",ops))
 
+    def abort_step(self):
+        self.calls.append("abort")
+
     def capture_after_producers(self):
         self.calls.append("capture")
 

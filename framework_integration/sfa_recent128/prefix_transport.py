@@ -90,6 +90,14 @@ def begin_prefix_step(group, metadata):
             worker.begin_step(ops)
 
 
+def abort_prefix_step(group, metadata):
+    """Cancel queued plans without polling or touching submitted device copies."""
+    for connector, _ in iter_legacy_connectors(group, metadata):
+        worker = getattr(connector, "_recent128_prefix_worker", None)
+        if worker is not None:
+            worker.abort_step()
+
+
 class _Events:
     def __init__(self, events):
         self.events = events
@@ -129,7 +137,7 @@ def install_prefix_hooks(module=None, *, worker_class=None):
     _require(all(callable(value) for value in originals.values()), "native facade lifecycle interface differs")
     _require(callable(getattr(module, "get_pp_group", None)), "actual PP group accessor missing")
     _require(all(callable(getattr(worker_class, name, None)) for name in
-        ("begin_step", "capture_after_producers", "poll", "source_release_event")),
+        ("begin_step", "abort_step", "capture_after_producers", "poll", "source_release_event")),
         "prefix worker lifecycle interface differs")
 
     def ensure(connector):

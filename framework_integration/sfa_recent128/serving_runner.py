@@ -11,6 +11,7 @@ from functools import wraps
 import importlib
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -23,6 +24,7 @@ from .scheduler_lifecycle import observe_scheduler_step, describe_requests
 _ACTIVE = ContextVar("recent128_runner_build", default=None)
 _DUMMY = ContextVar("recent128_runner_dummy", default=False)
 _LAST = {}
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -173,19 +175,25 @@ def install_runner_hooks(runner_class=None, builder_class=None):
         @wraps(execute)
         def execute_model(runner, scheduler_output, *args, **kwargs):
             config = _selected(runner.vllm_config)
-            if config is not None:
-                state = get_state(runner.vllm_config, config, runner.device)
-                if getattr(runner.vllm_config, "kv_transfer_config", None) is not None:
+            if config is None:
+                return execute(runner, scheduler_output, *args, **kwargs)
+            state = get_state(runner.vllm_config, config, runner.device)
+            transfer = getattr(runner.vllm_config, "kv_transfer_config", None) is not None
+            prefix_started = False
+            try:
+                if transfer:
                     from vllm.distributed.kv_transfer import get_kv_transfer_group
                     from .pd_mooncake import pin_finished_tails
                     group = get_kv_transfer_group()
+                    metadata = getattr(scheduler_output, "kv_connector_metadata", None)
                     if config.prefix_cache_slots:
-                        from .prefix_transport import begin_prefix_step
-                        begin_prefix_step(group, getattr(scheduler_output, "kv_connector_metadata", None))
-                    pin_finished_tails(group, getattr(scheduler_output, "kv_connector_metadata", None))
+                        from .prefix_transport import begin_prefix_step, abort_prefix_step
+                        begin_prefix_step(group, metadata)
+                        prefix_started = True
+                    pin_finished_tails(group, metadata)
                 for request_id in getattr(scheduler_output, "finished_req_ids", ()):
                     completion = None
-                    if config.prefix_cache_slots and getattr(runner.vllm_config, "kv_transfer_config", None) is not None:
+                    if prefix_started:
                         from .prefix_transport import prefix_source_release_event
                         completion = prefix_source_release_event(group, request_id)
                     state.release_request(request_id, completion=completion)
@@ -194,7 +202,14 @@ def install_runner_hooks(runner_class=None, builder_class=None):
                 # Nonzero births still require real prefix/PD BF16 delivery.
                 runner._recent128_scheduler_observation = observe_scheduler_step(
                     state, scheduler_output, runner=runner)
-            return execute(runner, scheduler_output, *args, **kwargs)
+                return execute(runner, scheduler_output, *args, **kwargs)
+            except Exception:
+                if prefix_started:
+                    try:
+                        abort_prefix_step(group, metadata)
+                    except Exception:
+                        _LOGGER.exception("Recent128 prefix abort failed after runner error")
+                raise
 
         runner_class._build_attention_metadata = build
         runner_class.execute_model = execute_model
