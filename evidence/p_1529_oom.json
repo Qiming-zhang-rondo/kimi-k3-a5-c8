@@ -1,0 +1,41 @@
+{
+  "title": "P relaunch 15:29: OOM at first MoE weight allocation with world_size=1/uniproc executor; 89.09 GiB already allocated before weights",
+  "date": "2026-12-18",
+  "note": "Reported by operator; raw log excerpt supplied by the operator from /home/z00957521/logs/server_p.log. Config applied on P matches Codex 19a4429 (max_query_chunk=1024, --long-prefill-token-threshold 1024, max-num-batched-tokens=32000).",
+
+  "raw_log_facts_15_29": {
+    "startup_args_accepted": "KernelConfig(... moe_backend='auto', sparse_indexer_topk_backend='auto' ...) printed normally; CompilationConfig printed normally with max_cudagraph_capture_size=512",
+    "warning_cudagraph": "WARNING 12-18 15:29:54 (utils.py:1344) The max_cudagraph_capture_size (512) is smaller than the potential max tokens required for decode (1024). This may lead to suboptimal performance ... issue #8240",
+    "warning_triton": "WARNING 12-18 15:29:52 (patch_triton.py:332) NPU Triton causal_conv1d_update is unavailable (cannot import name 'causal_conv1d_update_npu' from vllm_ascend.ops.triton.mamba.causal_conv1d); falling back to the PyTorch implementation, which syncs per request and therefore stalls ACL graph capture at decode-FULL.",
+    "parallel_state": "INFO 12-18 15:29:53 (parallel_state.py:1827) world_size=1 rank=0 local_rank=0 distributed_init_method=file:///tmp/vllm_dist_... backend=hccl",
+    "rank_assignment": "INFO 12-18 15:29:53 (parallel_state.py:2267) rank 0 in world size 1 is assigned as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A",
+    "model_load_start": "INFO 12-18 15:29:54 (model_runner_v1.py:4389) Starting to load model /data/models/GLM-5.3-w4a4c4-mxfp4-0902...",
+    "quant": "INFO 12-18 15:29:55 (modelslim_config.py:337) Using the vLLM Ascend modelslim Quantization now!",
+    "crash": "ERROR 12-18 15:29:58 EngineCore failed to start -> executor_class(vllm_config) -> vllm/v1/executor/uniproc_executor.py:74 in _init_executor -> self.driver_worker.load_model() -> get_model -> initialize_model -> vllm_ascend/models/deepseek_mtp.py:238 -> patch_deepseek_v2 -> make_layers -> DeepseekV2MoE -> FusedMoEFactory -> vllm_ascend/ops/fused_moe/routed_experts.py:419 -> quant_method.create_weights -> vllm_ascend/quantization/methods/w4a4/w4a4_mxfp4.py:234 get_weight -> torch.empty(w13_weight) -> torch.OutOfMemoryError",
+    "oom_numbers": "torch.OutOfMemoryError: NPU out of memory. Tried to allocate 3.00 GiB (NPU 0; 91.75 GiB total capacity; 89.09 GiB already allocated; 89.09 GiB current active; 1.64 GiB free; 89.10 GiB reserved in total by PyTorch)",
+    "aftermath": "INFO 12-18 15:29:58 [shutdown] Process manager: send sigterm to process EngineCore"
+  },
+
+  "anomalies_worth_review": [
+    "world_size=1, uniproc_executor and TP rank 0 in this attempt, whereas the earlier working launch on the same node logged 8 distinct Worker_TP0..TP7 processes. Either this attempt did not carry the TP8 arguments (arg list mangled or launched through a path that defaults TP=1), or the DP/TP resolution differs from the earlier run. This is the single most important difference between the working 14:26 launch and this 15:29 failure.",
+    "89.09 GiB is reported already allocated before the first MoE w13_weight tensor is created. With TP=1 the full checkpoint (about 390 GB) cannot be resident at that point, and with TP=8 weights are loaded after create_weights. So 89.09 GiB must be held by something other than the tensors this process has created: either residual device memory from the killed earlier processes (kill -9 does not always release NPU memory until the container is restarted), or a second live instance, or the colocated vllm_benchmark container on the same node.",
+    "The byte-identical figures 89.09 GiB already allocated / 89.10 GiB reserved / 1.64 GiB free recurred at 15:20:56, 15:26:19 and 15:29:58. A live second instance would produce varying numbers; a fixed residual block produces identical ones. This points at residual device memory rather than a race.",
+    "max_cudagraph_capture_size=512 against decode demand 1024: unrelated to the OOM but the warning indicates the graph capture bound is below the decode token bound; needs a deliberate decision for the reported configuration."
+  ],
+
+  "current_state_reported_by_operator": "P fails at 15:29:58 in under 5 s after 'Starting to load model', i.e. before any weights are read from disk; NPU 0 shows 89.09 GiB claimed by PyTorch in that process's own accounting",
+
+  "evidence_still_needed_before_next_launch": [
+    "pgrep -af 'vllm serve' (inside container and on the host) to capture the full effective argument list of the failing attempt, in particular --tensor-parallel-size / --data-parallel-size / --data-parallel-size-local",
+    "npu-smi info -t proc-mem -i 0..7 while nothing is running, to test the residual hypothesis: if the cards report no Process id yet a launch still fails with ~89 GiB already allocated, the memory is held below the process table and the container needs a device-level release (docker restart of the serving container, not a host reboot)",
+    "docker ps --format '{{.Names}}({{.Status}})' plus npu-smi proc-mem for the colocated vllm_benchmark container on 3009, which was running for hours and may own part of the device memory",
+    "confirmation whether the 15:29 launch went through launch_hot_p.sh (which exports TP_SIZE=8) or run_p_hot128.sh directly (whose start script defaults differ)"
+  ],
+
+  "questions_for_codex": [
+    "Given world_size=1/uniproc in the 15:29 attempt, does VA silently fall back to uniprocess when the argument list is malformed or when a newly inserted flag breaks the continuation, and would that fallback alone explain the failure path (single process materialising MoE weights for the whole model)?",
+    "Is there a recommended, deterministic way to release residual NPU memory after a kill -9 of a failed vLLM run on this stack (container restart vs npu-smi reset vs waiting for the driver), so repeated relaunches do not inherit 89 GiB of stale accounting?",
+    "Did 19a4429 intend --long-prefill-token-threshold to be placed adjacent to --max-num-batched-tokens as we did, or is there a preferred wrapper (mxllm_serve.py --query-limit 1024) that avoids editing the shell argument list by hand?",
+    "Should max_cudagraph_capture_size be raised to at least 1024 for this deployment, given the decode-demand warning?"
+  ]
+}
