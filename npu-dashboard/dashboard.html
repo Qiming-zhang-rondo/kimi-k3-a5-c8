@@ -1,0 +1,587 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>昇腾 NPU 资源监控</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f7f6;
+      --panel: #ffffff;
+      --text: #172521;
+      --muted: #687771;
+      --line: #dfe7e3;
+      --green: #167454;
+      --green-soft: #e8f5ef;
+      --blue: #2563a9;
+      --blue-soft: #eaf2fb;
+      --amber: #a85d08;
+      --amber-soft: #fff3e2;
+      --red: #b43b3b;
+      --red-soft: #fff0ef;
+      --shadow: 0 5px 20px rgb(29 54 45 / 5%);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-size: 14px; }
+    button, input, select { font: inherit; }
+    button, select, input { outline-offset: 3px; }
+    .page { width: min(1680px, 100%); margin: 0 auto; padding: 24px 28px 36px; }
+    .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 18px; }
+    h1 { margin: 0 0 6px; font-size: 25px; line-height: 1.25; letter-spacing: -.4px; }
+    .subtitle { color: var(--muted); margin: 0; font-size: 13px; }
+    .top-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+    .connection { display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--muted); font-size: 13px; }
+    .connection::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #95a19c; }
+    .connection.online { color: var(--green); border-color: #c8e2d6; background: var(--green-soft); }
+    .connection.online::before { background: #20956d; box-shadow: 0 0 0 3px rgb(32 149 109 / 12%); }
+    .connection.offline { color: var(--red); border-color: #edcfcb; background: var(--red-soft); }
+    .connection.offline::before { background: var(--red); }
+    .connection.stale { color: var(--amber); border-color: #efd9b8; background: var(--amber-soft); }
+    .connection.stale::before { background: var(--amber); }
+    .refresh-button, .clear-button { border: 1px solid #cddad4; border-radius: 8px; background: var(--panel); color: #29443a; padding: 7px 13px; cursor: pointer; }
+    .refresh-button:hover, .clear-button:hover { background: #edf4f0; border-color: #aebfb6; }
+    button:disabled { cursor: not-allowed; opacity: .55; }
+    .notice { display: flex; align-items: flex-start; gap: 10px; border: 1px solid #ecd6ad; border-left: 4px solid #d28b28; background: #fff9ed; color: #704913; padding: 11px 14px; border-radius: 9px; line-height: 1.55; margin-bottom: 16px; }
+    .notice strong { white-space: nowrap; }
+    .summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .metric { background: var(--panel); border: 1px solid var(--line); border-radius: 11px; padding: 14px 16px; box-shadow: var(--shadow); min-width: 0; }
+    .metric-label { color: var(--muted); font-size: 12px; margin-bottom: 7px; }
+    .metric-value { font-size: 23px; font-weight: 650; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .metric-value small { font-size: 13px; color: var(--muted); font-weight: 500; }
+    .metric-note { color: var(--muted); font-size: 11px; margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel); margin-bottom: 16px; }
+    .search-wrap { position: relative; flex: 1 1 260px; max-width: 460px; }
+    .search-wrap::before { content: "⌕"; position: absolute; left: 12px; top: 5px; color: #74827c; font-size: 22px; pointer-events: none; }
+    .search { width: 100%; border: 1px solid #d4dfda; border-radius: 8px; padding: 8px 11px 8px 35px; color: var(--text); background: #fbfcfc; }
+    .filter { border: 1px solid #d4dfda; border-radius: 8px; padding: 8px 30px 8px 11px; color: #33483f; background: #fbfcfc; }
+    .toolbar-spacer { flex: 1; }
+    .selection-info { color: var(--muted); font-size: 12px; white-space: nowrap; }
+    .clear-button { padding: 6px 10px; font-size: 12px; }
+    .error-banner { margin: 0 0 16px; padding: 11px 14px; border: 1px solid #eccdca; border-radius: 9px; background: var(--red-soft); color: #8d3333; line-height: 1.5; }
+    .group { margin-bottom: 18px; }
+    .group-heading { display: flex; align-items: baseline; gap: 9px; margin: 0 2px 9px; }
+    .group-heading h2 { font-size: 15px; margin: 0; font-weight: 650; }
+    .group-heading span { color: var(--muted); font-size: 12px; }
+    .host-list { display: grid; gap: 10px; }
+    .host { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 11px; padding: 13px 14px 14px; box-shadow: var(--shadow); }
+    .host.selected { border-color: #72aa93; box-shadow: 0 0 0 2px rgb(38 128 91 / 9%); }
+    .host.unavailable { background: #fafbfb; border-style: dashed; }
+    .host-head { display: flex; align-items: center; gap: 11px; flex-wrap: wrap; margin-bottom: 11px; }
+    .host-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+    .host-check:has(input:disabled) { cursor: not-allowed; }
+    .host-check input { width: 15px; height: 15px; margin: 0; accent-color: var(--green); }
+    .host-name { font-weight: 650; font-size: 15px; overflow-wrap: anywhere; }
+    .hostname { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+    .host-badge, .state-badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 3px 8px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+    .host-badge.idle { background: var(--green-soft); color: var(--green); }
+    .host-badge.active { background: var(--blue-soft); color: var(--blue); }
+    .host-badge.warning, .host-badge.offline { background: var(--amber-soft); color: var(--amber); }
+    .host-badge.offline { background: #eef1f0; color: #65716c; }
+    .host-meta { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .host-error { flex-basis: 100%; color: var(--red); background: var(--red-soft); border-radius: 6px; padding: 6px 9px; font-size: 12px; overflow-wrap: anywhere; }
+    .cards { display: grid; grid-template-columns: repeat(8, minmax(92px, 1fr)); gap: 8px; }
+    .npu-card { --heat-rgb: 113 128 121; --heat-alpha: .05; --fill: 0%; position: relative; min-width: 0; border: 1px solid #dce5e0; border-radius: 8px; padding: 9px 10px 8px; background: linear-gradient(145deg, rgb(var(--heat-rgb) / var(--heat-alpha)), #fff 82%); outline-offset: 2px; }
+    .npu-card.state-idle { --heat-rgb: 28 139 96; border-color: #cee2d8; }
+    .npu-card.state-busy { --heat-rgb: 39 111 176; border-color: #ccdceb; }
+    .npu-card.state-warning { --heat-rgb: 201 100 34; border-color: #edcbb2; }
+    .npu-card.state-unknown { --heat-rgb: 113 128 121; border-color: #dfe4e2; background: #f5f7f6; color: #74807b; }
+    .npu-card:hover, .npu-card:focus-visible { z-index: 20; border-color: #8eac9e; }
+    .card-top { display: flex; justify-content: space-between; align-items: center; gap: 4px; margin-bottom: 6px; }
+    .card-id { font-size: 11px; color: var(--muted); font-weight: 650; }
+    .state-badge { padding: 2px 5px; font-size: 9px; background: rgb(255 255 255 / 70%); color: #62716a; }
+    .state-idle .state-badge { color: var(--green); }
+    .state-busy .state-badge { color: var(--blue); }
+    .state-warning .state-badge { color: var(--red); }
+    .util { display: flex; align-items: baseline; gap: 3px; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+    .util strong { font-size: 20px; line-height: 1; font-weight: 680; }
+    .util span { color: var(--muted); font-size: 10px; }
+    .memory { color: #52625b; font-size: 10px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .memory-bar { height: 3px; border-radius: 3px; background: rgb(91 112 102 / 13%); overflow: hidden; margin-top: 7px; }
+    .memory-bar::after { content: ""; display: block; height: 100%; width: var(--fill); background: rgb(var(--heat-rgb) / 65%); }
+    .card-tooltip { position: absolute; z-index: 50; left: 0; bottom: calc(100% + 8px); width: 230px; padding: 11px 12px; border: 1px solid #35473f; border-radius: 8px; background: #20332b; color: #f5faf7; box-shadow: 0 8px 25px rgb(10 27 20 / 24%); opacity: 0; visibility: hidden; transform: translateY(3px); transition: opacity .12s, transform .12s; pointer-events: none; font-size: 11px; }
+    .npu-card:nth-child(8n) .card-tooltip, .npu-card:nth-child(8n + 7) .card-tooltip { left: auto; right: 0; }
+    .npu-card:hover .card-tooltip, .npu-card:focus-visible .card-tooltip { opacity: 1; visibility: visible; transform: translateY(0); }
+    .tooltip-title { font-weight: 650; margin-bottom: 7px; font-size: 12px; overflow-wrap: anywhere; }
+    .tooltip-row { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; border-top: 1px solid rgb(255 255 255 / 8%); }
+    .tooltip-row span:first-child { color: #b9c9c1; }
+    .tooltip-row span:last-child { text-align: right; overflow-wrap: anywhere; }
+    .empty { padding: 48px 20px; text-align: center; background: var(--panel); border: 1px dashed #ccd8d2; border-radius: 11px; color: var(--muted); }
+    .empty strong { display: block; color: #40534b; margin-bottom: 7px; font-size: 15px; }
+    .footer { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: 11px; margin-top: 20px; line-height: 1.6; }
+    .legend { display: inline-flex; gap: 12px; flex-wrap: wrap; }
+    .legend span::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 5px; background: #9aa7a1; }
+    .legend .idle::before { background: #2b9a70; }
+    .legend .busy::before { background: #3c7fba; }
+    .legend .warning::before { background: #d2763e; }
+    @media (max-width: 1100px) {
+      .summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .cards { grid-template-columns: repeat(4, minmax(92px, 1fr)); }
+      .npu-card:nth-child(n) .card-tooltip { left: 0; right: auto; }
+      .npu-card:nth-child(4n) .card-tooltip, .npu-card:nth-child(4n + 3) .card-tooltip { left: auto; right: 0; }
+    }
+    @media (max-width: 680px) {
+      .page { padding: 17px 12px 28px; }
+      .topbar { display: block; }
+      .top-actions { justify-content: flex-start; margin-top: 13px; }
+      .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .metric { padding: 12px; }
+      .metric-value { font-size: 20px; }
+      .cards { grid-template-columns: repeat(2, minmax(100px, 1fr)); }
+      .npu-card:nth-child(n) .card-tooltip { left: 0; right: auto; }
+      .npu-card:nth-child(2n) .card-tooltip { left: auto; right: 0; }
+      .host-meta { margin-left: 0; flex-basis: 100%; }
+      .toolbar-spacer { display: none; }
+      .notice { display: block; }
+      .notice strong { display: block; margin-bottom: 3px; }
+    }
+    @media (prefers-reduced-motion: reduce) { .card-tooltip { transition: none; } }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="topbar">
+      <div>
+        <h1>昇腾 NPU 资源监控</h1>
+        <p class="subtitle">蓝区 · 每 30 秒采集 · 每 15 秒刷新页面</p>
+      </div>
+      <div class="top-actions">
+        <span id="connection" class="connection" role="status">等待首次采集</span>
+        <span id="next-refresh" class="subtitle"></span>
+        <button id="refresh" class="refresh-button" type="button">立即刷新</button>
+      </div>
+    </header>
+
+    <div class="notice">
+      <strong>空闲 ≠ 已获授权</strong>
+      <span>使用前请核对机时安排。利用率为 0 但仍有进程或大量显存占用的卡，会显示为忙碌。</span>
+    </div>
+
+    <section class="summary" aria-label="资源汇总">
+      <div class="metric"><div class="metric-label">在线主机</div><div id="metric-hosts" class="metric-value">—</div><div id="metric-hosts-note" class="metric-note">等待数据</div></div>
+      <div class="metric"><div class="metric-label">整机空闲</div><div id="metric-idle" class="metric-value">—</div><div class="metric-note">仅表示采集状态，不代表授权</div></div>
+      <div class="metric"><div class="metric-label">在线加速卡</div><div id="metric-cards" class="metric-value">—</div><div id="metric-cards-note" class="metric-note">等待数据</div></div>
+      <div class="metric"><div class="metric-label">平均利用率</div><div id="metric-util" class="metric-value">—</div><div class="metric-note">仅统计在线卡片的有效数值</div></div>
+      <div class="metric"><div class="metric-label">在线显存占用</div><div id="metric-memory" class="metric-value">—</div><div id="metric-memory-note" class="metric-note">接口原始单位为 MiB</div></div>
+    </section>
+
+    <section class="toolbar" aria-label="主机筛选">
+      <div class="search-wrap"><input id="search" class="search" type="search" placeholder="搜索别名、主机名或分组" aria-label="搜索主机"></div>
+      <select id="filter" class="filter" aria-label="按状态筛选">
+        <option value="all">全部状态</option>
+        <option value="idle">整机空闲</option>
+        <option value="busy">有忙碌卡</option>
+        <option value="warning">有告警</option>
+        <option value="offline">离线 / 过期 / 错误</option>
+      </select>
+      <span class="toolbar-spacer"></span>
+      <span id="selection-info" class="selection-info">已关注 0 台 · 勾选仅作本页标记</span>
+      <button id="clear-selection" class="clear-button" type="button">清除关注</button>
+    </section>
+
+    <div id="request-error" class="error-banner" role="alert" hidden></div>
+    <div id="content" aria-live="polite"><div class="empty"><strong>正在获取监控数据</strong>首次请求尚未完成。</div></div>
+
+    <footer class="footer">
+      <div class="legend" aria-label="状态图例"><span class="idle">空闲</span><span class="busy">忙碌</span><span class="warning">告警</span><span>未知 / 不可用</span></div>
+      <span>数据源 /api/status · 超过 45 秒未更新视为过期 · 断线后保留旧视图但禁止选择</span>
+    </footer>
+  </main>
+
+  <script>
+    'use strict';
+
+    const REFRESH_MS = 15000;
+    const STALE_SECONDS = 45;
+    const REQUEST_TIMEOUT_MS = 12000;
+    const VALID_STATES = new Set(['idle', 'busy', 'warning', 'unknown']);
+    const STATE_LABELS = { idle: '空闲', busy: '忙碌', warning: '告警', unknown: '未知' };
+
+    let snapshot = { now: null, hosts: [] };
+    let lastSuccessAt = 0;
+    let connected = false;
+    let loading = false;
+    let lastError = null;
+    let refreshTimer = null;
+    let nextRefreshAt = Date.now() + REFRESH_MS;
+    let availabilitySignature = '';
+    const selectedHosts = new Set();
+
+    const byId = id => document.getElementById(id);
+    const content = byId('content');
+    const refreshButton = byId('refresh');
+
+    function element(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    function finiteOrNull(value) {
+      return typeof value === 'number' && Number.isFinite(value) ? value : null;
+    }
+
+    function safeText(value, fallback = '—') {
+      if (value === null || value === undefined || value === '') return fallback;
+      return typeof value === 'string' || typeof value === 'number' ? String(value) : fallback;
+    }
+
+    function validatePayload(data) {
+      if (!data || typeof data !== 'object' || !Number.isFinite(data.now) || !Array.isArray(data.hosts)) {
+        throw new Error('接口返回格式不正确：需要 now 和 hosts 字段');
+      }
+      for (const host of data.hosts) {
+        if (!host || typeof host !== 'object' || !Array.isArray(host.cards)) {
+          throw new Error('接口返回格式不正确：主机缺少 cards 数组');
+        }
+      }
+      return data;
+    }
+
+    function normalizePayload(data) {
+      return {
+        now: data.now,
+        hosts: data.hosts.map(host => ({
+          alias: Array.isArray(host.aliases) ? host.aliases.join(' / ') : safeText(host.alias, '未命名主机'),
+          hostname: safeText(host.hostname, '未知主机名'),
+          group: safeText(host.group, '未分组'),
+          updated: finiteOrNull(host.updated),
+          error: host.error === null || host.error === undefined ? null : safeText(host.error, '采集错误'),
+          cards: host.cards.map((card, index) => ({
+            id: finiteOrNull(card && card.id) ?? index,
+            health: safeText(card && card.health, 'unknown'),
+            util: finiteOrNull(card && card.util),
+            used: finiteOrNull(card && card.used) ?? 0,
+            total: finiteOrNull(card && card.total) ?? 0,
+            temp: finiteOrNull(card && card.temp),
+            power: finiteOrNull(card && card.power),
+            processes: finiteOrNull(card && card.processes),
+            state: card && VALID_STATES.has(card.state) ? card.state : 'unknown'
+          }))
+        }))
+      };
+    }
+
+    function serverNow() {
+      if (!lastSuccessAt || snapshot.now === null) return Date.now() / 1000;
+      return snapshot.now + (Date.now() - lastSuccessAt) / 1000;
+    }
+
+    function isSnapshotStale() {
+      return !lastSuccessAt || Date.now() - lastSuccessAt > STALE_SECONDS * 1000;
+    }
+
+    function hostStatus(host) {
+      if (!connected) return { code: 'disconnected', message: '状态请求失败，以下为历史数据，禁止选择' };
+      if (isSnapshotStale()) return { code: 'snapshot-stale', message: '整份数据已超过 45 秒未成功刷新，禁止选择' };
+      if (host.error) return { code: 'error', message: host.error };
+      if (host.updated === null) return { code: 'missing-time', message: '采集端未提供更新时间' };
+      const age = serverNow() - host.updated;
+      if (age > STALE_SECONDS) return { code: 'stale', message: `采集已过期（约 ${formatAge(age)}未更新）` };
+      if (age < -60) return { code: 'future', message: '采集时间异常，晚于服务端当前时间' };
+      return { code: 'ok', message: '' };
+    }
+
+    function isWholeMachineIdle(host) {
+      return hostStatus(host).code === 'ok' && host.cards.length > 0 && host.cards.every(card => card.state === 'idle');
+    }
+
+    function hostKey(host) {
+      return JSON.stringify([host.alias, host.hostname, host.group]);
+    }
+
+    function formatNumber(value, digits = 0) {
+      return value === null ? '—' : value.toLocaleString('zh-CN', { maximumFractionDigits: digits });
+    }
+
+    function formatPercent(value) {
+      return value === null ? '—' : `${formatNumber(Math.max(0, Math.min(100, value)), 0)}%`;
+    }
+
+    function formatGiB(value) {
+      return `${formatNumber(value / 1024, value >= 10240 ? 0 : 1)} GiB`;
+    }
+
+    function formatAge(seconds) {
+      const value = Math.max(0, Math.floor(seconds));
+      if (value < 60) return `${value} 秒`;
+      if (value < 3600) return `${Math.floor(value / 60)} 分钟`;
+      return `${Math.floor(value / 3600)} 小时`;
+    }
+
+    function formatTime(timestamp) {
+      if (timestamp === null) return '无时间';
+      return new Date(timestamp * 1000).toLocaleString('zh-CN', { hour12: false });
+    }
+
+    function setMetric(id, value, suffix) {
+      const node = byId(id);
+      node.replaceChildren(document.createTextNode(value));
+      if (suffix) node.append(element('small', '', ` ${suffix}`));
+    }
+
+    function renderSummary() {
+      const hosts = snapshot.hosts;
+      const freshHosts = hosts.filter(host => hostStatus(host).code === 'ok');
+      const freshCards = freshHosts.flatMap(host => host.cards);
+      const allCards = hosts.flatMap(host => host.cards);
+      const idleHosts = hosts.filter(isWholeMachineIdle).length;
+      const busyCards = freshCards.filter(card => card.state === 'busy').length;
+      const warningCards = freshCards.filter(card => card.state === 'warning').length;
+      const utils = freshCards.map(card => card.util).filter(value => value !== null);
+      const used = freshCards.reduce((sum, card) => sum + Math.max(0, card.used), 0);
+      const total = freshCards.reduce((sum, card) => sum + Math.max(0, card.total), 0);
+      const averageUtil = utils.length ? utils.reduce((sum, value) => sum + value, 0) / utils.length : null;
+
+      setMetric('metric-hosts', String(freshHosts.length), `/ ${hosts.length} 台`);
+      byId('metric-hosts-note').textContent = `${hosts.length - freshHosts.length} 台离线、过期或错误`;
+      setMetric('metric-idle', String(idleHosts), '台');
+      setMetric('metric-cards', String(freshCards.length), `/ ${hosts.length * 8} 卡`);
+      byId('metric-cards-note').textContent = `${freshCards.filter(c => c.state === 'idle').length} 空闲 · ${busyCards} 忙碌 · ${warningCards} 告警`;
+      setMetric('metric-util', formatPercent(averageUtil));
+      setMetric('metric-memory', total > 0 ? formatPercent(used / total * 100) : '—');
+      byId('metric-memory-note').textContent = freshCards.length ? `${formatGiB(used)} / ${formatGiB(total)}` : '暂无有效采集数据';
+    }
+
+    function renderConnection() {
+      const node = byId('connection');
+      node.className = 'connection';
+      if (loading) {
+        node.textContent = connected ? '正在刷新数据' : '正在连接数据源';
+      } else if (connected && !isSnapshotStale()) {
+        node.classList.add('online');
+        node.textContent = `实时数据 · ${formatTime(snapshot.now)}`;
+      } else if (connected) {
+        node.classList.add('stale');
+        node.textContent = '数据已过期 · 禁止选择';
+      } else if (lastSuccessAt) {
+        node.classList.add('offline');
+        node.textContent = '连接中断 · 显示历史数据';
+      } else {
+        node.classList.add('offline');
+        node.textContent = '数据源不可用';
+      }
+      refreshButton.disabled = loading;
+      refreshButton.textContent = loading ? '刷新中…' : '立即刷新';
+      const remaining = Math.max(0, Math.ceil((nextRefreshAt - Date.now()) / 1000));
+      byId('next-refresh').textContent = loading ? '' : `${remaining} 秒后刷新`;
+    }
+
+    function renderSelection() {
+      byId('selection-info').textContent = `已关注 ${selectedHosts.size} 台 · 勾选仅作本页标记`;
+      byId('clear-selection').disabled = selectedHosts.size === 0;
+    }
+
+    function tooltipRow(parent, label, value) {
+      const row = element('div', 'tooltip-row');
+      row.append(element('span', '', label), element('span', '', value));
+      parent.append(row);
+    }
+
+    function createCard(card, host, unavailable) {
+      const state = unavailable ? 'unknown' : card.state;
+      const util = card.util === null ? null : Math.max(0, Math.min(100, card.util));
+      const memoryPercent = card.total > 0 ? Math.max(0, Math.min(100, card.used / card.total * 100)) : 0;
+      const node = element('article', `npu-card state-${state}`);
+      node.tabIndex = 0;
+      node.style.setProperty('--heat-alpha', util === null ? '.04' : String(.05 + util * .002));
+      node.style.setProperty('--fill', `${memoryPercent.toFixed(2)}%`);
+      node.setAttribute('aria-label', `${host.alias} NPU ${card.id}，${unavailable ? '主机不可用' : STATE_LABELS[state]}，利用率 ${formatPercent(util)}`);
+
+      const top = element('div', 'card-top');
+      top.append(element('span', 'card-id', `NPU ${card.id}`), element('span', 'state-badge', unavailable ? '不可用' : STATE_LABELS[state]));
+      const utilNode = element('div', 'util');
+      utilNode.append(element('strong', '', util === null ? '—' : formatNumber(util, 0)), element('span', '', '% 利用率'));
+      const memory = element('div', 'memory', `${formatGiB(Math.max(0, card.used))} / ${formatGiB(Math.max(0, card.total))}`);
+      const memoryBar = element('div', 'memory-bar');
+      memoryBar.setAttribute('aria-hidden', 'true');
+
+      const tooltip = element('div', 'card-tooltip');
+      tooltip.setAttribute('role', 'tooltip');
+      tooltip.append(element('div', 'tooltip-title', `${host.alias} · NPU ${card.id}`));
+      tooltipRow(tooltip, '运行状态', unavailable ? '主机数据不可用' : STATE_LABELS[state]);
+      tooltipRow(tooltip, '健康状态', card.health);
+      tooltipRow(tooltip, '利用率', formatPercent(card.util));
+      tooltipRow(tooltip, '显存（MiB）', `${formatNumber(card.used, 0)} / ${formatNumber(card.total, 0)}`);
+      tooltipRow(tooltip, '温度', card.temp === null ? '—' : `${formatNumber(card.temp, 1)} °C`);
+      tooltipRow(tooltip, '功耗', card.power === null ? '—' : `${formatNumber(card.power, 1)} W`);
+      tooltipRow(tooltip, '进程数', formatNumber(card.processes));
+      tooltipRow(tooltip, '采集时间', formatTime(host.updated));
+      node.append(top, utilNode, memory, memoryBar, tooltip);
+      return node;
+    }
+
+    function hostBadge(host, unavailable) {
+      if (unavailable) return { className: 'offline', text: '不可选' };
+      if (isWholeMachineIdle(host)) return { className: 'idle', text: '整机空闲' };
+      if (host.cards.some(card => card.state === 'warning')) return { className: 'warning', text: '有告警' };
+      return { className: 'active', text: '运行中' };
+    }
+
+    function createHost(host) {
+      const status = hostStatus(host);
+      const unavailable = status.code !== 'ok';
+      const key = hostKey(host);
+      if (unavailable) selectedHosts.delete(key);
+      const badge = hostBadge(host, unavailable);
+      const section = element('section', `host${unavailable ? ' unavailable' : ''}${selectedHosts.has(key) ? ' selected' : ''}`);
+
+      const head = element('div', 'host-head');
+      const label = element('label', 'host-check');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = selectedHosts.has(key);
+      checkbox.disabled = unavailable;
+      checkbox.setAttribute('aria-label', `关注主机 ${host.alias}`);
+      if (unavailable) checkbox.title = status.message;
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selectedHosts.add(key); else selectedHosts.delete(key);
+        section.classList.toggle('selected', checkbox.checked);
+        renderSelection();
+      });
+      label.append(checkbox, element('span', 'host-name', host.alias));
+      head.append(label, element('span', 'hostname', host.hostname), element('span', `host-badge ${badge.className}`, badge.text));
+
+      const counts = { idle: 0, busy: 0, warning: 0, unknown: 0 };
+      for (const card of host.cards) counts[card.state] += 1;
+      const updateText = host.updated === null ? '无采集时间' : `${formatAge(serverNow() - host.updated)}前更新`;
+      head.append(element('span', 'host-meta', `${host.cards.length} 卡 · ${counts.idle} 空闲 / ${counts.busy} 忙碌 / ${counts.warning} 告警 · ${updateText}`));
+      if (unavailable) head.append(element('div', 'host-error', `不可用：${status.message}`));
+
+      const cards = element('div', 'cards');
+      for (const card of host.cards) cards.append(createCard(card, host, unavailable));
+      if (!host.cards.length) cards.append(element('div', 'subtitle', '该主机未返回加速卡数据'));
+      section.append(head, cards);
+      return section;
+    }
+
+    function matchesFilter(host) {
+      const query = byId('search').value.trim().toLocaleLowerCase('zh-CN');
+      if (query && ![host.alias, host.hostname, host.group].some(value => value.toLocaleLowerCase('zh-CN').includes(query))) return false;
+      const filter = byId('filter').value;
+      const unavailable = hostStatus(host).code !== 'ok';
+      if (filter === 'idle') return isWholeMachineIdle(host);
+      if (filter === 'busy') return !unavailable && host.cards.some(card => card.state === 'busy');
+      if (filter === 'warning') return !unavailable && host.cards.some(card => card.state === 'warning');
+      if (filter === 'offline') return unavailable;
+      return true;
+    }
+
+    function renderHosts() {
+      const validKeys = new Set(snapshot.hosts.map(hostKey));
+      for (const key of selectedHosts) if (!validKeys.has(key)) selectedHosts.delete(key);
+      content.replaceChildren();
+
+      if (!snapshot.hosts.length) {
+        const empty = element('div', 'empty');
+        empty.append(element('strong', '', lastError ? '无法获取监控数据' : '暂无主机数据'), document.createTextNode(lastError ? '请检查采集接口后重试；页面不会使用旧数据执行任何操作。' : '接口已返回，但当前没有主机。'));
+        content.append(empty);
+        renderSelection();
+        return;
+      }
+
+      const groups = new Map();
+      for (const host of snapshot.hosts.filter(matchesFilter)) {
+        if (!groups.has(host.group)) groups.set(host.group, []);
+        groups.get(host.group).push(host);
+      }
+      if (!groups.size) {
+        const empty = element('div', 'empty');
+        empty.append(element('strong', '', '没有匹配的主机'), document.createTextNode('请调整搜索词或状态筛选。'));
+        content.append(empty);
+        renderSelection();
+        return;
+      }
+
+      const hostRank = host => hostStatus(host).code !== 'ok' ? 2 : (isWholeMachineIdle(host) ? 0 : 1);
+      const sortedGroups = [...groups.entries()].sort((a, b) => {
+        const rankA = Math.min(...a[1].map(hostRank));
+        const rankB = Math.min(...b[1].map(hostRank));
+        return rankA - rankB || a[0].localeCompare(b[0], 'zh-CN', { numeric: true });
+      });
+
+      for (const [groupName, hosts] of sortedGroups) {
+        hosts.sort((a, b) => hostRank(a) - hostRank(b) || a.alias.localeCompare(b.alias, 'zh-CN', { numeric: true }));
+        const group = element('section', 'group');
+        const heading = element('div', 'group-heading');
+        const idleCount = hosts.filter(isWholeMachineIdle).length;
+        heading.append(element('h2', '', groupName), element('span', '', `${hosts.length} 台 · ${idleCount} 台整机空闲 · 空闲优先`));
+        const list = element('div', 'host-list');
+        for (const host of hosts) list.append(createHost(host));
+        group.append(heading, list);
+        content.append(group);
+      }
+      renderSelection();
+    }
+
+    function currentAvailabilitySignature() {
+      return JSON.stringify([connected, isSnapshotStale(), snapshot.hosts.map(host => hostStatus(host).code)]);
+    }
+
+    function render() {
+      renderConnection();
+      renderSummary();
+      renderHosts();
+      const errorNode = byId('request-error');
+      errorNode.hidden = !lastError;
+      errorNode.textContent = lastError ? `刷新失败：${lastError}。已禁用所有主机选择；恢复成功前，旧数据仅供查看。` : '';
+      availabilitySignature = currentAvailabilitySignature();
+    }
+
+    function scheduleRefresh() {
+      clearTimeout(refreshTimer);
+      nextRefreshAt = Date.now() + REFRESH_MS;
+      refreshTimer = setTimeout(refresh, REFRESH_MS);
+    }
+
+    async function refresh() {
+      if (loading) return;
+      clearTimeout(refreshTimer);
+      loading = true;
+      renderConnection();
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      try {
+        const response = await fetch('/api/status', {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+          credentials: 'same-origin',
+          signal: controller.signal
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = validatePayload(await response.json());
+        snapshot = normalizePayload(data);
+        lastSuccessAt = Date.now();
+        connected = true;
+        lastError = null;
+      } catch (error) {
+        connected = false;
+        selectedHosts.clear();
+        lastError = error && error.name === 'AbortError' ? '请求超过 12 秒，已中止' : safeText(error && error.message, '未知网络错误');
+      } finally {
+        clearTimeout(timeout);
+        loading = false;
+        render();
+        scheduleRefresh();
+      }
+    }
+
+    refreshButton.addEventListener('click', refresh);
+    byId('search').addEventListener('input', renderHosts);
+    byId('filter').addEventListener('change', renderHosts);
+    byId('clear-selection').addEventListener('click', () => {
+      selectedHosts.clear();
+      renderHosts();
+    });
+    setInterval(() => {
+      renderConnection();
+      const nextSignature = currentAvailabilitySignature();
+      if (nextSignature !== availabilitySignature) render();
+    }, 1000);
+    refresh();
+  </script>
+</body>
+</html>
