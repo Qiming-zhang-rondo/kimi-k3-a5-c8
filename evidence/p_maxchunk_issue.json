@@ -1,0 +1,59 @@
+{
+  "title": "P crashes on first long-prompt request: max_query_chunk (1024) vs scheduler chunk bound (max_num_batched_tokens 32000); plus PrefixWorkerError",
+  "date": "2026-12-18",
+  "status": "P was healthy and served a short request OK; the first long-prompt request killed all 8 TP workers",
+
+  "sides_running": {
+    "P_3009": "TP8, enable_dsa_cp=true, preprocess=preserve (resolves to NATIVE via DSACP), candidate .so fcec538f, mooncake P2PHANDSHAKE/ascend master 172.16.0.42:50088, health 200 achieved at 14:26",
+    "D_3011": "DP8xTP1, preprocess=serving_native (Codex f2ee703 route), same .so fcec538f, DP_ADDRESS=self 172.16.0.59, health 200 achieved",
+    "proxy_3009": "route-server on 172.16.0.42:19800, instance table updated (prefill 172.16.0.42:8666, decode 172.16.0.59:8667)"
+  },
+
+  "evidence_timeline": [
+    "14:26:34 P API server up, routes registered",
+    "14:29:31 POST /v1/chat/completions -> HTTP 200 (short prompt '1+1=?') 鈥?WORKS",
+    "14:34:43 POST /v1/chat/completions -> HTTP 500, all 8 Worker_TP raise, EngineCore dies, EngineDeadError",
+    "14:35:09 route-server: prefill 172.16.0.42:8666 connection refused (P already dead), zero healthy prefill instances"
+  ],
+
+  "trigger_request": {
+    "source": "aiperf smoke profile (2 requests) against proxy 19800",
+    "params": "ISL=11452, OSL=720, concurrency 1, streaming, temperature default",
+    "p_vllm_sampling": "request logged with do_remote_decode=True (PD prefill role)"
+  },
+
+  "error_1_max_query_chunk": {
+    "exception": "RuntimeError: Set recent128.max_query_chunk to the real scheduler per-request chunk bound before allocating rings",
+    "raised_at": "/tmp/mxllm-split4-experiment/sfa_recent128/serving_runner.py:108 in bind_metadata",
+    "raising_code": "if int(getattr(metadata, 'max_query_len', 0)) > state.max_query_per_request: raise RuntimeError(...)",
+    "affected": "all 8 TP workers (TP0..TP7), twice each",
+    "config_used": {
+      "sfa_recent128.max_query_chunk": 1024,
+      "MAX_NUM_BATCHED_TOKENS (launch_hot_p.sh)": 32000,
+      "MAX_NUM_SEQS": 32,
+      "MAX_MODEL_LEN": 150000,
+      "enable_dsa_cp": true,
+      "enable_fused_mc2": 2,
+      "reader": "single_pass",
+      "single_pass_kernel": "batched_kv_split4"
+    },
+    "analysis": "Chunked prefill IS enabled, but the chunk size bound is max_num_batched_tokens=32000, so a 11452-token prompt is admitted as ONE chunk; metadata.max_query_len therefore reaches 11452 which exceeds the configured max_query_chunk=1024. The contract allows max_query_chunk up to 65536 for execution=serving, so raising it to match 32000 is legal. Alternative is lowering max_num_batched_tokens to 1024 (chunks <= 1024) at a prefill-throughput cost.",
+    "applied_fix_for_retest": "run_p_hot128.sh additional_config sfa_recent128.max_query_chunk: 1024 -> 32000 (backup run_p_hot128.sh.bak_mqc), P restarted"
+  },
+
+  "error_2_prefix_worker": {
+    "exception": "sfa_recent128.prefix_worker.PrefixWorkerError: Previous prefix captures lack the post-producer callback; abort them explicitly before another step",
+    "raised_at": "/tmp/mxllm-split4-experiment/sfa_recent128/prefix_worker.py:36 _require, from prefix_worker.py:273 begin_step, via prefix_transport.py:90 begin_prefix_step, from serving_runner.py:184 execute_model (Worker_TP0/TP3)",
+    "co_occurrence": "Same timestamp 14:34:43 as the max_query_chunk RuntimeError; may be a downstream consequence of the aborted step, or an independent prefix/PD lifecycle bug",
+    "note": "This arises on the PD path (do_remote_decode=True, prefix_cache_slots=16)"
+  },
+
+  "questions_for_codex": [
+    "Is max_query_chunk required to be >= max_num_batched_tokens whenever chunked prefill can admit a whole prompt as one chunk, i.e. must it equal the scheduler per-request chunk bound exactly? Our code only checks actual max_query_len > configured, so a larger configured value should be safe 鈥?please confirm 32000 is the correct/intended value and not just a workaround that hides a ring-allocation assumption (rings are allocated from max_query_chunk).",
+    "Given rings are preallocated from max_query_chunk, does setting 32000 materially increase HBM/UB footprint versus 1024? If so, is the intended deployment max_num_batched_tokens=1024 for P with recent128, or a smaller chunk bound?",
+    "The PrefixWorkerError 'Previous prefix captures lack the post-producer callback' 鈥?is it purely a consequence of the failed step above (aborted before post-producer callback), or an independent bug that will also fire on the next long prompt once max_query_chunk is fixed?",
+    "Should the prefill role be configured with prefix_cache_slots=16 at all under aiperf-style single-shot long prompts (no prefix reuse), or does the slot ring need explicit abort on prefill-only PD traffic?"
+  ],
+
+  "current_machine_state": "P restarted with max_query_chunk=32000 (retest pending); D healthy; proxy config unchanged; benchmark container has ais_bench 3.1.0 + aiperf 0.15.0 and is configured to hit proxy 172.16.0.42:19800"
+}
