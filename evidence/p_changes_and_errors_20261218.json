@@ -1,0 +1,75 @@
+{
+  "title": "Applied 19a4429 chunked-prefill recovery on P; report two distinct OOM events and the exact config state",
+  "date": "2026-12-18",
+  "requested_by": "operator wants the applied changes and service errors recorded for review",
+
+  "applied_changes_P_3009": {
+    "file": "/home/z00957521/a5_1p1d/run_p_hot128.sh (inside container hot128)",
+    "backup": "/home/z00957521/a5_1p1d/run_p_hot128.sh.bak_mqc",
+    "step_1_wrong_fix_then_reverted": {
+      "when": "~14:37",
+      "change": "additional_config.sfa_recent128.max_query_chunk: 1024 -> 32000",
+      "reason": "bind_metadata rejected metadata.max_query_len=11452 > max_query_chunk=1024",
+      "outcome": "caused the 14:51 OOM (see oom_event_A). Codex 19a4429 then computed ring growth 41.06 MiB -> 1145.19 MiB per card per layer at 32 request slots"
+    },
+    "step_2_final_state_matching_19a4429": {
+      "when": "~15:07",
+      "max_query_chunk": "restored to 1024",
+      "added_arg": "--long-prefill-token-threshold 1024 (inserted after --max-num-batched-tokens)",
+      "max_num_batched_tokens": "32000 (unchanged; declared twice in launch_hot_p.sh as 16384 then 32000, so effective value is 32000)",
+      "syntax_check": "bash -n run_p_hot128.sh -> SYNTAX_OK",
+      "runtime_confirmation": "the launched process cmdline contained '--max-num-batched-tokens 32000 --long-prefill-token-threshold 1024', so vllm 0.30 accepts the flag (vllm/engine/arg_utils.py:1609)"
+    },
+    "aux_finding_chunked_prefill_is_default_on": {
+      "evidence": "vllm/config/scheduler.py:116 enable_chunked_prefill: bool = True; :70 long_prefill_token_threshold default 0 ('0 disables the cap')",
+      "consequence": "no --enable-chunked-prefill flag is present in the P script and none is needed; VA scheduler applies the threshold at patch_balance_schedule.py:243"
+    }
+  },
+
+  "service_errors_observed": {
+    "error_1_long_prompt_chunk_bound": {
+      "time": "14:34:43",
+      "trigger": "aiperf smoke, ISL=11452 / OSL=720, via proxy 19800",
+      "exception": "RuntimeError: Set recent128.max_query_chunk to the real scheduler per-request chunk bound before allocating rings",
+      "site": "sfa_recent128/serving_runner.py:108 bind_metadata; check is metadata.max_query_len > state.max_query_per_request",
+      "scope": "all 8 TP workers, twice each; EngineCore died; EngineDeadError; P became unreachable and route-server reported 'prefill 172.16.0.42:8666 connection refused, zero healthy prefill instances'",
+      "note": "a short request at 14:29:31 had returned HTTP 200, i.e. short prompts were fine"
+    },
+    "error_2_prefix_worker": {
+      "time": "14:34:43 (same second as error_1)",
+      "exception": "sfa_recent128.prefix_worker.PrefixWorkerError: Previous prefix captures lack the post-producer callback; abort them explicitly before another step",
+      "site": "prefix_worker.py:36 via prefix_worker.py:273 begin_step, prefix_transport.py:90 begin_prefix_step, serving_runner.py:184 execute_model (Worker_TP0, Worker_TP3)",
+      "status": "NOT yet re-tested after the config fix; still unclassified (consequence vs independent)"
+    },
+    "oom_event_A": {
+      "time": "14:51:18",
+      "log": "/home/z00957521/logs/server_p.console.log",
+      "detail": "NPU out of memory. Tried to allocate 1004.00 MiB (NPU 6; 91.75 GiB total capacity; 87.24 GiB already allocated; 771.50 MiB free; 87.46 GiB reserved)",
+      "attribution": "occurred while max_query_chunk was 32000 (rings 32x); consistent with Codex 19a4429 ring-footprint computation; cleared by reverting to 1024"
+    },
+    "oom_event_B": {
+      "time": "15:20:56",
+      "log": "/home/z00957521/logs/server_p.log",
+      "detail": "torch.OutOfMemoryError: NPU out of memory. Tried to allocate 3.00 GiB (NPU 0; 91.75 GiB total capacity; 89.09 GiB already allocated; 1.64 GiB free; 89.10 GiB reserved)",
+      "allocation_site": "vllm_ascend/quantization/methods/w4a4/w4a4_mxfp4.py:234 get_weight -> torch.empty for w13_weight, reached from quant_method.create_weights",
+      "attribution": "two P instances were alive concurrently: process 13513 (launched ~15:1x with the corrected flags) was observed still running at 15:18:5x, and a second launch wrote a fresh patch_kv_cache_dtype line at 15:20:26; ~44 GiB per TP8 instance x 2 = ~89 GiB. This is an operator/launch-discipline collision, not a ring-sizing defect.",
+      "operator_note": "the previous launch must be killed and verified (pgrep -fc 'vllm serve' == 0 and no Process id in npu-smi) before the next launch; a second instance OOMs at weight creation in under 40 s"
+    }
+  },
+
+  "log_location_facts": {
+    "structured_vllm_log": "/home/z00957521/logs/server_p.log (rotating, contains tracebacks and OOM lines; this is the file to tail)",
+    "stdout_log": "/home/z00957521/logs/server_p.console.log (stale, last written 14:51 in this run; not updated by later launches, which caused confusion)",
+    "secondary": "/data/logs/glm-53/1p1d/server_p.log exists but only 492 bytes (banner only) 鈥?the P path writes to /home/z00957521/logs",
+    "per_device_logs": "/home/z00957521/logs/run/device-*/device-*.log and /home/z00957521/logs/run/plog/plog-*.log are per-worker/per-process logs, useful for first-failure attribution"
+  },
+
+  "current_state_at_report": "no vllm process in hot128, port 8666 not listening, all 8 NPU cards free; config is the 19a4429-compliant set; D (3011) left running with serving_native; proxy and benchmark containers untouched",
+
+  "questions_for_codex": [
+    "With max_query_chunk=1024 and --long-prefill-token-threshold=1024 under a 32000 batch budget, is the ring allocation still sized from 1024 (41.06 MiB/card/layer) so that the 14:51-class OOM cannot recur? Please confirm the intended steady state.",
+    "Please confirm whether the 3.00 GiB w13_weight allocation at 15:20 OOM is purely the duplicate-instance collision, or whether a single TP8 instance with the corrected flags could also hit it on a card that already carried residuals from the previous crashed process.",
+    "After the retest, if 'previous prefix captures lack the post-producer callback' reappears with max_query_len <= 1024, it should be treated as an independent defect; what evidence do you need (first exception, step index, per-request ids) and where should it be sampled given graph capture and MTP?",
+    "Is there a recommended preflight to assert single-instance ownership (pid/lock/port/device check) before accepting a new launch, so a second launch fails fast instead of OOMing at weight creation?"
+  ]
+}
