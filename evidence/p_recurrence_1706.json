@@ -1,0 +1,68 @@
+{
+  "title": "RECURRENCE confirmed: same P OOM wedges the engine (31 requests permanently running, never finishing) and the 32-concurrency benchmark aborts; gpu_memory_utilization was still 0.95",
+  "date": "2026-12-18",
+  "follows_up": "evidence/p_chain_1601.json (09d2404) which identified the first domino as sfa_cp.py:883 all_gather torch.empty(372 MiB) under util=0.95",
+  "purpose": "Confirm to the authors that the OOM is not a one-off: it recurs within one hour and leaves the engine wedged, so this is a hard blocker for any 1P1D measurement",
+
+  "what_happened_at_17_06_to_17_20": {
+    "benchmark": "aiperf profile --url proxy --concurrency 32 --request-count 50 --isl 11452 --osl 720 --output-artifact-dir /tmp/aiperf_pd",
+    "aiperf_result": "Benchmark Duration 162.55 sec; then ProfileCancelAbort: 'Benchmark stalled: 32 request(s) in flight in phase 1 with no completion or streamed response data for 600s (1 completed)'",
+    "meaning": "31 of 32 concurrent requests were dispatched and never returned; the run is void"
+  },
+
+  "evidence_collected": {
+    "P_recurrence_since_17_00": {
+      "NPU out of memory": 3,
+      "PrefixWorkerError": 4,
+      "Failed to put 1 keys (mooncake)": 0,
+      "EI0002": 0,
+      "Engine core initialization failed": 0,
+      "note": "different from the 16:01 episode in that mooncake put failed then and did not now; the NPU OOM + PrefixWorkerError pair is identical"
+    },
+    "P_engine_wedged": {
+      "vllm:num_requests_running": 31.0,
+      "vllm:num_requests_waiting": present but requests never drain,
+      "chat POST returning 200": 4,
+      "interpretation": "31 requests stuck in the running set forever: the engine neither completes them nor raises to the client, so /health still answers 200 while inference is dead"
+    },
+    "proxy_view": {
+      "5001 Gateway timeout posting to 172.16.0.42:8666": 54,
+      "5003 no available prefill instance": 11,
+      "5003 no available decode instance": 2,
+      "5002 Bad gateway": 4,
+      "8499 user abort (client gave up)": 65
+    },
+    "D_view": {
+      "POST /v1/chat/completions received": 3,
+      "Failed to receive data after 3 retries (recent128 PD tail exchange)": 4,
+      "Recovered from KV load failure (recompute)": 1
+    },
+    "all_three_endpoints": "P 200, D 200, proxy 200 鈥?health checks are green while the pipeline is effectively down, which is why the state stays confusing"
+  },
+
+  "derived_chain": [
+    "P NPU OOM occurs in the DSACP all_gather transient allocation (same site as 16:01)",
+    "the OOM aborts a step after Capture but before the post-producer callback, so prefix_worker raises PrefixWorkerError on the next step",
+    "after this the engine keeps 31 requests in the running set and never drains them (no completion, no error to the client)",
+    "proxy keeps posting to P and hits its request timeout (5001), then marks prefill unavailable (5003)",
+    "D only ever sees 3 of the requests, and its recent128 PD tail exchange also times out 4 times",
+    "aiperf sees 1 completed of 32 and aborts"
+  ],
+
+  "important_gap_in_our_mitigation": "gpu_memory_utilization on P was still 0.95 during this run; the proposed reduction to 0.88 had not been applied. So this recurrence does not disprove that mitigation 鈥?it simply means the mitigation has not been tested yet. It does show that leaving 0.95 makes the failure essentially certain within one hour of load.",
+
+  "requests_to_authors": [
+    "Confirm the DSACP all_gather must not rely on a fresh torch.empty: at kv_cache_usage 0.88 there is only ~379 MiB free and the gather needs 372 MiB, so the failure is a systematic budget collision, not a rare spike. Please state whether a preallocated workspace is the intended fix and what size it needs (rows = f(max_num_batched_tokens, hidden)).",
+    "What is the correct gpu_memory_utilization for TP8 DSACP prefill with recent128 (window 128, prefix_cache_slots 16, rings, sidecars)? We need a number that is guaranteed safe, or the workspace fix.",
+    "Engine wedging: after the OOM+PrefixWorkerError, 31 requests stayed in vllm:num_requests_running forever while /health kept returning 200. Is there a fault-tolerance path that should abort in-flight requests and surface a 5xx instead of leaving them running? This silent wedge is what wastes benchmark cycles.",
+    "Should PD tail exchange retries (mooncake_connector.ensure_zmq_recv, 3 retries) be scaled to the prefill duration? With 11464-token prefills a single tail can legitimately take longer than the current retry window, which also forces recompute.",
+    "Given the recurrence rate, should we run the next validation with recent128 disabled (pure C4 baseline) first to establish that the base PD pipeline is stable at util=0.88, and only then re-enable hot128? We want the minimum-risk path to usable numbers."
+  ],
+
+  "next_actions_we_will_take": [
+    "stop aiperf, kill P (31 wedged requests), set GPU_MEMORY_UTILIZATION=0.88, restart P",
+    "validate with concurrency 8 / 16 requests instead of 32",
+    "after each run assert vllm:num_requests_running returns to 0 and count NPU-OOM / PrefixWorkerError occurrences",
+    "if the OOM still reproduces at 0.88, fall back to a pure C4 baseline run (recent128 window=0) to separate hot128 cost from base PD cost"
+  ]
+}
