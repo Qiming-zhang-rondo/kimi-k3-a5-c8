@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+if [[ "${1:-}" == bash || "${1:-}" == sh ]];then exec "$@";fi
+[[ "${1:-}" == "$DS_ROLE" || ( "$DS_ROLE" == p && "${1:-}" == rs ) ]] || { echo "Expected $DS_ROLE or bash";exit 2; }
+python3 - <<'PY'
+import ipaddress,os,pathlib,re
+dst=pathlib.Path('/plan');dst.mkdir(exist_ok=True)
+for p in pathlib.Path('/opt/dsv41-plan').iterdir():
+ s=p.read_text()
+ for k in ('P_ADDR','D_ADDR'):
+  s=s.replace('@'+k+'@',str(ipaddress.IPv4Address(os.environ[k])))
+ nic=os.getenv('DS_NIC','enp39s0f3')
+ assert re.fullmatch('[a-zA-Z0-9_.-]+',nic)
+ s=s.replace('enp39s0f3',nic)
+ f=dst/p.name
+ if f.exists():assert f.read_text()==s
+ else:f.write_text(s)
+PY
+exec bash /pd_env.sh "$@"

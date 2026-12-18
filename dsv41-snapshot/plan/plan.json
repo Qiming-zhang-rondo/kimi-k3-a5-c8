@@ -1,0 +1,62 @@
+{
+  "out": "plans_prof/shared",
+  "log_root": "/work/trial",
+  "model_path": "/model",
+  "model_name": "dsv4.1-flash",
+  "mallm_root": "/mallm",
+  "dg_root": "/mallm/experimental/dsv41_w2a8/deepgemm",
+  "log_tool": "/mallm/tools/logging/update_logging_config.py",
+  "rs_root": "/rs",
+  "proxy_host": "127.0.0.1",
+  "mode": "native",
+  "no_attn_epilogue": false,
+  "small_decode": false,
+  "p_ip": "@P_ADDR@",
+  "p_nic": "enp39s0f3",
+  "p_mode": "native",
+  "d_ip": "@D_ADDR@",
+  "d_nic": "enp39s0f3",
+  "d_mode": "zipahead_shared",
+  "p_port": 27100,
+  "d_port": 27200,
+  "p_rpc": 27300,
+  "d_rpc": 27400,
+  "proxy_port": 27500,
+  "proxy_ops_port": 27510,
+  "p_kv": 28100,
+  "d_kv": 29100,
+  "ranges": {
+    "p_port": [
+      27100,
+      27107
+    ],
+    "d_port": [
+      27200,
+      27207
+    ],
+    "p_rpc": [
+      27300,
+      27331
+    ],
+    "d_rpc": [
+      27400,
+      27431
+    ],
+    "proxy_port": [
+      27500,
+      27500
+    ],
+    "proxy_ops_port": [
+      27510,
+      27510
+    ],
+    "p_kv": [
+      28100,
+      28163
+    ],
+    "d_kv": [
+      29100,
+      29163
+    ]
+  }
+}
