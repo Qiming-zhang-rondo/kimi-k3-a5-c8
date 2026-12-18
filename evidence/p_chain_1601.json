@@ -1,0 +1,84 @@
+{
+  "title": "P crash root cause chain: DSACP all_gather transient allocation OOM under gpu_memory_utilization=0.95 鈫?dangling prefix captures 鈫?PrefixWorkerError 鈫?HCCL EI0002 desync 鈫?engine death; mooncake store also out of capacity",
+  "date": "2026-12-18",
+  "supersedes_clarifies": "evidence/p_1529_oom.json (4cadb99) and evidence/p_rootcause_blankline.json (cedbeaa) covered earlier, unrelated TP=1 OOM. This report covers the 16:01鈫?6:31 P failure with TP8/DP2 correctly live.",
+
+  "configuration_at_failure": {
+    "P": "TP8, enable_dsa_cp=true, preprocess=preserve (resolves NATIVE), recent128 window=128 reader=single_pass single_pass_kernel=batched_kv_split4 max_query_chunk=1024, prefix_cache_slots=16, max_num_batched_tokens=32000, long-prefill-token-threshold=1024, max_num_seqs=32, enable_prefix_caching=True, enable_fused_mc2=2, kv_cache_dtype=fp8, gpu_memory_utilization=0.95, MTP num_spec_tokens=1, enforce_eager=True",
+    "D": "DP8xTP1, preprocess=serving_native, healthy (health 200) throughout"
+  },
+
+  "causal_chain": [
+    {
+      "step": 1,
+      "time": "16:01:03",
+      "event": "mooncake_backend.py:448 'Failed to put 1 keys out of 1. error_codes=[-200]. Check memory and store capacity.' repeated 14 times",
+      "interpretation": "KV store put rejected for capacity; mooncake.json currently sets global_segment_size=1GiB and local_buffer_size=1GiB, far below the working set of 31 concurrent 11k-token prefills"
+    },
+    {
+      "step": 2,
+      "time": "16:01:03",
+      "event": "torch.OutOfMemoryError in vllm_ascend/attention/context_parallel/sfa_cp.py:883 _finalize_o_proj -> tp_group.all_gather(local_output.contiguous(), dim=0) -> base_device_communicator.all_gather -> torch.empty(372.00 MiB)",
+      "device_state": "NPU 0: 91.75 GiB total, 85.42 GiB already allocated, 85.42 GiB active, 379.68 MiB free, 85.83 GiB reserved",
+      "interpretation": "THE FIRST DOMINO. DSACP's out-of-place all_gather needs a transient 372 MiB output tensor that is not part of the weight/KV budget, so at gpu_memory_utilization=0.95 there is no headroom left. SchedulerStats at the same moment: kv_cache_usage=0.8806, num_running_reqs=31.",
+      "why_it_matters": "The 0.95 utilization is computed for weights + KV cache only; the DSACP TP>1 output gathering buffer (and recent128 ring/sidecars) are extra allocations made during forward, so the margin must be reserved explicitly."
+    },
+    {
+      "step": 3,
+      "time": "16:01:03",
+      "event": "sfa_recent128/prefix_worker.py:273 begin_step -> _require(...) -> PrefixWorkerError: 'Previous prefix captures lack the post-producer callback; abort them explicitly before another step' (via serving_runner.py:184 execute_model -> prefix_transport.py:90 begin_prefix_step)",
+      "interpretation": "CONSEQUENCE of step 2, not an independent bug: the OOM aborted the step after Capture was recorded but before the post-producer callback ran, leaving _entries[slot] holding a stale capture. The next begin_step correctly rejects it."
+    },
+    {
+      "step": 4,
+      "time": "16:31:16",
+      "event": "aclnnAddRmsNormBias failed: Communication_Error_Timeout(EI0002) 'A timeout occurs when the Notify register waits for execution. Waiting peer rank: 3' (add_rms_norm_bias_torch_adpt.h:49)",
+      "interpretation": "CONSEQUENCE. After step 2/3 killed or desynchronised individual ranks, the remaining TP ranks entered the next collective and waited on the missing peer until the HCCL notify timeout, which then declared the engine fatal (dump_input, EngineDeadError, health 500)."
+    }
+  ],
+
+  "key_insight_for_review": [
+    "DSACP's all_gather is OUT-OF-PLACE and allocates a fresh output tensor every forward; its size scales with local_output rows. At 31 running requests and 1024-token prefill chunks this reached 372 MiB, which the 0.95 budget could not absorb.",
+    "recent128 sidecars (rings, prefix slots) and the DSACP gather buffer are invisible to vLLM's memory profiling; the deployment must therefore reserve margin (lower gpu_memory_utilization) or the ring/gather must come from a preallocated workspace.",
+    "mooncake -200 at the same instant indicates the KV store segment is too small for the PD working set; this may also have been contributing memory pressure."
+  ],
+
+  "proposed_mitigations_for_review": [
+    {
+      "change": "P gpu_memory_utilization 0.95 -> 0.88",
+      "rationale": "leave ~11 GiB for DSACP all_gather transient + recent128 rings + allocator fragmentation",
+      "status": "proposed, not yet applied"
+    },
+    {
+      "change": "mooncake.json global_segment_size 1GiB -> 32GiB, local_buffer_size 1GiB -> 8GiB",
+      "rationale": "error_codes=[-200] with 31 concurrent 11k-token prefills",
+      "status": "proposed"
+    },
+    {
+      "change": "sfa_recent128.prefix_cache_slots 16 -> 4",
+      "rationale": "reduce per-layer sidecar footprint and prefix capture churn while keeping APC functional",
+      "status": "proposed"
+    },
+    {
+      "change": "run one control experiment with --enable-prefix-caching removed",
+      "rationale": "confirm whether prefix capture/drop churn is required to trigger the failure once the OOM is removed",
+      "status": "proposed"
+    }
+  ],
+
+  "questions_for_codex": [
+    "Should the DSACP all_gather output buffer be preallocated as a workspace (sized from max_num_batched_tokens and hidden size) instead of torch.empty per forward, so it cannot OOM regardless of gpu_memory_utilization? If yes, is there an existing workspace helper in VA we should reuse?",
+    "What is the intended gpu_memory_utilization for a TP8 DSACP prefill node running recent128 with prefix_cache_slots=16? Our 0.95 clearly has no margin; please state the recomputed margin and whether 0.88 is the right value or whether the proper fix is the workspace above.",
+    "When a step aborts after Capture but before the post-producer callback (e.g. an OOM or a KV-store put failure), who is responsible for aborting the dangling captures? Currently the NEXT begin_step raises PrefixWorkerError and takes the engine down. Should that path instead drop the stale entry and continue, or does the design require failing loudly?",
+    "The mooncake put failure with error_codes=[-200] happened for 14 keys in the same step as the OOM. Is -200 purely store capacity, or can it also indicate the client-side buffer being unable to pin memory under NPU memory pressure? What global_segment_size/local_buffer_size do you recommend for 31 concurrent 11464-token prefills?",
+    "Is the HCCL EI0002 'waiting peer rank 3' additive evidence for the same root cause, or should we separately check whether recent128's per-rank control flow can diverge (e.g. one rank dropping a prefix entry while another keeps it), which would make ranks arrive at different collectives and time out even without an OOM?"
+  ],
+
+  "evidence_files": {
+    "P_console": "/home/z00957521/logs/server_p.console.log (1.66 MB, contains the 16:01 OOM traceback, mooncake -200 lines, PrefixWorkerError, and the 16:31 EI0002 + dump_input)",
+    "P_structured": "/home/z00957521/logs/server_p.log",
+    "note": "each relaunch truncates both files; the 16:01 evidence survives only because P was not restarted between 16:01 and 16:31"
+  },
+
+  "current_state": "P not running (5 defunct vllm processes left, health 000, port 8666 closed); D healthy (health 200) with serving_native; proxy up on 19800 but reporting zero healthy decode instances because the earlier P-side failures stale the state machine"
+}
