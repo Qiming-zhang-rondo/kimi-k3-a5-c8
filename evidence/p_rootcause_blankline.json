@@ -1,0 +1,47 @@
+{
+  "title": "RESOLVED: P 15:29 OOM root cause was a blank line inserted into the vllm argument continuation, which dropped all flags after --max-num-batched-tokens (TP/DP/KV/additional_config), forcing TP=1 uniproc and weight-stage OOM",
+  "date": "2026-12-18",
+  "supersedes": "evidence/p_1529_oom.json (4cadb99) 鈥?the residual-memory and duplicate-instance hypotheses are NOT the explanation for the 15:20/15:26/15:29 series",
+
+  "root_cause": {
+    "what_happened": "While adding --long-prefill-token-threshold 1024 for 19a4429, an extra blank line was left inside the nohup vllm serve argument list. In bash an empty line terminates the continued command, so every flag after --max-num-batched-tokens was never passed to vllm.",
+    "dropped_flags": ["--served-model-name", "--gpu-memory-utilization", "--tensor-parallel-size 8", "--data-parallel-size", "--data-parallel-size-local", "--data-parallel-address", "--max-num-seqs", "--enforce-eager", "--async-scheduling", "--enable-expert-parallel", "--quantization ascend", "--enable-prefix-caching", "--enable-prompt-tokens-details", "--enable-auto-tool-choice", "--tool-call-parser", "--reasoning-parser", "--speculative-config (deepseek_mtp)", "--profiler-config", "--kv-transfer-config", "--kv-cache-dtype fp8", "--attention-config", "--additional_config (incl. sfa_recent128 max_query_chunk=1024)"],
+    "consequence_chain": [
+      "vllm ran with default TP=1 and no DP, no PD kv-transfer, no recent128 config",
+      "EngineCore logged world_size=1 / uniproc_executor / TP rank 0",
+      "a single process attempted to materialise the whole MXFP4 MoE model",
+      "torch.empty for w13_weight asked for 3.00 GiB when 89.09 GiB was already allocated on NPU 0 -> OutOfMemoryError",
+      "identical numbers (89.09 already allocated / 89.10 reserved / 1.64 free) at 15:20:56, 15:26:19, 15:29:58 because each attempt was the same deterministic TP=1 allocation sequence, not residual memory and not duplicate instances"
+    ],
+    "why_bash_syntax_check_passed": "the truncated line --long-prefill-token-threshold 1024 was still a valid bash simple command, and the trailing empty line is syntactically legal; bash -n cannot detect a semantically truncated argument list"
+  },
+
+  "fix_applied": {
+    "file": "/home/z00957521/a5_1p1d/run_p_hot128.sh",
+    "changes": [
+      "removed the standalone --long-prefill-token-threshold line",
+      "appended --long-prefill-token-threshold 1024 to the --max-num-batched-tokens line so no new continuation is introduced",
+      "removed the blank line inside the vllm argument block (the actual breaker)"
+    ],
+    "verification": [
+      "bash -n -> SYNTAX_OK",
+      "argument lines 157..180 form one continuous continuation ending at '> \"${LOG_PATH}/server_p.console.log\" 2>&1 &'",
+      "each critical flag present exactly once: --tensor-parallel-size, --data-parallel-size, --data-parallel-size-local, --kv-transfer-config, --additional_config, --long-prefill-token-threshold, --max-num-batched-tokens",
+      "additional_config still carries sfa_recent128 max_query_chunk=1024 (19a4429 steady state) and batch budget stays 32000"
+    ],
+    "backups": ["run_p_hot128.sh.bak_mqc (pre-19a4429)", "run_p_hot128.sh.bak_beforefix", "run_p_hot128.sh.bak_blankline"]
+  },
+
+  "expected_state_after_relaunch": {
+    "world_size": 8,
+    "executor": "multiproc (8 Worker_TP processes)",
+    "log_must_show": "Chunked prefill is enabled with max_num_batched_tokens=32000",
+    "ring_bound": "max_query_chunk=1024 restored so the 1145.19 MiB/layer footprint cannot occur"
+  },
+
+  "noted_but_secondary": [
+    "max_cudagraph_capture_size=512 is below the 1024 decode demand (vllm_ascend issue #8240 warning); decide separately whether to raise it",
+    "NPU Triton causal_conv1d_update unavailable -> PyTorch fallback that syncs per request and can stall decode-FULL graph capture",
+    "the earlier bind_metadata error (max_query_len 11452 > 1024) and the PrefixWorkerError still require a genuine retest now that TP8/PD/recent128 flags are actually reaching vllm"
+  ]
+}
