@@ -1,0 +1,53 @@
+{
+  "title": "util=0.88 deployed + APC fix deployed; accuracy stable (91.92% / 89.39%) but a 32-concurrency burst still OOMs P at a DIFFERENT site (sfa_v1 _q_proj_and_k_up_proj, 250 MiB) 鈥?activation budget, not the gather",
+  "date": "2026-12-21",
+  "follows_up": "8de1dcd (APC recovery + 0.88 retest instruction) and 09d2404/f644755 (the OOM chain)",
+  "summary": "We deployed 8de1dcd's overlay (abort_prefix_step present, IMPORT_OK) and set P's GPU_MEMORY_UTILIZATION to exactly one value 0.88, then ran the Codex-requested sequence: single long request, repeat-prefix, concurrency 8 class load, and finally concurrency 32. Accuracy rounds are stable and OOM-free. The 32-concurrency burst still kills P, but the failing allocation moved away from the DSACP gather to the Q/K projection path, so the opt-in gather patch would not address it.",
+
+  "what_was_deployed": {
+    "overlay": "framework_integration/sfa_recent128 from 8de1dcd -> /tmp/mxllm-split4-experiment/sfa_recent128 (42 .py)",
+    "verification": "serving_runner.py contains abort_prefix_step (2 hits); contract.py contains serving_native (7 hits); import smoke IMPORT_OK; backup kept at sfa_recent128.bak_8de1dcd",
+    "util": "launch_hot_p.sh now has exactly one line: export GPU_MEMORY_UTILIZATION=0.88 (previously duplicated 0.9/0.85; the duplicate was removed)",
+    "other_params_unchanged": "max_query_chunk=1024, preprocess=preserve, --max-num-batched-tokens 32000 --long-prefill-token-threshold 1024, TP8, DP1, max_num_seqs=32, MTP num_spec_tokens=1, prefix_cache_slots=16, enable_prefix_caching=True"
+  },
+
+  "accuracy_results_valid": {
+    "round_1": {"dir": "/tmp/gpqa_result/20261218_183059", "window": "18:30:59 -> 19:49", "GPQA_diamond_accuracy": 91.92, "questions": 198},
+    "round_2": {"dir": "/tmp/gpqa_result_r2/20261218_201313", "window": "20:13 -> 21:35", "GPQA_diamond_accuracy": 89.39, "questions": 198},
+    "run_to_run_delta": "2.53 points with temperature=1.0, top_p=0.95, ignore_eos=False",
+    "service_health_during_both_rounds": "P/D/proxy all 200 continuously; NPU out of memory = 0; PrefixWorkerError = 0",
+    "note": "these two rounds are the first clean end-to-end numbers on the 8de1dcd overlay and they also prove the NOC-pull plus BF16-tail data path does not crash under sustained 8-worker inference"
+  },
+
+  "concurrency_32_failure": {
+    "when": "21:44:31",
+    "command": "aiperf profile --url http://172.16.0.42:19800 --model glm --tokenizer <local> --endpoint-type chat --streaming --concurrency 32 --warmup-request-count 1 --request-count 50 --isl 11452 --osl 720 --output-artifact-dir /tmp/aiperf_pd_32",
+    "aiperf_behaviour": "dispatch pattern was concurrency_burst: all 50 requests released at once; sent=50 completed=50 cancelled=0 worker_errors=50; elapsed 4.93 s; success_records=0",
+    "oom": {
+      "message": "NPU out of memory. Tried to allocate 250.00 MiB (NPU 0; 91.75 GiB total capacity; 85.49 GiB already allocated; 85.49 GiB current active; 267.64 MiB free; 85.94 GiB reserved in total by PyTorch)",
+      "allocation_site": "vllm_ascend/attention/sfa_v1.py:2079 forward -> sfa_v1.py:1342 _q_proj_and_k_up_proj",
+      "scheduler_state": "num_running_reqs = 32 (saturated against max_num_seqs=32) immediately before the failure",
+      "budget_arithmetic": "util 0.88 implies a 0.88 * 91.75 = 80.74 GiB planning target, yet the process had 85.49 GiB allocated; the excess 4.75 GiB is activation/transient, which the vLLM budget does not model",
+      "contrast_with_earlier": "the 16:01 and 17:0x failures were in sfa_cp.py:883 _finalize_o_proj all_gather (372 MiB); this one is in the Q/K projection path, i.e. the engine is now failing on a different transient allocation, one step earlier in the layer"
+    },
+    "aftermath": "PrefixWorkerError still appears twice in the log after this OOM; P entered shutdown and health became 000. The APC abort hook runs, but the engine still dies because the OOM is fatal in the worker before any capture bookkeeping can complete."
+  },
+
+  "conclusions_we_draw": [
+    "0.88 is not sufficient together with max_num_seqs=32 and 1024-token chunks on 11452-token prompts: the per-step activation set (32 x 1024 tokens) exceeds the modelled budget by ~4.75 GiB.",
+    "The opt-in gather-output patch would NOT have prevented this failure because the failing allocation is in _q_proj_and_k_up_proj, not the gather.",
+    "Reducing concurrency at the engine level (max_num_seqs) is the direct lever on the activation peak; a client-side reduction alone does not prevent the burst because aiperf released 50 requests simultaneously and the engine admitted 32.",
+    "The engine still cannot survive a fatal worker OOM: it does not surface an error to the clients in a way that leaves the process usable."
+  ],
+
+  "questions_for_codex": [
+    "What is the intended max_num_seqs for a TP8 DSACP prefill node serving 11452-token prompts with max_num_batched_tokens=32000 and long-prefill-token-threshold=1024? We used 32 and it saturates the activation budget; is 8 or 16 the number you would certify, and does that interact with the D-side DP8 configuration?",
+    "Should the per-step activation/transient set (Q/K projections, MLA up-proj, DSACP gather) be part of the memory budget calculation, or is the deployment expected to reserve a fixed slack on top of gpu_memory_utilization? If the latter, what slack do you require for this model (we currently see the peak exceed the target by 4.75 GiB at 32 x 1024)?",
+    "Does aiperf's concurrency_burst pattern represent a workload you consider valid for this deployment? If a burst of 32 is out of scope, please state the certified concurrency so we stop burning machine time on an unreachable target.",
+    "Given the failing site moved from the DSACP gather to _q_proj_and_k_up_proj, is there a second workspace-style fix for the Q/K projection buffers, or is the correct answer purely a smaller max_num_seqs?",
+    "After a fatal worker-level OOM the engine terminates and /health goes 000. We need a deterministic way to distinguish 'OOM-killed' from 'wedged' from 'healthy' without reading process logs. Is there an existing metric or exit code we should alert on?",
+    "For the accuracy comparison we still owe you: two rounds gave 91.92 and 89.39 at temperature=1.0, a 2.53-point spread. What protocol do you want for the hot128 vs pure-C4 comparison (temperature=0? three rounds? fixed seed?) so the delta is interpretable?"
+  ],
+
+  "state_now": "P stopped (health 000) with a 302 MB vllm residue on NPU 0; D healthy at 200; proxy up; NPU cards idle and therefore at risk of being claimed by the site's occupy_task guard after 30 idle minutes"
+}
