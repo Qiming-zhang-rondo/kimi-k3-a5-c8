@@ -68,8 +68,8 @@
 <rect x="32" y="1295" width="1176" height="334" rx="13" fill="#ffffff" stroke="#cbbbeb" stroke-width="1.5"/>
 <rect x="58" y="1374" width="354" height="115" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
 <text x="235" y="1410.5" text-anchor="middle" fill="#1556a0" font-size="21" font-weight="660">D 端环容量</text>
-<text x="235" y="1440.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">实测 1152 行 / 槽</text>
-<text x="235" y="1468.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">预算 64 时可选 256 行 / 槽</text>
+<text x="235" y="1440.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">原配置 1152 行 / 槽</text>
+<text x="235" y="1468.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">启用缩容后实测 256 行 / 槽</text>
 <rect x="443" y="1374" width="354" height="115" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
 <text x="620" y="1410.5" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">混合精度读取</text>
 <text x="620" y="1440.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">窗口内使用 BF16</text>
