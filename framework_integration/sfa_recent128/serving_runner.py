@@ -202,7 +202,11 @@ def install_runner_hooks(runner_class=None, builder_class=None):
                 # Nonzero births still require real prefix/PD BF16 delivery.
                 runner._recent128_scheduler_observation = observe_scheduler_step(
                     state, scheduler_output, runner=runner)
-                return execute(runner, scheduler_output, *args, **kwargs)
+                output = execute(runner, scheduler_output, *args, **kwargs)
+                if os.environ.get("SFA_HOT128_PA") == "1" and getattr(scheduler_output,"total_num_scheduled_tokens",0)>0:
+                    from .pa_runtime import snapshot
+                    snapshot(state)
+                return output
             except Exception:
                 if prefix_started:
                     try:

@@ -78,6 +78,10 @@ class ControlSocket:
 
 
 class LegacyTailBridge:
+    # A native socket timeout bounds one RPC. Publishing all layers after a
+    # batched prefill can legitimately span several successful NOT_READY RPCs.
+    publication_timeout = 30.
+
     def __init__(self, worker):
         import torch
         self.worker = worker
@@ -303,10 +307,14 @@ class LegacyTailBridge:
 
     def control(self, command):
         # Runs in the native source control thread; no extra listener/port.
+        # pin() can hold the lock over device synchronization and all layers.
+        # Keep the socket responsive while it is busy. Never skip an ACK.
         request_id = command.get("request_id")
         receiver_id = command.get("receiver_id")
         _require(isinstance(receiver_id, str) and bool(receiver_id), "BF16 control requires receiver identity")
-        with self.lock:
+        if not self.lock.acquire(blocking=command.get("action") != "describe"):
+            return dict(status="NOT_READY")
+        try:
             if command.get("action") == "ack":
                 accepted = self.lifetime.ack(request_id, receiver_id, command.get("nonce"))
                 if accepted:
@@ -346,6 +354,8 @@ class LegacyTailBridge:
             return dict(status="READY", descriptor=descriptor.to_dict(),
                         registered_extent=dict(self.arena.registered_extent),
                         source_identity=identity)
+        finally:
+            self.lock.release()
 
     def discard_unrequested(self, request_ids):
         with self.lock:
@@ -406,14 +416,23 @@ class LegacyTailBridge:
             peer = dict(meta)
             command = dict(protocol=_EXT, action="describe", request_id=peer["remote_request_id"],
                            receiver_id=plan["receiver_id"])
-            deadline = time.monotonic() + min(float(getattr(thread, "timeout", 30)), 30.)
+            started = time.monotonic()
+            deadline = started + self.publication_timeout
+            polls = 0
             while True:
                 metadata, response = self.exchange(thread, peer, command)
                 if response.get("status") != "NOT_READY":
                     break
-                _require(time.monotonic() < deadline, "Source has not pinned the committed BF16 tail")
-                time.sleep(.01)
+                polls += 1
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(remaining, .01 * min(polls, 5)))
+                _require(time.monotonic() < deadline, "Source has not pinned the committed BF16 tail "
+                         f"after {self.publication_timeout:g}s, polls={polls}")
             _require(response.get("status") == "READY", "BF16 source did not publish a tail")
+            if polls:
+                _LOGGER.info("RECENT128_PD_PUBLICATION_WAIT handshake=%d polls=%d wait_ms=%.1f",
+                             peer["remote_handshake_port"], polls, (time.monotonic() - started) * 1000)
             descriptor = TailDescriptor.from_dict(response["descriptor"])
             _require(descriptor.request_id == peer["remote_request_id"] and descriptor.end == plan["end"],
                      "BF16 PD request or committed boundary mismatch")

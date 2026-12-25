@@ -207,6 +207,8 @@ class ServingReader:
         _require(not self.direct_query or config.single_pass_kernel == "batched_kv_split4",
                  "Direct query requires the batched_kv_split4 reader")
         self.config, self.impl = config, impl
+        self.pa_on=(os.environ.get("SFA_HOT128_PA")=="1" and self.direct_query
+                    and os.environ.get("REQUEST_PD_ROLE")=="decode")
         self.bridge = (load_bridge(config.source_root, config.library_dir)
                        if config.single_pass_kernel == "batched_v4" else
                        load_bridge(config.source_root, config.library_dir, config.single_pass_kernel))
@@ -259,6 +261,9 @@ class ServingReader:
         lane = self._plan_lane(device)
         local_key = (str(device), lane, t, b, pages, columns, pools, capacity)
         key = (self.config.single_pass_kernel, str(self.config.library_dir), str(self.config.source_root), *local_key, self.heads, float(self.impl.scale))
+        from .pa_runtime import eligible
+        pa=eligible(getattr(self,"pa_on",False),self.heads,t,b,pages,columns)
+        key += ("pa01",pa)
         large_t = (t > 8 and pages*128 >= 2048 and getattr(self, "_large_t_direct_query", False))
         max_aic = 16
         if large_t:
@@ -283,12 +288,18 @@ class ServingReader:
                                  actual.get("aic_count") == min(16, t * expected_splits) and
                                  actual.get("selected_path") == ("kv_split" if expected_splits > 1 else "batched_v4"),
                                  "Prepared split scheduler does not match the explicit padded-row policy")
+                mapper = None
                 direct_plans = ()
                 direct_configurations = ()
                 if (getattr(self, "direct_query", False) and self.heads % 64 == 0 and
                         (serving_split_count(t, pages * 128) > 1 or large_t)):
                     options = (max_aic,) if large_t else ()
-                    direct_plans = tuple(self.direct_bridge.prepare_direct(query[g], b, pages*128, columns,
+                    selected_bridge = self.direct_bridge
+                    if pa:
+                        from .pa_runtime import Mapping
+                        mapper = Mapping(torch, device, t, b, columns)
+                        selected_bridge = mapper.bridge
+                    direct_plans = tuple(selected_bridge.prepare_direct(query[g], b, pages*128, columns,
                         capacity, pools, float(self.impl.scale), g*64, self.heads, *options) for g in range(groups))
                     descriptions = tuple(dict(plan.configuration()) for plan in direct_plans)
                     direct_configurations = descriptions
@@ -301,7 +312,7 @@ class ServingReader:
                                  (not large_t or actual.get("reduction_launches") == 0),
                                  "NoPack plan does not match the prepared split bucket")
                     plan_configurations += descriptions
-                _PLANS[key] = dict(query=query, plans=plans, direct_plans=direct_plans,
+                _PLANS[key] = dict(query=query, plans=plans, direct_plans=direct_plans, pa_mapper=mapper,
                     direct_configurations=direct_configurations, large_t_direct_query=large_t,
                     plan_configurations=plan_configurations,
                     indices=torch.empty((t,1,2048), device=device, dtype=torch.int32),
@@ -413,6 +424,13 @@ class ServingReader:
                 getattr(self, "_direct_format_probe", None), large_t=scratch.get("large_t_direct_query", False))
             if use_direct:
                 _require(bool(scratch.get("direct_plans")), "Prepare NoPack plans before Graph capture")
+        mapper = scratch.get("pa_mapper") if use_direct else None
+        if mapper is not None:
+            if direct_indices:
+                torch.where(valid_view, topk, scratch["index_pad"], out=scratch["indices"])
+                launch_indices=scratch["indices"]
+            launch_indices=mapper.map(torch, launch_indices, ring_binding.token_positions,
+                                      launch_table, launch_qcum)
         active_plans = scratch["direct_plans"] if use_direct else scratch["plans"]
         packed_once = (not use_direct and self.config.single_pass_kernel == "batched_kv_split4" and
                        getattr(self,"fused_query_pack",False))
@@ -444,7 +462,7 @@ class ServingReader:
         pack_implementation = ("inside_attention_l1" if use_direct else
                                self._query_packers[key].last_implementation if packed_once else "original_view_copies")
         direct_configuration = (scratch.get("direct_configurations") or ({},))[0] if use_direct else {}
-        self.last_call_metadata = dict(kernel=self.config.single_pass_kernel, tokens=t, requests=b,
+        self.last_call_metadata = dict(kernel=self.config.single_pass_kernel, tokens=t, requests=b, pa_mapped=mapper is not None,
             split_count=splits, aic_count=direct_configuration.get("aic_count", min(16,t*splits)),
             selected_path=("kv_split_nopack" if splits>1 else "batched_v4_nopack") if use_direct else "kv_split" if splits>1 else "batched_v4",
             kernel_entry=(direct_configuration.get("kernel_entry",

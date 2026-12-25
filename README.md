@@ -1,79 +1,38 @@
-# GLM Recent-128 · MXLLM 隔离接入及服务实测
+# GLM‑5.3 · Hot128 融合稀疏 Attention
 
-内网 Agent 从 [AGENTS.md](AGENTS.md) 与 [VA_TODAY.md 续跑步骤](VA_TODAY.md#resume) 开始。上一轮 64c26d7 已校验双库。请用新脚本处理旧包冲突，完成实际 MXLLM 接入，确认每个 D rank 的小 T 新内核命中和 A/B 精度，再测 TTFT、TPOT。只在已授权的隔离测试资源执行。
+**本分支供代码评审。** 保留 QLI 选中的 TopK 与 MXFP4 主缓存。对每个 Query，在选中集合内用 BF16 读取最近 128 个位置，其余位置从 C4 主缓存取数。当前块直接读已有的 BF16 数据。P 每层只持久保存 128 行历史。
 
----
+[算子源码](hot128/ring128/) · [P 端接入](hot128/p_overlay/) · [D 端与共同代码](framework_integration/sfa_recent128/) · [构建和复现](hot128/README.md) · [单算子原始配对](hot128/results/paired.jsonl)
 
-以下保留早期实验记录，旧任务指令不适用于本轮。
+## 版本和结论
 
-This branch contains an original packaged kernel snapshot, a corrected scalar
-merge contract helper, and integration notes. It is **not yet a buildable or
-callable fused attention operator**.
+| 范围 | 做了什么 | 验证到哪一步 |
+|---|---|---|
+| 固定 128 行的原版 | P 按层直读当前块，先读后提交。D 保持原实现 | 已做 1P1D，APC、MTP3、跨机交接均有记录。长请求仍有个别无有效增量的流 |
+| 本分支的大 Prefill 优化 | 有效前缀裁剪、避免冗余掩码、按需创建备用计划、复用输出 | A5 已编译并运行 10 组单算子 A/B。尚未确认整模型 TTFT、TPOT、峰值显存和精度收益 |
+| PD 混部 | 若共用一个实例，可免去跨机传输的热尾缓冲 | 固定 128 直读当前仅对 P 的 eager 路径启用。混部路径待适配 |
 
-**Native source candidate is now implemented in [experimental/](experimental/README.md).**
-It includes the new entry, cold-state parameter wiring, real MicroAPI/DMA merge,
-FP32 final store, proto/API declarations and a separate Torch bridge. SDK build,
-host/API generation/registration and A5 execution remain unverified.
+A5 单算子在 H64、TopK 2048 满行时，本地 3968 行从 15.533 ms 降至 13.547 ms，4000 行从 15.527 ms 降至 13.517 ms。两项配对降幅分别为 **12.75% 和 12.93%**。对照为同进程、同库的固定 128 行旧入口。10 组中两版输出、写回的 BF16 历史和标签逐元素相同。[测量范围与全部形状](hot128/results/operator.md)
 
-## Current status
+## 同事从哪里开始看
 
-- Original `original/` snapshot preserved.
-- Corrected helper uses flattened token/head row mapping and independent cold
-  element type; it distinguishes cold GM D from the local UB row stride.
-- Present invalid max/sum produces a visible nonfinite result, including
-  one-sided cases. Empty sides are ignored.
-- Shifted log weights avoid overflow when two positive finite sums are large.
-- A local C++ compiler directly builds and executes the actual helper header
-  with minimal host tensor stubs. This checks C++ scalar logic, not AscendC.
-- Native source wiring and interface source are implemented in `experimental/`.
-  Host tiling/API generation, device compilation and A5 performance are still
-  **not validated**; the uploaded API declaration is not an exported symbol.
+1. [每步的路由表和历史环](hot128/p_overlay/shared_prefill.py) 与 [本层提交时序](hot128/p_overlay/direct_prefill.py) 控制跨块、APC 快照和 MTP 回滚。相同槽位上的多次写入只保留本次最新有效位置。
+2. [读热行](hot128/ring128/chunk_reader.h)、[提交历史](hot128/ring128/chunk_commit.asc)、[有效前缀](hot128/ring128/p_fast/prefill_tiles.h) 和 [A5 内核生成](hot128/ring128/p_fast/device.py) 是重点。冷行 MXFP4 反量化为 BF16 后参与 QK 和 PV。
+3. [P 端算子选择](hot128/p_overlay/serving_reader.py) 保留 S1/S2/S4。只对符合条件的大 T 启用新 S1。[D 端入口](framework_integration/sfa_recent128/serving_reader.py) 沿用原图路径。
+4. P、D 通过 MooncakeConnectorV1 交接主 KV 与已提交的热尾。[发送端](hot128/p_overlay/pd_mooncake.py) 与 [接收端](framework_integration/sfa_recent128/pd_mooncake.py) 共用 `recent128_tail_v2` 协议。
 
-The uploaded Python checks only run Torch formulas. They now fail with a
-nonzero exit code on an assertion failure and identify their scope explicitly.
+## 显存按单卡核算
 
-## Files
+历史配置为 79 层、每行 1168 字节，P 有 32 个请求槽，D 每个 DP 有 16 个请求槽。每端另有 16 个 APC 快照槽。单请求 1024 是分块上限，热窗口固定 128。P 的主 KV 预算变化和启动后注册的传输区分别列出。
 
-```
-arch35/cold_state_merge.h                 corrected scalar contract helper
-original/                               unmodified packaged source snapshot
-tests/test_uploaded_merge_regressions.py actual-header host C++ regression tests
-tests/cpp_stubs/                         minimal host-only LocalTensor stub
-tests/verify_merge.py                    Torch formula checks only
-tests/verify_merge_t3_fixed.py           Torch formula checks only
-INTEGRATION.md                          verified mapping and remaining work
-```
-
-Run the host-only regression tests (Python standard library + a C++ compiler):
-
-```bash
-python3 -m unittest discover -s tests -p 'test_uploaded_merge_regressions.py' -v
-```
-
-No torch, AscendC SDK or NPU is used by these host tests. Passing them does not
-establish device intrinsic support, rounding equivalence, UB/synchronization,
-native ABI integration or hardware speed.
-
-## Actual measured baseline, supplied by the A5 experiment
-
-B1/Q4/K8192/H64/D512/RoPE64/TopK2048/W128, fixed synthetic selection with
-128 hot hits per query:
-
-| Path | Full pipeline us | Paired W0 ratio | Relative L2 vs BF16 |
+| 配置 | 常驻热环和 APC 估算 | 已记录的主 KV 可用量 | 额外热尾传输注册区 |
 |---|---:|---:|---:|
-| Native C4 W0 | 87.53 | — | 0.10410 |
-| BF16 hot + existing Triton merge | 126.17 | 1.438 | 0.099006 |
-| C8 hot + existing Triton merge | 128.57 | 1.466 | 0.099081 |
-| New AscendC fused operator | **not measured** | — | — |
+| P 纯 C4 | 0 | 11.98 GiB | 0 |
+| P 最早版，每槽 1152 行 | 3.344 GiB | 8.63 GiB | 362 MiB |
+| P 固定 128 行直读 | 0.528 GiB | 11.45 GiB | 362 MiB |
+| D 纯 C4 | 0 | 8.87 GiB | 0 |
+| D 当前每槽 1152 行 | 1.760 GiB | 7.11 GiB | 182 MiB |
 
-These are prior baseline measurements, not results from this branch.
-The current target is to preserve the native BF16 hot reader and merge cold
-state at its final epilogue. The standalone merge's measured stage duration
-cannot simply be subtracted from full-pipeline time. No 87us target is promised.
+以上为之前版本的分配记录。P 的 0.528 GiB 包含约 360 MiB 的热环和 180 MiB 的快照。注册区另有对齐开销。临时张量、图、通信和分配器峰值要单独测。不能用单层几十 MiB 代替整卡开销。
 
-## Provenance
-
-Reviewed uploaded branch head: `7e1f007fab89a77f8e6ef6728a3cf91e36c5dba4`.
-The upload does not establish which exact deployed Cloud/CANN binary the
-snapshot matches. Confirm that from the working container before rebuilding.
-
+本分支从 `0e84686` 派生。旧任务、旧启动指令和早期实验仅作[历史背景](README-historical.md)。请以本页及 `hot128/` 的复现步骤为准。

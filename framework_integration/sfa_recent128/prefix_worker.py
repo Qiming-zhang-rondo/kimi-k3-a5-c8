@@ -212,6 +212,7 @@ class PrefixWorker:
         self._ready_receipts, self._restore_receipts, self._failures = [], [], []
         self._empty_receipt = Receipt(worker_id)
         self.stats = dict(capture_queued=0, capture_ready=0, restore_complete=0, failures=0)
+        self.last_failure = None
         _require(getattr(state, "prefix_worker", self) is self,
                  "One serving state cannot have independent prefix worker catalogs")
         state.prefix_worker = self
@@ -239,6 +240,8 @@ class PrefixWorker:
 
     def _failure(self, plan, reason):
         self.stats["failures"] += 1
+        self.last_failure = dict(op=type(plan).__name__, end=plan.key.end,
+                                 frontier=getattr(plan, "frontier", None), reason=str(reason)[:256])
         self._failures.append(Failure(plan, str(reason)[:256]))
 
     def _validate_plan(self, plan):
@@ -543,6 +546,7 @@ class PrefixWorker:
     def diagnostics(self):
         """Host counters only; do not query/wait/copy device tensors here."""
         return dict(worker_id=self.worker_id, slots=self.slots,
+            last_failure=self.last_failure,
             copy_backend=getattr(self.state, "prefix_copy_backend", "torch_reference"),
             layers=len(self._layers), counters=dict(self.stats),
             layer_manifest=getattr(self.state, "prefix_layer_manifest", None),

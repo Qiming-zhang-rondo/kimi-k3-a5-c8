@@ -121,6 +121,9 @@ class PrefixController:
                  "Catalog workers do not match the real logical parallel ranks")
         self._hash_extractor = hash_extractor or _native_hash
         self._miss_hints = {}
+        # A PD load can precede the first scheduled query by several frames.
+        # A large destination ring cannot recover rows preceding the transfer.
+        self._pd_first_retained = {}
         self._restore_plans = {}
         self._dispatched = set()
         self.last_failures = ()
@@ -323,6 +326,7 @@ class PrefixController:
             _require(type(end) is int and end > 0,
                      "Native PD receive is missing its committed recent128_end")
             pd_receives[request_id] = end
+            self._pd_first_retained[request_id] = max(0, end - 128)
         starts = self._starts(output)
         scheduled = {request_id: count for request_id, count in output.num_scheduled_tokens.items() if count > 0}
         prefix_satisfied_pd = {}
@@ -394,7 +398,8 @@ class PrefixController:
             speculative = getattr(self.vllm_config, "speculative_config", None)
             draft = getattr(speculative, "num_speculative_tokens", 0) if speculative is not None else 0
             draft = draft if type(draft) is int and draft >= 0 else 0
-            retained = max(0, frontier + draft + 1 - self.config.capacity)
+            retained = max(self._pd_first_retained.get(request_id, 0),
+                           frontier + draft + 1 - self.config.capacity)
             ordered = sorted(desired, key=lambda end: (end != latest, -end))
             for end in ordered:
                 if not (0 < end <= cap and end % self.alignment == 0 and max(0, end - 128) >= retained):
@@ -409,6 +414,7 @@ class PrefixController:
                     self._miss_hints.get(request_id, set()).discard(end)
         for request_id in getattr(output, "finished_req_ids", ()):
             self._miss_hints.pop(request_id, None)
+            self._pd_first_retained.pop(request_id, None)
         drops = self.catalog.drain_drops()
         operations = tuple(drops) + tuple(restores) + tuple(captures)
         metadata.recent128_prefix_ops = operations
@@ -484,13 +490,15 @@ def install(scheduler_class=None):
 
     if callable(original_lookup) and not _method_owned(original_lookup):
         @wraps(original_lookup)
-        def lookup(scheduler, request):
+        def lookup(scheduler, request, *args, **kwargs):
+            # vLLM 0.34 can limit a local hit using max_cache_hit_length.
+            # Preserve that cap before choosing the matching BF16 boundary.
             controller = _controller(scheduler)
             if controller is None or _RAW_LOOKUP.get() is controller:
-                return original_lookup(scheduler, request)
+                return original_lookup(scheduler, request, *args, **kwargs)
             token = _RAW_LOOKUP.set(controller)
             try:
-                result = original_lookup(scheduler, request)
+                result = original_lookup(scheduler, request, *args, **kwargs)
             finally:
                 _RAW_LOOKUP.reset(token)
             return _clip_lookup(controller, request, result, 4)

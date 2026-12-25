@@ -95,9 +95,23 @@ int main(){
         read = next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="read")
         calls = [n for n in ast.walk(read) if isinstance(n,ast.Call) and
                  isinstance(n.func,ast.Attribute) and n.func.attr=="where"]
-        self.assertEqual(len(calls),2)
+        # D can directly consume contiguous indices, then mask once for PA.
+        # P handles PA eligibility before choosing whether to mask the input.
+        prefill = any(isinstance(n,ast.FunctionDef) and n.name=="prepare_p_read"
+                      for n in cls.body)
+        expected = ["index_pad", "output_zero"]
+        if not prefill:
+            expected.append("index_pad")
+            pa = next(n for n in ast.walk(read) if isinstance(n,ast.If)
+                      and ast.unparse(n.test) == "mapper is not None")
+            mask = next(n for n in pa.body if isinstance(n,ast.If)
+                        and ast.unparse(n.test) == "direct_indices")
+            self.assertEqual(sum(call in set(ast.walk(mask)) for call in calls),1)
+        self.assertCountEqual([ast.unparse(c.args[2].slice).strip("'") for c in calls],expected)
         for call in calls:
+            self.assertEqual(len(call.args),3)
             self.assertTrue(all(not isinstance(arg,ast.Constant) for arg in call.args[1:3]))
+            self.assertTrue(any(k.arg=="out" for k in call.keywords))
         source = (SINGLE/"run_batched_smoke.py").read_text()
         smoke = ast.parse(source)
         capture = [n for n in ast.walk(smoke) if isinstance(n,ast.Call) and
