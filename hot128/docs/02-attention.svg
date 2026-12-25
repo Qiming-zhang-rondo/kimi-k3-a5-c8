@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="2182" viewBox="0 0 1240 2182" role="img" aria-labelledby="title desc">
+<title id="title">融合 Sparse Attention · AIV 与 AIC 流水</title><desc id="desc">大 Prefill 的 S1 入口。冷端用 MXFP4 存储，矩阵乘使用 BF16 输入与 FP32 累加。</desc>
+<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#546d85"/></marker></defs>
+<g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<rect x="0" y="0" width="1240" height="2182" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<rect x="0" y="0" width="11" height="145" rx="0" fill="#00756d" stroke="none" stroke-width="1.5"/>
+<text x="42" y="39" text-anchor="start" fill="#00756d" font-size="19" font-weight="700">GLM-5.3    /    HOT128     +     ASCEND A5</text>
+<text x="1196" y="39" text-anchor="end" fill="#42596f" font-size="19" font-weight="600">DATA FLOW     02   /   03</text>
+<text x="42" y="88" text-anchor="start" fill="#112a43" font-size="37" font-weight="700">融合 Sparse Attention · AIV 与 AIC 流水</text>
+<text x="42" y="128" text-anchor="start" fill="#42596f" font-size="22" font-weight="400">大 Prefill 的 S1 入口。冷端用 MXFP4 存储，矩阵乘使用 BF16 输入与 FP32 累加。</text>
+<rect x="32" y="164" width="1176" height="210" rx="13" fill="#ffffff" stroke="#cbd6e1" stroke-width="1.5"/>
+<rect x="58" y="235" width="354" height="111" rx="9" fill="#f6f2fe" stroke="#cbbbeb" stroke-width="1.5"/>
+<text x="235" y="269.5" text-anchor="middle" fill="#65449a" font-size="22" font-weight="660">Q · BF16 分离输入</text>
+<text x="235" y="299.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">NoPE [T, 64, 512]</text>
+<text x="235" y="327.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">RoPE [T, 64, 64]</text>
+<rect x="443" y="235" width="354" height="111" rx="9" fill="#f6f8fb" stroke="#cbd6e1" stroke-width="1.5"/>
+<text x="620" y="269.5" text-anchor="middle" fill="#112a43" font-size="22" font-weight="660">QLI 已选索引</text>
+<text x="620" y="299.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">有效 ID 可无序</text>
+<text x="620" y="327.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">尾部连续填 −1</text>
+<rect x="828" y="235" width="354" height="111" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="1005" y="269.5" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">KV 与路由信息</text>
+<text x="1005" y="299.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">分页 C4、当前块、历史环</text>
+<text x="1005" y="327.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">block table 与请求标签</text>
+<rect x="32" y="412" width="1176" height="217" rx="13" fill="#ffffff" stroke="#a5c8ef" stroke-width="1.5"/>
+<rect x="58" y="487" width="1124" height="113" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
+<text x="620" y="522.5" text-anchor="middle" fill="#1556a0" font-size="22" font-weight="660">End 查找首个全空 tile，Valid 处理最后一个不满的 tile</text>
+<text x="620" y="552.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">每个 tile 最多 128 个候选，满 TopK 共 16 个。无效 Query 或空行保留预先清零的输出。</text>
+<text x="620" y="580.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">T 是本卡补齐后的 Query 行数。对每个有效的已选位置 k，按 0 ≤ q − k &lt; 128 判断热行。</text>
+<path d="M620 346 L620 487" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M1005 346 L1005 487" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="32" y="668" width="1176" height="427" rx="13" fill="#ffffff" stroke="#97d7cb" stroke-width="1.5"/>
+<rect x="58" y="746" width="354" height="140" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
+<text x="235" y="780.5" text-anchor="middle" fill="#1556a0" font-size="21" font-weight="660">冷行 · 窗口外</text>
+<text x="235" y="810.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">按页表解析物理行</text>
+<text x="235" y="838.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">E2M1 × 512 + 16 个 scale</text>
+<text x="235" y="866.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">仅对冷行执行反量化</text>
+<rect x="443" y="746" width="354" height="140" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="620" y="780.5" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">热行 · 当前块</text>
+<text x="620" y="810.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">查本步位置映射</text>
+<text x="620" y="838.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">校验全局行号与 epoch</text>
+<text x="620" y="866.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">直接读取 BF16 原始行</text>
+<rect x="828" y="746" width="354" height="140" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="1005" y="780.5" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">热行 · 历史环</text>
+<text x="1005" y="810.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">当前块没有此位置时</text>
+<text x="1005" y="838.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">检查 bank、pos、epoch</text>
+<text x="1005" y="866.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">读 BF16 或记录故障</text>
+<rect x="58" y="960" width="1124" height="102" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="620" y="1004.5" text-anchor="middle" fill="#00756d" font-size="22" font-weight="660">共同的 BF16 NZ 数据块</text>
+<text x="620" y="1034.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">latent 512 供 K 和 V 复用，RoPE 64 只参与 QK。全热组跳过 C4 反量化。</text>
+<path d="M235 600 L235 746" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M620 600 L620 746" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M1005 600 L1005 746" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M235 886 L235 923 L620 923" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round"/>
+<path d="M620 886 L620 923 L620 923" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round"/>
+<path d="M1005 886 L1005 923 L620 923" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round"/>
+<path d="M620 923 L620 960" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="403.5" y="892" width="433" height="26" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<text x="620" y="911" text-anchor="middle" fill="#42596f" font-size="18" font-weight="550">ReadRecentHotRows  +  DequantKvRouted</text>
+<rect x="32" y="1130" width="1176" height="764" rx="13" fill="#ffffff" stroke="#cbbbeb" stroke-width="1.5"/>
+<rect x="58" y="1209" width="350" height="113" rx="9" fill="#f6f2fe" stroke="#cbbbeb" stroke-width="1.5"/>
+<text x="233" y="1244.5" text-anchor="middle" fill="#65449a" font-size="22" font-weight="660">Q 进入 L1</text>
+<text x="233" y="1274.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">NoPack 分开读取</text>
+<text x="233" y="1302.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">Q NoPE 与 Q RoPE</text>
+<rect x="468" y="1209" width="714" height="113" rx="9" fill="#f6f2fe" stroke="#cbbbeb" stroke-width="1.5"/>
+<text x="825" y="1244.5" text-anchor="middle" fill="#65449a" font-size="22" font-weight="660">AIC · MM1    Q × Kᵀ</text>
+<text x="825" y="1274.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">MTE3 将 KV 送入 L1，MTE1 供数至 L0A / L0B</text>
+<text x="825" y="1302.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">Cube 累加到 L0C，Fixpipe 将 FP32 分数送入 UB</text>
+<path d="M408 1266 L468 1266" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M825 1062 L825 1209" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M235 346 L235 388 L18 388 L18 1266 L58 1266" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="58" y="1391" width="350" height="115" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="233" y="1427.5" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">在线状态 · FP32</text>
+<text x="233" y="1457.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">行最大值 m、行和 l</text>
+<text x="233" y="1485.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">保存旧块的缩放因子</text>
+<rect x="468" y="1391" width="714" height="115" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="825" y="1427.5" text-anchor="middle" fill="#00756d" font-size="22" font-weight="660">AIV · Vec1    在线 Softmax</text>
+<text x="825" y="1457.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">屏蔽无效列，按新最大值缩放、更新统计量</text>
+<text x="825" y="1485.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">将未归一化的指数权重转为 BF16，交给 MM2</text>
+<path d="M825 1322 L825 1391" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="720" y="1344" width="210" height="26" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<text x="825" y="1363" text-anchor="middle" fill="#42596f" font-size="18" font-weight="550">Fixpipe · L0C → UB</text>
+<path d="M468 1448 L408 1448" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="468" y="1573" width="714" height="104" rx="9" fill="#f6f2fe" stroke="#cbbbeb" stroke-width="1.5"/>
+<text x="825" y="1618.5" text-anchor="middle" fill="#65449a" font-size="22" font-weight="660">AIC · MM2    权重 × V</text>
+<text x="825" y="1648.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">复用 MM1 保留在 L1 的 latent，累加至 FP32</text>
+<path d="M825 1506 L825 1573" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="727.5" y="1526" width="195" height="26" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<text x="825" y="1545" text-anchor="middle" fill="#42596f" font-size="18" font-weight="550">MTE3 · UB → L1</text>
+<rect x="58" y="1573" width="350" height="104" rx="9" fill="#f6f8fb" stroke="#cbd6e1" stroke-width="1.5"/>
+<text x="233" y="1604" text-anchor="middle" fill="#112a43" font-size="20" font-weight="660">流水并行</text>
+<text x="233" y="1634" text-anchor="middle" fill="#112a43" font-size="18" font-weight="410">第 i 块执行 Vec0 / MM1</text>
+<text x="233" y="1662" text-anchor="middle" fill="#112a43" font-size="18" font-weight="410">第 i−1 块执行 Vec1 / MM2</text>
+<rect x="58" y="1747" width="1124" height="114" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="620" y="1783" text-anchor="middle" fill="#00756d" font-size="22" font-weight="660">AIV · Vec2    第 i−2 块的输出更新</text>
+<text x="620" y="1813" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">用缩放因子重标定旧累加值，再加当前块 PV 结果。末块按行和归一化。</text>
+<text x="620" y="1841" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">S1 直接输出。S2 / S4 需要额外的跨分片归约。</text>
+<path d="M825 1677 L825 1747" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="715" y="1698" width="220" height="26" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<text x="825" y="1717" text-anchor="middle" fill="#42596f" font-size="18" font-weight="550">Fixpipe · L0C → UB</text>
+<path d="M233 1506 L233 1538 L44 1538 L44 1713 L233 1713 L233 1747" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="32" y="1930" width="1176" height="171" rx="13" fill="#ffffff" stroke="#cbd6e1" stroke-width="1.5"/>
+<rect x="58" y="2001" width="1124" height="76" rx="9" fill="#f6f8fb" stroke="#cbd6e1" stroke-width="1.5"/>
+<text x="620" y="2047" text-anchor="middle" fill="#112a43" font-size="23" font-weight="660">原始 TopK 不变，生成一份 Attention 输出  ·  之后提交历史环</text>
+<path d="M620 1861 L620 2001" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="33" y="165" width="1174" height="50" rx="10" fill="#f6f8fb" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="204" width="1174" height="11" rx="0" fill="#f6f8fb" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="174" width="44" height="30" rx="6" fill="#112a43" stroke="none" stroke-width="1.5"/>
+<text x="72" y="196" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">01</text>
+<text x="110" y="198" text-anchor="start" fill="#112a43" font-size="23" font-weight="650">GM 输入 · TND 查询与分页主缓存</text>
+<text x="1188" y="197" text-anchor="end" fill="#112a43" font-size="19" font-weight="500">H = 64    ·    page = 128    ·    TopK = 2048</text>
+<rect x="33" y="413" width="1174" height="50" rx="10" fill="#eff6ff" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="452" width="1174" height="11" rx="0" fill="#eff6ff" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="422" width="44" height="30" rx="6" fill="#1556a0" stroke="none" stroke-width="1.5"/>
+<text x="72" y="444" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">02</text>
+<text x="110" y="446" text-anchor="start" fill="#1556a0" font-size="23" font-weight="650">AIC 与 AIV · 一致的行号和循环边界</text>
+<text x="1188" y="445" text-anchor="end" fill="#1556a0" font-size="19" font-weight="500">qsfa_recent128_chunk_prefill_nopack</text>
+<rect x="33" y="669" width="1174" height="50" rx="10" fill="#edf9f6" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="708" width="1174" height="11" rx="0" fill="#edf9f6" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="678" width="44" height="30" rx="6" fill="#00756d" stroke="none" stroke-width="1.5"/>
+<text x="72" y="700" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">03</text>
+<text x="110" y="702" text-anchor="start" fill="#00756d" font-size="23" font-weight="650">AIV · Vec0 按行选择 KV 来源</text>
+<text x="1188" y="701" text-anchor="end" fill="#00756d" font-size="19" font-weight="500">MTE2    GM → UB     /     32 行一组</text>
+<rect x="33" y="1131" width="1174" height="50" rx="10" fill="#f6f2fe" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="1170" width="1174" height="11" rx="0" fill="#f6f2fe" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="1140" width="44" height="30" rx="6" fill="#65449a" stroke="none" stroke-width="1.5"/>
+<text x="72" y="1162" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">04</text>
+<text x="110" y="1164" text-anchor="start" fill="#65449a" font-size="23" font-weight="650">Cube 与 Vector · 三阶段流水</text>
+<text x="1188" y="1163" text-anchor="end" fill="#65449a" font-size="19" font-weight="500">图中箭头表示单个 tile 的数据依赖</text>
+<rect x="33" y="1931" width="1174" height="50" rx="10" fill="#f6f8fb" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="1970" width="1174" height="11" rx="0" fill="#f6f8fb" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="1940" width="44" height="30" rx="6" fill="#112a43" stroke="none" stroke-width="1.5"/>
+<text x="72" y="1962" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">05</text>
+<text x="110" y="1964" text-anchor="start" fill="#112a43" font-size="23" font-weight="650">GM 输出 · BF16 [T, 64, 512]</text>
+<text x="1188" y="1963" text-anchor="end" fill="#112a43" font-size="19" font-weight="500">MTE3 写回</text>
+<path d="M38 2125 L1202 2125" fill="none" stroke="#dce5ed" stroke-width="2.25" stroke-linejoin="round"/>
+<text x="38" y="2161" text-anchor="start" fill="#42596f" font-size="18" font-weight="400">源码    prefill_tiles.h   ·   chunk_reader.h   ·   p_fast/device.py   ·   serving_reader.py</text>
+<text x="1202" y="2161" text-anchor="end" fill="#00756d" font-size="18" font-weight="650">Hot128   /   A5</text>
+</g></svg>

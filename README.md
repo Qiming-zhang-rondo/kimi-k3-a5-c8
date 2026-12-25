@@ -14,6 +14,22 @@
 
 A5 单算子在 H64、TopK 2048 满行时，本地 3968 行从 15.533 ms 降至 13.547 ms，4000 行从 15.527 ms 降至 13.517 ms。两项配对降幅分别为 **12.75% 和 12.93%**。对照为同进程、同库的固定 128 行旧入口。10 组中两版输出、写回的 BF16 历史和标签逐元素相同。[测量范围与全部形状](hot128/results/operator.md)
 
+## 算子流程图
+
+[① 主缓存、分块与提交](hot128/docs/01-write.svg) · [② 融合 Attention 内部](hot128/docs/02-attention.svg) · [③ 跨机交接](hot128/docs/03-transfer.svg)
+
+### 01　主 KV 写入、当前块直读与历史提交
+
+![P 端写入主缓存和路由，Attention 后保存 APC 与 MTP 状态，最后提交历史](hot128/docs/01-write.svg)
+
+### 02　AIV 与 AIC 的计算流水
+
+![分离查询和有效前缀、冷行反量化与热行直读、MM1、Softmax、MM2 和输出归约](hot128/docs/02-attention.svg)
+
+### 03　P/D 的主 KV 与热尾交接
+
+![Mooncake 主 KV 路径、热尾收发与 APC 恢复、D 端 MTP 解码](hot128/docs/03-transfer.svg)
+
 ## 同事从哪里开始看
 
 1. [每步的路由表和历史环](hot128/p_overlay/shared_prefill.py) 与 [本层提交时序](hot128/p_overlay/direct_prefill.py) 控制跨块、APC 快照和 MTP 回滚。相同槽位上的多次写入只保留本次最新有效位置。

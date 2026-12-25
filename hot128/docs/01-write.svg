@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="1698" viewBox="0 0 1240 1698" role="img" aria-labelledby="title desc">
+<title id="title">P 端写入与热环提交</title><desc id="desc">本层先读取历史和当前块，完成 Attention 后才覆盖历史。图中每个位置均为请求内的逻辑位置。</desc>
+<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#546d85"/></marker></defs>
+<g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<rect x="0" y="0" width="1240" height="1698" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<rect x="0" y="0" width="11" height="145" rx="0" fill="#00756d" stroke="none" stroke-width="1.5"/>
+<text x="42" y="39" text-anchor="start" fill="#00756d" font-size="19" font-weight="700">GLM-5.3    /    HOT128     +     ASCEND A5</text>
+<text x="1196" y="39" text-anchor="end" fill="#42596f" font-size="19" font-weight="600">DATA FLOW     01   /   03</text>
+<text x="42" y="88" text-anchor="start" fill="#112a43" font-size="37" font-weight="700">P 端写入与热环提交</text>
+<text x="42" y="128" text-anchor="start" fill="#42596f" font-size="22" font-weight="400">本层先读取历史和当前块，完成 Attention 后才覆盖历史。图中每个位置均为请求内的逻辑位置。</text>
+<rect x="32" y="165" width="1176" height="216" rx="13" fill="#ffffff" stroke="#cbd6e1" stroke-width="1.5"/>
+<rect x="58" y="235" width="354" height="119" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="235" y="273.5" text-anchor="middle" fill="#00756d" font-size="22" font-weight="660">当前块 BF16 KV</text>
+<text x="235" y="303.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">latent 512 + RoPE 64</text>
+<text x="235" y="331.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">保留原始行跨度</text>
+<rect x="443" y="235" width="354" height="119" rx="9" fill="#f6f8fb" stroke="#cbd6e1" stroke-width="1.5"/>
+<text x="620" y="273.5" text-anchor="middle" fill="#112a43" font-size="22" font-weight="660">位置与请求身份</text>
+<text x="620" y="303.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">bank · position · epoch</text>
+<text x="620" y="331.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">valid 标记排除填充行</text>
+<rect x="828" y="235" width="354" height="119" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="1005" y="273.5" text-anchor="middle" fill="#00756d" font-size="22" font-weight="660">本层已有历史</text>
+<text x="1005" y="303.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">每请求 128 行 BF16</text>
+<text x="1005" y="331.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">带 position 与 epoch 标签</text>
+<rect x="32" y="414" width="1176" height="348" rx="13" fill="#ffffff" stroke="#a5c8ef" stroke-width="1.5"/>
+<rect x="58" y="487" width="354" height="125" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
+<text x="235" y="528.5" text-anchor="middle" fill="#1556a0" font-size="22" font-weight="660">原生 MXFP4 主缓存</text>
+<text x="235" y="558.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">每 32 维共享 E8M0</text>
+<text x="235" y="586.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">RoPE 维持 BF16</text>
+<rect x="443" y="487" width="354" height="125" rx="9" fill="#f6f8fb" stroke="#cbd6e1" stroke-width="1.5"/>
+<text x="620" y="528.5" text-anchor="middle" fill="#112a43" font-size="21" font-weight="660">make_map</text>
+<text x="620" y="558.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">bank × 1024 + pos % 1024</text>
+<text x="620" y="586.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">写行号、位置和代次</text>
+<rect x="828" y="487" width="354" height="125" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="1005" y="528.5" text-anchor="middle" fill="#00756d" font-size="22" font-weight="660">保留旧环不动</text>
+<text x="1005" y="558.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">槽位为 pos % 128</text>
+<text x="1005" y="586.5" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">旧行仍供块首 Query 使用</text>
+<rect x="58" y="650" width="354" height="86" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
+<text x="235" y="686.5" text-anchor="middle" fill="#1556a0" font-size="21" font-weight="660">分页 C4 · 400 B / 行</text>
+<text x="235" y="716.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">256 B + 128 B + 16 B</text>
+<rect x="443" y="650" width="354" height="86" rx="9" fill="#f6f8fb" stroke="#cbd6e1" stroke-width="1.5"/>
+<text x="620" y="686.5" text-anchor="middle" fill="#112a43" font-size="21" font-weight="660">按表直读当前 BF16 行</text>
+<text x="620" y="716.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">位置映射供本步所有层复用</text>
+<rect x="828" y="650" width="354" height="86" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="1005" y="686.5" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">跨块 BF16 读取</text>
+<text x="1005" y="716.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">检查请求槽、位置和代次</text>
+<path d="M235 354 L235 487" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M620 354 L620 487" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M1005 354 L1005 487" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M235 612 L235 650" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M620 612 L620 650" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M1005 612 L1005 650" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M412 294 L430 294 L430 693 L443 693" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="32" y="805" width="1176" height="217" rx="13" fill="#ffffff" stroke="#97d7cb" stroke-width="1.5"/>
+<rect x="58" y="883" width="1124" height="111" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="620" y="917.5" text-anchor="middle" fill="#00756d" font-size="23" font-weight="660">每个 Query 仅处理 QLI 已选中的位置</text>
+<text x="620" y="947.5" text-anchor="middle" fill="#112a43" font-size="21" font-weight="410">窗口内优先读当前块，跨块时查历史环。窗口外读 C4。</text>
+<text x="620" y="975.5" text-anchor="middle" fill="#112a43" font-size="21" font-weight="410">同层最后一次读取结束后，才允许提交新历史。</text>
+<path d="M235 736 L235 883" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M620 736 L620 883" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M1005 736 L1005 883" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="32" y="1070" width="1176" height="226" rx="13" fill="#ffffff" stroke="#efc886" stroke-width="1.5"/>
+<rect x="58" y="1147" width="544" height="122" rx="9" fill="#fff7e9" stroke="#efc886" stroke-width="1.5"/>
+<text x="330" y="1187" text-anchor="middle" fill="#98520f" font-size="22" font-weight="660">APC · 前缀快照</text>
+<text x="330" y="1217" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">从当前块与旧环取前缀末尾 128 行</text>
+<text x="330" y="1245" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">同一快照槽覆盖全部本地层</text>
+<rect x="638" y="1147" width="544" height="122" rx="9" fill="#fff7e9" stroke="#efc886" stroke-width="1.5"/>
+<text x="910" y="1187" text-anchor="middle" fill="#98520f" font-size="22" font-weight="660">MTP · 撤销记录</text>
+<text x="910" y="1217" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">按需保留最多 4 行将被覆盖的历史</text>
+<text x="910" y="1245" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">对应目标 token 与最多 3 个草稿</text>
+<path d="M330 994 L330 1147" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M910 994 L910 1147" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="32" y="1340" width="1176" height="270" rx="13" fill="#ffffff" stroke="#97d7cb" stroke-width="1.5"/>
+<rect x="58" y="1417" width="354" height="104" rx="9" fill="#f6f8fb" stroke="#cbd6e1" stroke-width="1.5"/>
+<text x="235" y="1448" text-anchor="middle" fill="#112a43" font-size="21" font-weight="660">MTE2 · 读候选</text>
+<text x="235" y="1478" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">每任务管 32 个槽</text>
+<text x="235" y="1506" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">每槽最多 8 个候选</text>
+<rect x="443" y="1417" width="354" height="104" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="620" y="1448" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">选最新有效位置</text>
+<text x="620" y="1478" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">仅比较当前块候选</text>
+<text x="620" y="1506" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">无有效候选时保留旧行</text>
+<rect x="828" y="1417" width="354" height="104" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="1005" y="1448" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">MTE3 · 写回 GM</text>
+<text x="1005" y="1478" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">BF16 latent、RoPE</text>
+<text x="1005" y="1506" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">位置标签与代次标签</text>
+<path d="M330 1269 L330 1302.5 L235 1302.5" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round"/>
+<path d="M910 1269 L910 1302.5 L235 1302.5" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round"/>
+<path d="M235 1302.5 L235 1336" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M235 1391 L235 1417" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M412 1469 L443 1469" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M797 1469 L828 1469" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="620" y="1576" text-anchor="middle" fill="#42596f" font-size="19" font-weight="500">每层每请求只常驻 128 行。跨层复用的是位置映射，各层的 KV 数据相互独立。</text>
+<rect x="33" y="166" width="1174" height="50" rx="10" fill="#f6f8fb" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="205" width="1174" height="11" rx="0" fill="#f6f8fb" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="175" width="44" height="30" rx="6" fill="#112a43" stroke="none" stroke-width="1.5"/>
+<text x="72" y="197" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">01</text>
+<text x="110" y="199" text-anchor="start" fill="#112a43" font-size="23" font-weight="650">GM 输入 · DSACP 之后</text>
+<text x="1188" y="198" text-anchor="end" fill="#112a43" font-size="19" font-weight="500">每个请求每步最多 1024 行</text>
+<rect x="33" y="415" width="1174" height="50" rx="10" fill="#eff6ff" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="454" width="1174" height="11" rx="0" fill="#eff6ff" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="424" width="44" height="30" rx="6" fill="#1556a0" stroke="none" stroke-width="1.5"/>
+<text x="72" y="446" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">02</text>
+<text x="110" y="448" text-anchor="start" fill="#1556a0" font-size="23" font-weight="650">缓存与路由 · 一步内复用位置映射</text>
+<text x="1188" y="447" text-anchor="end" fill="#1556a0" font-size="19" font-weight="500">1024 是路由跨度，历史深度为 128</text>
+<rect x="33" y="806" width="1174" height="50" rx="10" fill="#edf9f6" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="845" width="1174" height="11" rx="0" fill="#edf9f6" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="815" width="44" height="30" rx="6" fill="#00756d" stroke="none" stroke-width="1.5"/>
+<text x="72" y="837" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">03</text>
+<text x="110" y="839" text-anchor="start" fill="#00756d" font-size="23" font-weight="650">融合 Attention · 冷热行共用一条计算流水</text>
+<text x="1188" y="838" text-anchor="end" fill="#00756d" font-size="19" font-weight="500">算子内部见图 02</text>
+<rect x="33" y="1071" width="1174" height="50" rx="10" fill="#fff7e9" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="1110" width="1174" height="11" rx="0" fill="#fff7e9" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="1080" width="44" height="30" rx="6" fill="#98520f" stroke="none" stroke-width="1.5"/>
+<text x="72" y="1102" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">04</text>
+<text x="110" y="1104" text-anchor="start" fill="#98520f" font-size="23" font-weight="650">AIV · 写环之前按需保存</text>
+<text x="1188" y="1103" text-anchor="end" fill="#98520f" font-size="19" font-weight="500">Hot128FixedCaptureQueue</text>
+<rect x="33" y="1341" width="1174" height="50" rx="10" fill="#edf9f6" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="1380" width="1174" height="11" rx="0" fill="#edf9f6" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="1350" width="44" height="30" rx="6" fill="#00756d" stroke="none" stroke-width="1.5"/>
+<text x="72" y="1372" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">05</text>
+<text x="110" y="1374" text-anchor="start" fill="#00756d" font-size="23" font-weight="650">AIV · hot128_commit_history</text>
+<text x="1188" y="1373" text-anchor="end" fill="#00756d" font-size="19" font-weight="500">提交成功后释放本层输入引用</text>
+<path d="M38 1641 L1202 1641" fill="none" stroke="#dce5ed" stroke-width="2.25" stroke-linejoin="round"/>
+<text x="38" y="1677" text-anchor="start" fill="#42596f" font-size="18" font-weight="400">源码    shared_prefill.py   ·   direct_prefill.py   ·   capture.h   ·   chunk_commit.asc</text>
+<text x="1202" y="1677" text-anchor="end" fill="#00756d" font-size="18" font-weight="650">Hot128   /   A5</text>
+</g></svg>

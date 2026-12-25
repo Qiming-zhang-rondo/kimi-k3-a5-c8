@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="1724" viewBox="0 0 1240 1724" role="img" aria-labelledby="title desc">
+<title id="title">P/D 交接 · 主 KV 与 BF16 热尾</title><desc id="desc">MooncakeConnectorV1   /   recent128_tail_v2    ·    P 采用 TP8，D 采用 DP8 × TP1。</desc>
+<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#546d85"/></marker></defs>
+<g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<rect x="0" y="0" width="1240" height="1724" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<rect x="0" y="0" width="11" height="145" rx="0" fill="#00756d" stroke="none" stroke-width="1.5"/>
+<text x="42" y="39" text-anchor="start" fill="#00756d" font-size="19" font-weight="700">GLM-5.3    /    HOT128     +     ASCEND A5</text>
+<text x="1196" y="39" text-anchor="end" fill="#42596f" font-size="19" font-weight="600">DATA FLOW     03   /   03</text>
+<text x="42" y="88" text-anchor="start" fill="#112a43" font-size="37" font-weight="700">P/D 交接 · 主 KV 与 BF16 热尾</text>
+<text x="42" y="128" text-anchor="start" fill="#42596f" font-size="22" font-weight="400">MooncakeConnectorV1   /   recent128_tail_v2    ·    P 采用 TP8，D 采用 DP8 × TP1。</text>
+<rect x="32" y="165" width="1176" height="297" rx="13" fill="#ffffff" stroke="#97d7cb" stroke-width="1.5"/>
+<rect x="58" y="238" width="544" height="112" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
+<text x="330" y="273" text-anchor="middle" fill="#1556a0" font-size="22" font-weight="660">主 KV · 原生分页通路</text>
+<text x="330" y="303" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">MXFP4 latent、BF16 RoPE 与 scale</text>
+<text x="330" y="331" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">保留原有页表和传输流程</text>
+<rect x="638" y="238" width="544" height="112" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="910" y="273" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">BF16 · 按请求冻结尾部</text>
+<text x="910" y="303" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">只导出已提交的位置，排除未接受的草稿</text>
+<text x="910" y="331" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">每层包含 latent、RoPE、位置与代次</text>
+<rect x="58" y="385" width="544" height="56" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
+<text x="330" y="421" text-anchor="middle" fill="#1556a0" font-size="20" font-weight="660">原生 KV 元数据</text>
+<rect x="638" y="385" width="544" height="56" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="910" y="421" text-anchor="middle" fill="#00756d" font-size="20" font-weight="660">热尾描述符与唯一 nonce</text>
+<path d="M330 350 L330 385" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M910 350 L910 385" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="32" y="500" width="1176" height="307" rx="13" fill="#ffffff" stroke="#a5c8ef" stroke-width="1.5"/>
+<rect x="58" y="578" width="544" height="115" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
+<text x="330" y="614.5" text-anchor="middle" fill="#1556a0" font-size="21" font-weight="660">原生 Mooncake 传输</text>
+<text x="330" y="644.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">沿用请求 ID、远端匹配及原生会话</text>
+<text x="330" y="672.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">主缓存按原协议交付给 D</text>
+<rect x="638" y="578" width="544" height="115" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="910" y="614.5" text-anchor="middle" fill="#00756d" font-size="20" font-weight="660">额外热尾协议</text>
+<text x="910" y="644.5" text-anchor="middle" fill="#112a43" font-size="18" font-weight="410">GET_META 扩展校验请求、边界和地址范围</text>
+<text x="910" y="672.5" text-anchor="middle" fill="#112a43" font-size="18" font-weight="410">接收端从一个完整 TP 副本读取全部本地层</text>
+<path d="M330 441 L330 578" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M910 441 L910 578" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="58" y="727" width="544" height="56" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
+<text x="330" y="763" text-anchor="middle" fill="#1556a0" font-size="20" font-weight="660">主 KV 完成条件</text>
+<rect x="638" y="727" width="544" height="56" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="910" y="763" text-anchor="middle" fill="#00756d" font-size="20" font-weight="660">源槽保持占用，直到确认交付</text>
+<path d="M330 693 L330 727" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M910 693 L910 727" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="32" y="850" width="1176" height="404" rx="13" fill="#ffffff" stroke="#97d7cb" stroke-width="1.5"/>
+<rect x="58" y="926" width="354" height="121" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
+<text x="235" y="965.5" text-anchor="middle" fill="#1556a0" font-size="21" font-weight="660">原生主 KV 就绪</text>
+<text x="235" y="995.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">对应当前请求</text>
+<text x="235" y="1023.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">并核对重算与传输失败</text>
+<rect x="443" y="926" width="354" height="121" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="620" y="965.5" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">常规 · 拉取热尾</text>
+<text x="620" y="995.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">校验全部层与标签</text>
+<text x="620" y="1023.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">写入本地槽并绑定新代次</text>
+<rect x="828" y="926" width="354" height="121" rx="9" fill="#fff7e9" stroke="#efc886" stroke-width="1.5"/>
+<text x="1005" y="965.5" text-anchor="middle" fill="#98520f" font-size="21" font-weight="660">特例 · APC 已满足</text>
+<text x="1005" y="995.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">精确匹配本次恢复和边界</text>
+<text x="1005" y="1023.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">等待恢复事件完成</text>
+<path d="M330 783 L330 826 L235 826 L235 926" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M910 783 L910 823 L620 823 L620 926" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M910 823 L1005 823 L1005 926" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="58" y="1120" width="1124" height="103" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="620" y="1165" text-anchor="middle" fill="#00756d" font-size="22" font-weight="660">接收完成条件    主缓存就绪  +  热尾已导入或已恢复</text>
+<text x="620" y="1195" text-anchor="middle" fill="#112a43" font-size="20" font-weight="410">热尾完成后向源端确认，按请求和 nonce 释放对应的发送槽。</text>
+<path d="M620 1047 L620 1083.5 L812 1083.5" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round"/>
+<path d="M1005 1047 L1005 1083.5 L812 1083.5" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round"/>
+<path d="M812 1083.5 L812 1120" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="754" y="1057" width="116" height="26" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<text x="812" y="1076" text-anchor="middle" fill="#42596f" font-size="18" font-weight="550">择一满足</text>
+<path d="M235 1047 L235 1120" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="32" y="1295" width="1176" height="334" rx="13" fill="#ffffff" stroke="#cbbbeb" stroke-width="1.5"/>
+<rect x="58" y="1374" width="354" height="115" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
+<text x="235" y="1410.5" text-anchor="middle" fill="#1556a0" font-size="21" font-weight="660">续算首步</text>
+<text x="235" y="1440.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">主 KV 与热环对齐</text>
+<text x="235" y="1468.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">重新计算本步 TopK</text>
+<rect x="443" y="1374" width="354" height="115" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
+<text x="620" y="1410.5" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">混合精度读取</text>
+<text x="620" y="1440.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">窗口内使用 BF16</text>
+<text x="620" y="1468.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">窗口外读取 MXFP4</text>
+<rect x="828" y="1374" width="354" height="115" rx="9" fill="#f6f2fe" stroke="#cbbbeb" stroke-width="1.5"/>
+<text x="1005" y="1410.5" text-anchor="middle" fill="#65449a" font-size="21" font-weight="660">投机解码</text>
+<text x="1005" y="1440.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">只承认已接受的草稿</text>
+<text x="1005" y="1468.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">撤销未接受的覆盖</text>
+<path d="M412 1432 L443 1432" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M797 1432 L828 1432" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M235 1223 L235 1374" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="58" y="1533" width="1124" height="68" rx="9" fill="#f6f8fb" stroke="#cbd6e1" stroke-width="1.5"/>
+<text x="620" y="1575" text-anchor="middle" fill="#112a43" font-size="20" font-weight="660">监测    READ_END / PREFIX_SATISFIED    ·    SOURCE_RELEASE    ·    请求完成与空流</text>
+<path d="M1005 1489 L1005 1533" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="33" y="166" width="1174" height="50" rx="10" fill="#edf9f6" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="205" width="1174" height="11" rx="0" fill="#edf9f6" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="175" width="44" height="30" rx="6" fill="#00756d" stroke="none" stroke-width="1.5"/>
+<text x="72" y="197" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">01</text>
+<text x="110" y="199" text-anchor="start" fill="#00756d" font-size="23" font-weight="650">P · 生产侧保留已提交的尾部</text>
+<text x="1188" y="198" text-anchor="end" fill="#00756d" font-size="19" font-weight="500">窗口最多 128 个 token</text>
+<rect x="33" y="501" width="1174" height="50" rx="10" fill="#eff6ff" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="540" width="1174" height="11" rx="0" fill="#eff6ff" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="510" width="44" height="30" rx="6" fill="#1556a0" stroke="none" stroke-width="1.5"/>
+<text x="72" y="532" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">02</text>
+<text x="110" y="534" text-anchor="start" fill="#1556a0" font-size="23" font-weight="650">KVConnector · 连接与传输</text>
+<text x="1188" y="533" text-anchor="end" fill="#1556a0" font-size="19" font-weight="500">控制消息传递描述符，数据走注册内存</text>
+<rect x="33" y="851" width="1174" height="50" rx="10" fill="#edf9f6" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="890" width="1174" height="11" rx="0" fill="#edf9f6" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="860" width="44" height="30" rx="6" fill="#00756d" stroke="none" stroke-width="1.5"/>
+<text x="72" y="882" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">03</text>
+<text x="110" y="884" text-anchor="start" fill="#00756d" font-size="23" font-weight="650">D · 满足热尾条件后才能宣告接收完成</text>
+<text x="1188" y="883" text-anchor="end" fill="#00756d" font-size="19" font-weight="500">热尾有两条可验证的来源</text>
+<rect x="33" y="1296" width="1174" height="50" rx="10" fill="#f6f2fe" stroke="none" stroke-width="1.5"/>
+<rect x="33" y="1335" width="1174" height="11" rx="0" fill="#f6f2fe" stroke="none" stroke-width="1.5"/>
+<rect x="50" y="1305" width="44" height="30" rx="6" fill="#65449a" stroke="none" stroke-width="1.5"/>
+<text x="72" y="1327" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">04</text>
+<text x="110" y="1329" text-anchor="start" fill="#65449a" font-size="23" font-weight="650">D · Decode 与 MTP</text>
+<text x="1188" y="1328" text-anchor="end" fill="#65449a" font-size="19" font-weight="500">已验证的 D 端仍采用原有图路径</text>
+<path d="M38 1667 L1202 1667" fill="none" stroke="#dce5ed" stroke-width="2.25" stroke-linejoin="round"/>
+<text x="38" y="1703" text-anchor="start" fill="#42596f" font-size="18" font-weight="400">源码    pd_connector.py   ·   pd_mooncake.py   ·   pd_arena.py   ·   pd_worker.py</text>
+<text x="1202" y="1703" text-anchor="end" fill="#00756d" font-size="18" font-weight="650">Hot128   /   A5</text>
+</g></svg>
