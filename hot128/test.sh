@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
-unset SFA_HOT128_DIRECT_CHUNK SFA_SHARED_P SFA_COMPACT_EXCHANGE SFA_HOT128_PREFILL_FAST
+unset SFA_HOT128_FIT_DECODE_RING SFA_HOT128_DIRECT_CHUNK SFA_SHARED_P SFA_COMPACT_EXCHANGE SFA_HOT128_PREFILL_FAST
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 repo=$(cd .. && pwd)
@@ -32,7 +32,7 @@ for role in P D; do
   (
     cd "$tmp/$role/framework_integration"
     export PYTHONPATH="$tmp/$role${PYTHONPATH:+:$PYTHONPATH}"
-    for suite in native prefix pd serving; do
+    for suite in native prefix pd serving mxllm; do
       echo "$role / $suite"
       python3 -B -m unittest discover -s tests -p "test_${suite}_*.py" -q
     done

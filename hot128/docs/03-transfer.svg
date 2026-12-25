@@ -67,9 +67,9 @@
 <path d="M235 1047 L235 1120" fill="none" stroke="#546d85" stroke-width="2.25" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="32" y="1295" width="1176" height="334" rx="13" fill="#ffffff" stroke="#cbbbeb" stroke-width="1.5"/>
 <rect x="58" y="1374" width="354" height="115" rx="9" fill="#eff6ff" stroke="#a5c8ef" stroke-width="1.5"/>
-<text x="235" y="1410.5" text-anchor="middle" fill="#1556a0" font-size="21" font-weight="660">续算首步</text>
-<text x="235" y="1440.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">主 KV 与热环对齐</text>
-<text x="235" y="1468.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">重新计算本步 TopK</text>
+<text x="235" y="1410.5" text-anchor="middle" fill="#1556a0" font-size="21" font-weight="660">D 端环容量</text>
+<text x="235" y="1440.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">实测 1152 行 / 槽</text>
+<text x="235" y="1468.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">预算 64 时可选 256 行 / 槽</text>
 <rect x="443" y="1374" width="354" height="115" rx="9" fill="#edf9f6" stroke="#97d7cb" stroke-width="1.5"/>
 <text x="620" y="1410.5" text-anchor="middle" fill="#00756d" font-size="21" font-weight="660">混合精度读取</text>
 <text x="620" y="1440.5" text-anchor="middle" fill="#112a43" font-size="19" font-weight="410">窗口内使用 BF16</text>
@@ -107,7 +107,7 @@
 <rect x="50" y="1305" width="44" height="30" rx="6" fill="#65449a" stroke="none" stroke-width="1.5"/>
 <text x="72" y="1327" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">04</text>
 <text x="110" y="1329" text-anchor="start" fill="#65449a" font-size="23" font-weight="650">D · Decode 与 MTP</text>
-<text x="1188" y="1328" text-anchor="end" fill="#65449a" font-size="19" font-weight="500">已验证的 D 端仍采用原有图路径</text>
+<text x="1188" y="1328" text-anchor="end" fill="#65449a" font-size="19" font-weight="500">D 保留原图路径，热窗口固定 128</text>
 <path d="M38 1667 L1202 1667" fill="none" stroke="#dce5ed" stroke-width="2.25" stroke-linejoin="round"/>
 <text x="38" y="1703" text-anchor="start" fill="#42596f" font-size="18" font-weight="400">源码    pd_connector.py   ·   pd_mooncake.py   ·   pd_arena.py   ·   pd_worker.py</text>
 <text x="1202" y="1703" text-anchor="end" fill="#00756d" font-size="18" font-weight="650">Hot128   /   A5</text>

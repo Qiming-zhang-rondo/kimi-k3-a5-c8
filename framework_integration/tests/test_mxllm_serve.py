@@ -20,6 +20,47 @@ class LaunchTests(unittest.TestCase):
                      "--additional_config", '{"enable_dsa_cp":true,"other":{"a":7}}',
                      "--tensor-parallel-size", "8"]
 
+    @patch.dict(os.environ, {"REQUEST_PD_ROLE": "decode", "SFA_HOT128_FIT_DECODE_RING": "1"})
+    def test_decode_ring_budget(self):
+        self.params.query_limit = 1024
+        for flags, expected in ((["--max-num-batched-tokens", "64"], 64),
+                                (["--max_num_batched_tokens=128"], 128),
+                                (["--max-num-batched-tokens=32000"], 1024)):
+            argv = self.args + flags
+            result = serve.merge(self.params, argv)
+            recent = json.loads(result[8])["sfa_recent128"]
+            self.assertEqual(recent["max_query_chunk"], expected)
+            self.assertEqual(result[:8]+result[9:], argv[:8]+argv[9:])
+            self.assertEqual(recent["window"], 128)
+        for flags in ([], ["--max-num-batched-tokens"], ["--max-num-batched-tokens=0"],
+                      ["--max-num-batched-tokens=-1"], ["--max-num-batched-tokens=abc"],
+                      ["--max-num-batched-tokens=64", "--max_num_batched_tokens=32"]):
+            with self.assertRaises(ValueError):
+                serve.merge(self.params, self.args + flags)
+
+    def test_decode_ring_unchanged_unless_requested(self):
+        for role, switch in (("decode", "0"), ("prefill", "1"), ("", "1")):
+            with patch.dict(os.environ, {"REQUEST_PD_ROLE": role, "SFA_HOT128_FIT_DECODE_RING": switch}):
+                argv = serve.merge(self.params, self.args + ["--max-num-batched-tokens=64"])
+                self.assertEqual(json.loads(argv[8])["sfa_recent128"]["max_query_chunk"], 512)
+
+    @patch.dict(os.environ, {"REQUEST_PD_ROLE": "decode", "SFA_HOT128_FIT_DECODE_RING": "1"})
+    def test_decode_ring_existing_apc_mtp(self):
+        self.params.query_limit = 1024
+        on = self.args + ["--max-num-batched-tokens", "64", "--speculative-config",
+                          '{"num_speculative_tokens":3,"method":"deepseek_mtp"}']
+        extra = json.loads(on[8])
+        extra["sfa_recent128"] = dict(window=128, execution="serving", reader="single_pass",
+            single_pass_kernel="batched_kv_split4", preprocess="serving_native", max_query_chunk=1024,
+            prefix_cache_slots=16)
+        on[8] = json.dumps(extra)
+        result = serve.merge(self.params, on)
+        recent = json.loads(result[8])["sfa_recent128"]
+        self.assertEqual(recent["max_query_chunk"], 64)
+        self.assertEqual(recent["prefix_cache_slots"], 16)
+        self.assertEqual(recent["preprocess"], "serving_native")
+        self.assertEqual(result[9:], on[9:])
+
     def test_preserves_actual_terminal_config(self):
         old = self.args[:]
         result = serve.merge(self.params, self.args)

@@ -54,6 +54,31 @@ def json_option(argv, key):
     return obj, save
 
 
+def fit_decode_ring(recent, argv, environ):
+    """Tighten the preallocation bound before worker startup. Preserve scheduler and ABI."""
+    if environ.get("REQUEST_PD_ROLE") != "decode":
+        return
+    enabled = environ.get("SFA_HOT128_FIT_DECODE_RING", "0")
+    va.require(enabled in ("0", "1"), "SFA_HOT128_FIT_DECODE_RING must be 0 or 1")
+    if enabled == "0":
+        return
+    budgets = []
+    for idx, arg in enumerate(argv):
+        key, eq, value = arg.partition("=")
+        if key.replace("_", "-") != "--max-num-batched-tokens":
+            continue
+        if not eq:
+            va.require(idx + 1 < len(argv), "Missing --max-num-batched-tokens")
+            value = argv[idx + 1]
+        va.require(value.isascii() and value.isdecimal() and int(value) > 0,
+                   "Expected a positive explicit --max-num-batched-tokens")
+        budgets.append(int(value))
+    va.require(len(budgets) == 1, "Decode ring fitting needs exactly one --max-num-batched-tokens")
+    # Each individual request is bounded by the full per-engine token budget.
+    # Leave room for short prefill or recompute on D, including MTP verification.
+    recent["max_query_chunk"] = min(recent["max_query_chunk"], budgets[0])
+
+
 def merge(args, argv):
     argv = list(argv)
     va.require(argv[:2] == ["vllm", "serve"] and len(argv) > 2, "Pass -- vllm serve MODEL ...")
@@ -80,6 +105,7 @@ def merge(args, argv):
     config = va.staged(dict(attention_config=attn, additional_config=extra),
                        args.out / args.arm, args.diagnostics, init, preprocess=args.preprocess)
     extra["sfa_recent128"] = config["additional_config"]["sfa_recent128"]
+    fit_decode_ring(extra["sfa_recent128"], argv, os.environ)
     save_extra()
     return argv
 
@@ -154,6 +180,11 @@ def main(argv=None):
         va.require(cli, "vllm CLI not found in this environment")
         extra, _ = json_option(cmd, "--additional-config")
         preprocess = extra["sfa_recent128"].get("preprocess", "preserve")
+        if os.environ.get("REQUEST_PD_ROLE") == "decode":
+            limit = extra["sfa_recent128"]["max_query_chunk"]
+            rows = (128 + limit - 1 + 127) // 128 * 128
+            print(f"HOT128_DECODE_PLAN requested={args.query_limit} max_query_chunk={limit} "
+                  f"ring_rows={rows} window=128", flush=True)
         print(f"MXLLM_ARGV_OK arm={args.arm} mode=mxfp4 window=128 preprocess={preprocess} "
               f"execute={args.execute}", flush=True)
         if args.execute:

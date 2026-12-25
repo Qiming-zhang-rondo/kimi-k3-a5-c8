@@ -61,3 +61,27 @@ python3 -B hot128/ring128/p_fast/bench.py "$work/P" --out "$work/ab" --rounds 10
 - 静态 T 为当前卡补齐后的 Query 行数。冷池至少 2048 行时 T≤4 用 S4，5–8 用 S2，其余用 S1。更小冷池的分片数为 1。新 S1 要求 T>8、H64、TopK 2048 且通过 NoPack 布局检查。小 T 仍有分片归约。QLI 有效索引必须在前，余下连续填 -1。有效部分无需按 token 位置排序。
 - 设备验收应在大 T 请求的每个 P rank 看到 `qsfa_recent128_chunk_prefill_nopack` 和 `hot128_commit_history`。旧 S1 为 `qsfa_recent128_chunk_nopack`。可用 [trace_check.py](ring128/p_fast/trace_check.py) 核对已有的双阶段 8 卡 trace。只看到安装成功、Python 日志或同名库无法证明设备实际命中。
 - P 检查历史 128、工作环 0，D 检查 `RECENT128_PD_READ_END` 与导入计数，核对请求 ID、所有发送 rank 释放及故障位。APC 命中后核对恢复边界，MTP 分别验证接受 0–3 个草稿。另核查空流、重算、OOM 和整卡显存。回退应切回已验收的整套 P 目录，关闭 fast 开关只用于同包算子 A/B。
+
+## D 端按预算缩容
+
+本次服务对照使用固定历史 128 行的 P 和原版每槽 1152 行的 D。D 可单独启用缩容。它只改变启动前分配的环容量，保留原 D reader、图模式、QLI、主 KV、APC 快照和 Mooncake 传输格式。当前只做过启动参数测试和 CPU 分配核对，启用后需在 A5 验证服务。
+
+**在 D 容器内**使用本分支 [mxllm_serve.py](../framework_integration/mxllm_serve.py) 时，将以下变量设在调用该脚本之前，预检和正式启动使用相同环境。若用 Docker，显式将变量传到容器内。P 侧保持原配置。
+
+```bash
+export REQUEST_PD_ROLE=decode
+export SFA_HOT128_FIT_DECODE_RING=1
+```
+
+保留原有 `--query-limit 1024` 和显式配置中的 `max_query_chunk=1024`，并确认最终 vLLM 命令有且仅有一个 `--max-num-batched-tokens 64`。脚本将传给引擎的每请求上限收紧到两者较小值。若不使用本分支启动器，可在 D 启动脚本中直接把 `QUERY_LIMIT` 设为 64，同时生成一致的 `--query-limit 64` 和 `sfa_recent128.max_query_chunk=64`。调度预算和并发数不变。不能热改已分配的环。
+
+D 在计算前写本轮 KV。MTP3 的 4 个 Query 需要前 127 行与当步 4 行，合计 131 行。按 128 对齐后至少 256 行。用 64 作为上限还可覆盖短段重算。APC 始终按 128 行保存，PD 仅交接已提交的有效尾部。P 在计算后提交历史，采用独立的直读路径。
+
+| 验收点 | 预期 |
+|---|---|
+| D 计划日志 | `HOT128_DECODE_PLAN requested=1024 max_query_chunk=64 ring_rows=256 window=128` |
+| D 分层诊断 | 8 个进程 × 79 层均有 `ring_capacity=256`、`request_pool_size=16`。核实实际分配，不能只看计划日志 |
+| 服务 | 图回放、跨页及环回绕、短请求和长请求、APC 部分命中、MTP 接受 0–3 个草稿、尾部导入、有效流与显存峰值 |
+| 回滚 | 使用原 1024 配置，取消开关，排空后重新启动 D。P 保持原样 |
+
+以每卡 16 个请求槽、16 个快照槽、79 层、1168 字节每行为例，环和快照合计从 1802.19 MiB 降到 540.66 MiB，静态减少约 1261.5 MiB。引擎可能将释放空间重新分配给主 KV。整卡 HBM 峰值需要单独复测。
